@@ -1,0 +1,13 @@
+{
+  "name": "@lantern/transfer-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./node": { "types": "./dist/adapters/node.d.ts", "default": "./dist/adapters/node.js" },
+    "./browser": { "types": "./dist/adapters/browser.d.ts", "default": "./dist/adapters/browser.js" }
+  },
+  "scripts": { "build": "tsc -p tsconfig.build.json", "typecheck": "tsc --noEmit -p tsconfig.json" },
+  "dependencies": { "@lantern/protocol": "0.1.0", "@noble/hashes": "2.4.0", "zod": "4.6.7" }
+}

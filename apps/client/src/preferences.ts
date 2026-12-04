@@ -1,0 +1,89 @@
+export type Language = 'en' | 'ar';
+export function readPreference(key: string): string | null {
+  try { return localStorage.getItem('lantern.' + key); } catch { return null; }
+}
+export function savePreference(key: string, value: string): void {
+  try { localStorage.setItem('lantern.' + key, value); } catch { /* Storage may be disabled. */ }
+}
+export function formatBytes(value: bigint | number): string {
+  const bytes = Number(value);
+  if (!bytes) return '0 B';
+  const unit = Math.min(4, Math.max(0, Math.floor(Math.log(bytes) / Math.log(1000))));
+  return (bytes / 1000 ** unit).toFixed(unit ? 2 : 0) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][unit];
+}
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return '—';
+  return seconds >= 3600 ? Math.ceil(seconds / 3600) + 'h' : seconds >= 60 ? Math.ceil(seconds / 60) + 'm' : Math.ceil(seconds) + 's';
+}
+export const words = {
+  en: {
+    nearby: 'Nearby, instantly.', intro: 'A little closer. A lot faster.', description: 'Send files of any size directly to your nearby devices. No accounts. No cloud. Just yours.',
+    devices: 'Nearby devices', scanning: 'Looking for nearby devices', online: 'Online', connecting: 'Connecting…', reconnecting: 'Reconnecting…', registering: 'Joining network…', stopped: 'Offline',
+    send: 'Send', folders: 'Send folder', drop: 'or drop files & folders anywhere', private: 'Private by design', direct: 'Direct device-to-device', encrypted: 'Encrypted in transit',
+    footer: 'Your files take the shortest path.', thisDevice: 'This device', rename: 'Rename device', save: 'Save name', cancel: 'Cancel',
+    choose: 'Send to a device', chooseHint: 'Choose a nearby device to send immediately.', empty: 'Your other devices will appear here', emptyHint: 'Open Lantern on another device connected to the same Wi-Fi.',
+    accept: 'Accept', decline: 'Decline', incoming: 'Wants to share with you', expires: 'Request expires in', files: 'files', foldersLabel: 'folders',
+    sending: 'Sending to', receiving: 'Receiving from', waiting: 'Waiting for permission…', preparing: 'Preparing secure connection…', complete: 'Transfer complete',
+    verified: 'SHA-256 verified', completed: 'completed', remaining: 'remaining', speed: 'Speed', eta: 'Time left', file: 'File', of: 'of',
+    close: 'Close', dismiss: 'Dismiss', download: 'Download verified ZIP', browserSaved: 'Verified files saved in browser storage. Export a ZIP before leaving; browser storage may be cleared.',
+    diskSaved: 'Verified files saved to your chosen folder.', insecure: 'This LAN address needs HTTPS for WebRTC and disk streaming. Start with LANTERN_HTTPS=true, trust the development certificate, and reopen using https://.',
+    unsupported: 'This browser cannot stream safely to disk. Use File System Access or OPFS support over HTTPS.',
+    connectionFailed: 'Could not connect directly. Check the same Wi-Fi, firewall, and router AP/client isolation, then try again.',
+    failed: 'Transfer failed', cancelled: 'Transfer cancelled', declined: 'Transfer declined', interrupted: 'Connection interrupted',
+    theme: 'Toggle color theme', language: 'العربية', browse: 'Browse files', dropTitle: 'Drop it like it’s nearby.', dropHint: 'Files and nested folders are welcome',
+    consentHint: 'Choose where to save after accepting. Nothing is sent before your permission.', busy: 'Finish or cancel the current transfer first.',
+    storage: 'Preparing destination…', countLimit: 'Select up to 4,096 files and folders.', error: 'Something needs your attention', unknown: 'Nearby device',
+    hint: 'Keep this page open on both devices during transfer.',
+    pairDevice: 'Pair Device', pairTitle: 'Pair a device', displayCode: 'Show my code', joinCode: 'Enter a code', generateCode: 'Create pairing code',
+    pairingCode: 'Your pairing code', pairExpires: 'Code expires in', pairInstructions: 'Enter this code on your other device, or scan the QR code.',
+    qrCode: 'Pairing QR code', pairCodeLabel: '4-digit pairing code', qrPasteLabel: 'Paste QR payload', qrPasteHint: 'Paste the Lantern pairing link from another device.',
+    join: 'Join device', invalidCode: 'Enter all four digits.', invalidQr: 'This QR payload is invalid or belongs to a different signaling server.',
+    pairPending: 'Waiting for the other device to approve…', pairExpired: 'Pairing code expired. Create a new code to continue.',
+    pairCancelled: 'Pairing cancelled.', pairRejected: 'The request was rejected.', pairSuccess: 'Device paired and added nearby.',
+    approvePair: 'Allow this device to pair?', pairRequester: 'A device wants to pair with this device.', approve: 'Approve', reject: 'Reject',
+    scanningQr: 'Scan a pairing QR code', cameraUnavailable: 'Camera scanning is unavailable in this browser.', stopScan: 'Stop camera',
+    settings: 'Settings & privacy', visibility: 'Discovery visibility', everyone: 'Everyone on this Wi-Fi', trustedOnly: 'Trusted Devices Only',
+    serverUrl: 'Signaling server URL', serverUrlHint: 'Use a trusted WSS address reachable from this device.', saveServerUrl: 'Save server URL', serverUrlSaved: 'Server URL saved. Reconnecting…', invalidServerUrl: 'Enter a valid ws(s) URL ending in /ws.',
+    trustedDevices: 'Trusted devices', noTrustedDevices: 'No trusted devices yet. Paired devices are remembered here.',
+    revoke: 'Remove trust', trust: 'Remember device', recentTransfers: 'Recent transfers', clearHistory: 'Clear history',
+    sent: 'Sent', received: 'Received', transferStatus: 'Status', timestamp: 'Time', totalSize: 'Total size', primaryName: 'Name',
+    verifiedBadge: 'SHA-256 verified', statusComplete: 'Completed', statusCancelled: 'Cancelled', statusFailed: 'Failed', statusDeclined: 'Declined', statusInterrupted: 'Interrupted',
+    noHistory: 'Completed and interrupted transfers will appear here.', openFile: 'Open file', showInFolder: 'Show in folder',
+    folderCount: 'folders', transferCount: 'files'
+  },
+  ar: {
+    nearby: 'قريب منك، في لحظة.', intro: 'مسافة أقل. سرعة أكبر.', description: 'أرسل ملفاتك بأي حجم مباشرة إلى أجهزتك القريبة. بلا حسابات. بلا سحابة. لك وحدك.',
+    devices: 'الأجهزة القريبة', scanning: 'جارٍ البحث عن أجهزة قريبة', online: 'متصل', connecting: 'جارٍ الاتصال…', reconnecting: 'جارٍ إعادة الاتصال…', registering: 'جارٍ الانضمام للشبكة…', stopped: 'غير متصل',
+    send: 'إرسال', folders: 'إرسال مجلد', drop: 'أو اسحب الملفات والمجلدات إلى أي مكان', private: 'خصوصيتك أولاً', direct: 'مباشرة بين الأجهزة', encrypted: 'نقل مشفّر',
+    footer: 'أقصر طريق لملفاتك.', thisDevice: 'هذا الجهاز', rename: 'تغيير اسم الجهاز', save: 'حفظ الاسم', cancel: 'إلغاء',
+    choose: 'اختر جهازاً للإرسال', chooseHint: 'اضغط على جهاز قريب لبدء طلب النقل فوراً.', empty: 'ستظهر أجهزتك الأخرى هنا', emptyHint: 'افتح Lantern على جهاز آخر متصل بشبكة Wi-Fi نفسها.',
+    accept: 'قبول', decline: 'رفض', incoming: 'يريد المشاركة معك', expires: 'ينتهي الطلب خلال', files: 'ملفات', foldersLabel: 'مجلدات',
+    sending: 'جارٍ الإرسال إلى', receiving: 'جارٍ الاستقبال من', waiting: 'في انتظار الموافقة…', preparing: 'جارٍ تجهيز اتصال آمن…', complete: 'اكتمل النقل',
+    verified: 'تم التحقق بـ SHA-256', completed: 'تم', remaining: 'متبقي', speed: 'السرعة', eta: 'الوقت المتبقي', file: 'ملف', of: 'من',
+    close: 'إغلاق', dismiss: 'تجاهل', download: 'تنزيل ZIP موثّق', browserSaved: 'حُفظت الملفات الموثّقة في تخزين المتصفح. نزّل ZIP قبل المغادرة؛ قد يمسح المتصفح هذا التخزين.',
+    diskSaved: 'حُفظت الملفات الموثّقة في المجلد الذي اخترته.', insecure: 'يحتاج عنوان الشبكة إلى HTTPS لاتصال WebRTC والحفظ المتدفق. شغّل LANTERN_HTTPS=true وثق بشهادة التطوير ثم افتح الصفحة باستخدام https://.',
+    unsupported: 'لا يدعم المتصفح الحفظ الآمن المتدفق. استخدم متصفحاً يدعم File System Access أو OPFS عبر HTTPS.',
+    connectionFailed: 'تعذّر الاتصال المباشر. تأكد من شبكة Wi-Fi والجدار الناري وتعطيل عزل الأجهزة في الموجّه ثم أعد المحاولة.',
+    failed: 'فشل النقل', cancelled: 'أُلغي النقل', declined: 'رُفض النقل', interrupted: 'انقطع الاتصال',
+    theme: 'تبديل المظهر', language: 'English', browse: 'اختيار ملفات', dropTitle: 'أفلتها، فهي قريبة.', dropHint: 'الملفات والمجلدات المتداخلة مرحب بها',
+    consentHint: 'اختر مكان الحفظ بعد القبول. لن يبدأ الإرسال دون موافقتك.', busy: 'أكمل النقل الحالي أو ألغِه أولاً.',
+    storage: 'جارٍ تجهيز مكان الحفظ…', countLimit: 'اختر حتى ٤٠٩٦ ملف ومجلد.', error: 'أمر يحتاج انتباهك', unknown: 'جهاز قريب',
+    hint: 'أبقِ الصفحة مفتوحة على الجهازين أثناء النقل.',
+    pairDevice: 'ربط جهاز', pairTitle: 'ربط جهاز', displayCode: 'عرض رمزي', joinCode: 'إدخال رمز', generateCode: 'إنشاء رمز ربط',
+    pairingCode: 'رمز الربط الخاص بك', pairExpires: 'ينتهي الرمز خلال', pairInstructions: 'أدخل هذا الرمز على جهازك الآخر أو امسح رمز QR.',
+    qrCode: 'رمز QR للربط', pairCodeLabel: 'رمز الربط المكوّن من ٤ أرقام', qrPasteLabel: 'لصق بيانات QR', qrPasteHint: 'الصق رابط Lantern للربط من الجهاز الآخر.',
+    join: 'ربط الجهاز', invalidCode: 'أدخل الأرقام الأربعة كاملة.', invalidQr: 'بيانات QR غير صالحة أو تخص خادم إشارة مختلفاً.',
+    pairPending: 'بانتظار موافقة الجهاز الآخر…', pairExpired: 'انتهت صلاحية رمز الربط. أنشئ رمزاً جديداً للمتابعة.',
+    pairCancelled: 'تم إلغاء الربط.', pairRejected: 'تم رفض الطلب.', pairSuccess: 'تم ربط الجهاز وإضافته إلى الأجهزة القريبة.',
+    approvePair: 'السماح بربط هذا الجهاز؟', pairRequester: 'يريد جهاز ربط نفسه بهذا الجهاز.', approve: 'موافقة', reject: 'رفض',
+    scanningQr: 'امسح رمز QR للربط', cameraUnavailable: 'مسح الرموز بالكاميرا غير متاح في هذا المتصفح.', stopScan: 'إيقاف الكاميرا',
+    settings: 'الإعدادات والخصوصية', visibility: 'إمكانية الظهور', everyone: 'الكل على نفس الشبكة', trustedOnly: 'الأجهزة الموثوقة فقط',
+    serverUrl: 'عنوان خادم الإشارة', serverUrlHint: 'استخدم عنوان WSS موثوقاً يمكن لهذا الجهاز الوصول إليه.', saveServerUrl: 'حفظ عنوان الخادم', serverUrlSaved: 'تم حفظ العنوان. جارٍ إعادة الاتصال…', invalidServerUrl: 'أدخل عنوان ws(s) صالحاً ينتهي بـ /ws.',
+    trustedDevices: 'الأجهزة الموثوقة', noTrustedDevices: 'لا توجد أجهزة موثوقة بعد. ستظهر الأجهزة المرتبطة هنا.',
+    revoke: 'إلغاء الثقة', trust: 'تذكّر الجهاز', recentTransfers: 'عمليات النقل الأخيرة', clearHistory: 'مسح السجل',
+    sent: 'تم الإرسال', received: 'تم الاستلام', transferStatus: 'الحالة', timestamp: 'الوقت', totalSize: 'الحجم الإجمالي', primaryName: 'الاسم',
+    verifiedBadge: 'تم التحقق بـ SHA-256', statusComplete: 'اكتمل', statusCancelled: 'أُلغي', statusFailed: 'فشل', statusDeclined: 'مرفوض', statusInterrupted: 'انقطع',
+    noHistory: 'ستظهر هنا عمليات النقل المكتملة والمنقطعة.', openFile: 'فتح الملف', showInFolder: 'إظهار في المجلد',
+    folderCount: 'مجلدات', transferCount: 'ملفات'
+  }
+} as const;

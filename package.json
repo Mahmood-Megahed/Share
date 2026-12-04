@@ -1,0 +1,37 @@
+{
+  "name": "lantern",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0 <25",
+    "npm": ">=11"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run build -w @lantern/protocol && npm run dev -w @lantern/signaling",
+    "build": "npm run build -w @lantern/protocol && npm run build -w @lantern/client-sdk && npm run build -w @lantern/transfer-core && npm run build -w @lantern/signaling && npm run build -w @lantern/client",
+    "start": "npm run start -w @lantern/signaling",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "eslint . --max-warnings 0",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run build && npm run typecheck && npm run lint && npm test",
+    "dev:client": "npm run dev -w @lantern/client",
+    "dev:lan": "npm run dev:lan -w @lantern/client"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.4",
+    "@types/ws": "8.18.2",
+    "eslint": "10.16.0",
+    "globals": "17.15.0",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}

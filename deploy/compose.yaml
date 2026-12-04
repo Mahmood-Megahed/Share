@@ -1,0 +1,26 @@
+services:
+  signaling:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1.0
+    stop_grace_period: 8s
+    ports: ["127.0.0.1:8787:8787"]
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 8787
+      PUBLIC_WS_URL: ${PUBLIC_WS_URL:?Set PUBLIC_WS_URL to wss://your-host/ws}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:?Set exact HTTPS origins}
+      DISCOVERY_MODE: paired
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:?Set the exact reverse-proxy source CIDR observed in Docker}
+      ALLOW_MISSING_ORIGIN: "false"
+      MAX_CONNECTIONS: 1000
+      MAX_CONNECTIONS_PER_IP: 32

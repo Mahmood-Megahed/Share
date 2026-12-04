@@ -1,0 +1,28 @@
+import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+
+export interface SharedFileMetadata {
+  uri: string;
+  name: string;
+  size?: string;
+  mime: string;
+}
+
+export interface SharedFileBatch {
+  id: string;
+  files: SharedFileMetadata[];
+}
+
+export interface AndroidSharePlugin {
+  getPendingSharedFiles(): Promise<{ batches: SharedFileBatch[] }>;
+  acknowledgeSharedFileBatch(options: { id: string }): Promise<void>;
+  addListener(eventName: 'shareReceived', listener: (batch: SharedFileBatch) => void): Promise<PluginListenerHandle>;
+}
+
+export interface AndroidNativeUiPlugin {
+  setBackHandlerEnabled(options: { enabled: boolean }): Promise<void>;
+  haptic(): Promise<void>;
+  addListener(eventName: 'backButton', listener: () => void): Promise<PluginListenerHandle>;
+}
+
+export const LanternShare = registerPlugin<AndroidSharePlugin>('LanternShare');
+export const LanternNativeUi = registerPlugin<AndroidNativeUiPlugin>('LanternNativeUi');

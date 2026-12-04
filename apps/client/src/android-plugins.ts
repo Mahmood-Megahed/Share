@@ -1,0 +1,35 @@
+import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+
+export interface NativeSourceEntry {
+  kind: 'file' | 'directory';
+  path: string;
+  handle?: string;
+  size?: string;
+  mime?: string;
+}
+
+export interface AndroidStoragePlugin {
+  pickFiles(): Promise<{ cancelled: boolean; entries: NativeSourceEntry[] }>;
+  pickFolder(): Promise<{ cancelled: boolean; entries: NativeSourceEntry[] }>;
+  readChunk(options: { handle: string; offset: string; length: number }): Promise<{ data: string }>;
+  releaseSource(options: { handle: string }): Promise<void>;
+  registerSharedFiles(options: { uris: string[] }): Promise<{ entries: NativeSourceEntry[] }>;
+  registerDirectory(options: { path: string }): Promise<void>;
+  createDestination(options: { path: string; size: string; mime: string }): Promise<{ handle: string; path: string }>;
+  writeChunk(options: { handle: string; offset: string; data: string }): Promise<void>;
+  commitDestination(options: { handle: string; size: string; sha256: string }): Promise<{ path: string; uri?: string; size: string; sha256: string }>;
+  abortDestination(options: { handle: string }): Promise<void>;
+  openFile(options: { uri: string; mime: string }): Promise<void>;
+  showInDownloads(options: { uri: string }): Promise<void>;
+}
+
+export interface AndroidTransferServicePlugin {
+  requestNotificationPermission(): Promise<void>;
+  start(): Promise<void>;
+  progress(options: { transferred: string; total: string; speedBytesPerSec: number }): Promise<void>;
+  stop(): Promise<void>;
+  addListener(eventName: 'cancel', listener: () => void): Promise<PluginListenerHandle>;
+}
+
+export const LanternStorage = registerPlugin<AndroidStoragePlugin>('LanternStorage');
+export const LanternTransferService = registerPlugin<AndroidTransferServicePlugin>('LanternTransferService');
