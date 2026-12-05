@@ -37,6 +37,11 @@ const TrustedTokensSchema = z.array(TokenSchema).max(32).refine((tokens) => new 
 const VisibilitySchema = z.enum(["network", "trusted"]);
 const TimestampSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const PositiveIntegerSchema = z.number().int().positive();
+const uint32 = z.number().int().min(0).max(0xfffffffe);
+const entrySchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("directory"), path: z.string().min(1).max(4096) }),
+  z.strictObject({ kind: z.literal("file"), fileIndex: uint32, path: z.string().min(1).max(4096), size: z.string().max(13).regex(/^(0|[1-9][0-9]*)$/u), mime: z.string().max(127) }),
+]);
 const SdpSchema = z.string().min(1).max(12_000);
 const DiscoveryKeySchema = z
   .string()
@@ -70,6 +75,7 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({
     ...envelope,
     type: z.literal("register"),
+    deviceId: UuidSchema.optional(),
     device: DeviceProfileSchema,
     discoveryKey: DiscoveryKeySchema.optional(),
     visibility: VisibilitySchema.optional(),
@@ -79,6 +85,10 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ ...envelope, type: z.literal("visibility.set"), visibility: VisibilitySchema }),
   z.strictObject({ ...envelope, type: z.literal("heartbeat") }),
   z.strictObject({ ...envelope, ...outboundSession, type: z.literal("relay.open") }),
+  z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.create"), transferId: UuidSchema, entries: z.array(entrySchema).min(1).max(4096), manifestHash: z.string().length(64).regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.respond"), transferId: UuidSchema, accept: z.boolean(), acceptedFileIndices: z.array(uint32).min(1).max(4096).optional() }),
+  z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.publish"), transferId: UuidSchema, fileIndex: uint32, sha256: z.string().regex(/^[0-9a-f]{64}$/u), sourceUrl: z.string().url().max(512) }),
+  z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.received"), transferId: UuidSchema, fileIndex: uint32, sha256: z.string().regex(/^[0-9a-f]{64}$/u) }),
   z.strictObject({ ...envelope, type: z.literal("rename"), name: DeviceNameSchema }),
   z.strictObject({ ...envelope, type: z.literal("pair.create") }),
   z
@@ -125,6 +135,11 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 export const ServerMessageSchema = z.discriminatedUnion("type", [
+  z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.offer"), transferId: UuidSchema, token: z.string().length(32).regex(/^[A-Za-z0-9_-]{32}$/u), urls: z.array(z.string().url()).min(1).max(16), entries: z.array(entrySchema).min(1).max(4096), manifestHash: z.string().length(64).regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.response"), transferId: UuidSchema, accept: z.boolean(), acceptedFileIndices: z.array(uint32).min(1).max(4096).optional() }),
+  z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.complete"), transferId: UuidSchema, fileIndex: uint32, sha256: z.string().length(64).regex(/^[0-9a-f]{64}$/u), sourceUrl: z.string().url().max(512).optional() }),
+  z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.received"), transferId: UuidSchema, fileIndex: uint32, sha256: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.progress"), transferId: UuidSchema, fileIndex: uint32, bytes: z.string().regex(/^[0-9]{1,13}$/u) }),
   z.strictObject({ ...envelope, ...inboundSession, type: z.literal("relay.open") }),
   z.strictObject({ ...envelope, ...inboundSession, type: z.literal("relay.ready") }),
   z.strictObject({
@@ -134,6 +149,7 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
     heartbeatIntervalMs: PositiveIntegerSchema,
     presenceTimeoutMs: PositiveIntegerSchema,
     lanRelay: z.boolean().optional(),
+    lanStream: z.boolean().optional(),
   }),
   z.strictObject({
     ...envelope,

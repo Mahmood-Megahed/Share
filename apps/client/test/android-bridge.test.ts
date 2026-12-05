@@ -18,6 +18,9 @@ afterEach(() => {
 
 function storageBridge(overrides: Partial<AndroidStoragePlugin> = {}): AndroidStoragePlugin {
   return {
+    uploadHttp: vi.fn(async () => ({ size: '0', sha256: '0'.repeat(64) })),
+    downloadHttp: vi.fn(async () => ({ uri: 'content://download/1', path: 'file', size: '0', sha256: '0'.repeat(64) })),
+    cancelHttp: vi.fn(async () => {}),
     getAvailableStorageBytes: vi.fn(async () => ({ bytes: '1000000000' })),
     checkpointDestination: vi.fn(async () => ({ offset: '0' })),
     readDestination: vi.fn(async () => ({ data: '' })),

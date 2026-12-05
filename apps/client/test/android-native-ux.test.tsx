@@ -34,6 +34,9 @@ function nativeBridge(pending: SharedFileBatch[] = []) {
   let onBack: (() => void) | undefined;
   const listener = { remove: vi.fn(async () => {}) };
   const storage: AndroidStoragePlugin = {
+    uploadHttp: vi.fn(async () => ({ size: '0', sha256: '0'.repeat(64) })),
+    downloadHttp: vi.fn(async () => ({ uri: 'content://download/1', path: 'file', size: '0', sha256: '0'.repeat(64) })),
+    cancelHttp: vi.fn(async () => {}),
     getAvailableStorageBytes: vi.fn(async () => ({ bytes: '1000000000' })),
     checkpointDestination: vi.fn(async () => ({ offset: '0' })),
     readDestination: vi.fn(async () => ({ data: '' })),

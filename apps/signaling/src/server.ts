@@ -11,9 +11,11 @@ import { clientAddress } from './network.js';
 import { RateLimiter } from './rate-limit.js';
 import { hasClient, serveClient } from './static.js';
 import { GuestDrops } from './drops.js';
+import { LanStreamManager } from './lan-stream.js';
 
 export function createSignalingServer(config: Config) {
-  const hub = new SignalingHub(config);
+  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event));
+  const hub = new SignalingHub(config, streams);
   const admission = new RateLimiter(30, 60000);
   const httpLimits = new RateLimiter(120, 60000);
   let stopping = false;
@@ -21,13 +23,13 @@ export function createSignalingServer(config: Config) {
   const staticAvailable = hasClient();
   let closed: Promise<void> | undefined;
   const drops: GuestDrops = new GuestDrops(config, () => http.address());
-  const http = createServer({ maxHeaderSize: 8192, requestTimeout: 10000, headersTimeout: 5000 }, (request, response) => {
+  const http = createServer({ maxHeaderSize: 8192, requestTimeout: 0, headersTimeout: 5000 }, (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('X-Frame-Options', 'DENY');
     response.setHeader('Referrer-Policy', 'no-referrer');
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
-    if (drops.handle(request, response)) return;
+    if (streams.handle(request, response) || drops.handle(request, response)) return;
     const staticRequest = (request.headers.accept ?? '').includes('text/html') || extname(request.url?.split('?')[0] ?? '') !== '';
     if (staticAvailable && staticRequest && request.url !== '/healthz' && request.url !== '/readyz' && request.url !== '/ws' && request.url?.split('?')[0] !== '/api/lan-info' && ['GET', 'HEAD'].includes(request.method ?? '')) {
       void serveClient(request, response); return;
@@ -142,7 +144,7 @@ export function createSignalingServer(config: Config) {
           });
         });
       });
-      closed = Promise.all([closed, drops.close()]).then(() => undefined);
+      closed = Promise.all([closed, drops.close(), streams.close()]).then(() => undefined);
       return closed;
     },
   };

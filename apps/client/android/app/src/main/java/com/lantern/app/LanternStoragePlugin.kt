@@ -139,7 +139,7 @@ class LanternStoragePlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
-        synchronized(guestLock) { destroyed = true; guestDrop?.close(); guestDrop = null }
+        synchronized(guestLock) { destroyed = true; guestDrop?.close(); guestDrop = null; httpTasks.values.forEach { it.cancel() } }
         synchronized(writerLock) {
             if (!writerClosing) {
                 writerClosing = true
@@ -157,6 +157,141 @@ class LanternStoragePlugin : Plugin() {
         }
         io.shutdown()
         super.handleOnDestroy()
+    }
+
+    private class HttpTask {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        @Volatile var connection: java.net.HttpURLConnection? = null
+        @Volatile var input: InputStream? = null
+        @Volatile var output: OutputStream? = null
+        fun cancel() {
+            cancelled.set(true); connection?.disconnect()
+            runCatching { input?.close() }; runCatching { output?.close() }
+        }
+        fun check() { check(!cancelled.get()) { "HTTP transfer cancelled" } }
+    }
+    private val httpTasks = ConcurrentHashMap<String, HttpTask>()
+
+    private fun httpConnection(value: String): java.net.HttpURLConnection {
+        val url = java.net.URL(value)
+        val host = url.host
+        val parts = host.split('.').map { it.toIntOrNull() }
+        val privateHost = parts.size == 4 && parts.all { it != null && it in 0..255 } &&
+            (parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && (parts[1]?.let { it in 16..31 } == true))
+        require(url.protocol == "http" && url.userInfo == null && (privateHost || host in setOf("localhost", "127.0.0.1")) &&
+            url.path.matches(Regex("/(?:api/lan-stream|drop)/[A-Za-z0-9_-]{32}"))) { "Only token-authenticated LAN HTTP is allowed" }
+        return (url.openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 10000; readTimeout = 60000; instanceFollowRedirects = false; useCaches = false
+        }
+    }
+
+    private fun runHttp(call: PluginCall, operation: (HttpTask) -> Unit) {
+        val id = call.getString("operationId") ?: return call.reject("Missing HTTP operation")
+        val task = HttpTask()
+        synchronized(guestLock) {
+            if (destroyed || httpTasks.size >= 4 || httpTasks.putIfAbsent(id, task) != null) { call.reject("HTTP operation unavailable"); return }
+        }
+        try {
+            io.execute {
+                try { task.check(); operation(task) }
+                catch (error: Exception) { call.reject("Direct LAN HTTP failed", error) }
+                finally { task.cancel(); httpTasks.remove(id, task) }
+            }
+        } catch (error: RejectedExecutionException) { httpTasks.remove(id, task); task.cancel(); call.reject("HTTP worker closed", error) }
+    }
+
+    @PluginMethod
+    fun cancelHttp(call: PluginCall) {
+        call.getString("operationId")?.let { httpTasks[it]?.cancel() }; call.resolve()
+    }
+
+    @PluginMethod
+    fun uploadHttp(call: PluginCall) {
+        val handle = call.getString("handle") ?: return call.reject("Missing source handle")
+        val url = call.getString("url") ?: return call.reject("Missing upload URL")
+        val peerId = call.getString("peerId") ?: return call.reject("Missing peer")
+        val sessionId = call.getString("sessionId") ?: return call.reject("Missing session")
+        val fileIndex = call.getInt("fileIndex") ?: return call.reject("Missing file index")
+        runHttp(call) { task ->
+            val source = sources[handle] ?: error("Source expired")
+            val connection = httpConnection(url); task.connection = connection; task.check()
+            connection.requestMethod = "POST"; connection.doOutput = true
+            connection.setFixedLengthStreamingMode(source.size)
+            connection.setRequestProperty("Content-Type", "application/octet-stream")
+            connection.setRequestProperty("X-LanShare-Peer", peerId)
+            connection.setRequestProperty("X-LanShare-Session", sessionId)
+            connection.setRequestProperty("X-LanShare-File-Index", fileIndex.toString())
+            val digest = MessageDigest.getInstance("SHA-256"); var sent = 0L
+            val input = context.contentResolver.openInputStream(source.uri) ?: error("Source unavailable")
+            task.input = input
+            input.use { stream ->
+                val output = connection.outputStream; task.output = output
+                output.use { sink ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (sent < source.size) {
+                        task.check()
+                        val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), source.size - sent).toInt())
+                        check(count >= 0) { "Source ended early" }; if (count == 0) continue
+                        digest.update(buffer, 0, count); sink.write(buffer, 0, count); sent += count
+                    }
+                    sink.flush()
+                }
+            }
+            task.check(); check(connection.responseCode == 201) { "HTTP upload rejected" }
+            val receipt = connection.inputStream.use { stream ->
+                val bytes = ByteArray(4097); var count = 0
+                while (count < bytes.size) { val read = stream.read(bytes, count, bytes.size - count); if (read < 0) break; count += read }
+                check(count < bytes.size) { "Oversized HTTP receipt" }; JSONObject(String(bytes, 0, count, Charsets.UTF_8))
+            }
+            val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+            check(receipt.optString("sha256") == sha256 && receipt.optString("size") == sent.toString()) { "Upload SHA-256 mismatch" }
+            call.resolve(JSObject().put("size", sent.toString()).put("sha256", sha256))
+        }
+    }
+
+    @PluginMethod
+    fun downloadHttp(call: PluginCall) {
+        val url = call.getString("url") ?: return call.reject("Missing download URL")
+        val path = call.getString("path") ?: return call.reject("Missing download path")
+        val size = call.getString("size")?.toLongOrNull() ?: return call.reject("Invalid download size")
+        val sha256 = call.getString("sha256") ?: return call.reject("Missing download digest")
+        val mime = call.getString("mime")?.take(127) ?: "application/octet-stream"
+        if (size !in 0..MAX_FILE_SIZE || !safeRelativePath(path) || !sha256.matches(Regex("[0-9a-f]{64}"))) return call.reject("Invalid download metadata")
+        runHttp(call) { task ->
+            var pending: DestinationHandle? = null
+            try {
+                val connection = httpConnection(url); task.connection = connection; task.check()
+                connection.requestMethod = "GET"
+                check(connection.responseCode == 200 && connection.getHeaderField("Content-Length")?.toLongOrNull() == size) { "HTTP download rejected" }
+                val target = createPending(path, size, mime); pending = target; task.output = target.output
+                val digest = MessageDigest.getInstance("SHA-256"); var received = 0L
+                val input = connection.inputStream; task.input = input
+                input.use { stream ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        task.check(); val count = stream.read(buffer); if (count < 0) break; if (count == 0) continue
+                        received += count; check(received <= size) { "Download exceeds declared size" }
+                        digest.update(buffer, 0, count); target.output.write(buffer, 0, count)
+                    }
+                }
+                task.check()
+                val actual = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+                check(received == size && actual == sha256) { "Download SHA-256 mismatch" }
+                target.output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
+                target.output.close(); target.closed = true; task.check()
+                if (target.uri != null) {
+                    val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    check(context.contentResolver.update(target.uri, values, null, null) == 1) { "Could not publish download" }
+                } else {
+                    val temporary = target.temporaryFile ?: error("Pending file missing")
+                    val finalFile = target.file ?: error("Final file missing")
+                    check(temporary.renameTo(finalFile)) { "Could not publish download" }
+                }
+                target.committed = true
+                val uri = target.uri ?: target.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) } ?: error("Download URI missing")
+                call.resolve(JSObject().put("uri", uri.toString()).put("path", target.path).put("size", size.toString()).put("sha256", actual))
+            } catch (error: Exception) { pending?.let { runCatching { deleteDestination(it) } }; throw error }
+        }
     }
 
     @PluginMethod

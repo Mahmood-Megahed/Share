@@ -10,9 +10,9 @@ export function safeDiagnosticUrl(value: string): string {
 }
 export function diagnosticSummary(state: ClientSnapshot, urls: readonly string[], webRtc: boolean, nativeIPs: readonly string[] = []) {
   return {
-    version: 'LanShare v1.0.4', status: state.status,
+    version: 'LanShare v1.1.0', status: state.status,
     preferLocalTcp: state.preferLocalTcp === true, lanRelayAvailable: state.lanRelayAvailable === true,
-    transport: state.active?.transportKind === 'lan-tcp' ? 'LAN TCP' : state.active?.transportKind === 'p2p' ? 'P2P' : '—',
+    transport: state.active?.transportKind === 'lan-http' ? 'Direct LAN HTTP' : state.active?.transportKind === 'lan-tcp' ? 'LAN TCP' : state.active?.transportKind === 'p2p' ? 'P2P' : '—',
     lastTransportError: state.lastTransportError ?? null,
     route: state.hostingOffline ? 'Hosting Offline' : state.connectionRoute === 'lan' ? 'LAN Local' : state.connectionRoute === 'cloud' ? 'Cloud Signaling' : '—',
     websocket: safeDiagnosticUrl(state.serverUrl),

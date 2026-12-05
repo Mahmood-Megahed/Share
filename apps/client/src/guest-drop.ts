@@ -1,7 +1,7 @@
 import { LanternStorage } from './android-plugins';
 import type { SourceTree } from '@lantern/transfer-core';
 import { sourcePreview } from './sources';
-export interface GuestDrop { token: string; urls: string[]; expiresAt: number; downloads?: number; running?: boolean; }
+export interface GuestDrop { sha256?: string; token: string; urls: string[]; expiresAt: number; downloads?: number; running?: boolean; }
 const native = LanternStorage as unknown as { startGuestDrop(options: { handle: string; oneTime: boolean }): Promise<GuestDrop>; getGuestDropStatus(options: { token: string }): Promise<GuestDrop>; stopGuestDrop(options: { token: string }): Promise<void> };
 export interface DropSession extends GuestDrop { status(): Promise<Partial<GuestDrop>>; stop(): Promise<void>; }
 export async function createGuestDrop(tree: SourceTree, android: boolean, oneTime: boolean): Promise<DropSession> {

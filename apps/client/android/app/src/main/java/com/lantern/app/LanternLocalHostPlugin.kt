@@ -54,7 +54,7 @@ class LanternLocalHostPlugin : Plugin() {
     }
 
     private fun launch(port: Int): LanternLocalSignalingServer {
-        val candidate = LanternLocalSignalingServer(port)
+        val candidate = LanternLocalSignalingServer(port, context.cacheDir)
         try {
             candidate.start()
             check(candidate.awaitReady(4, TimeUnit.SECONDS)) { "WebSocket bind timed out" }

@@ -40,6 +40,7 @@ export class BrowserTrustedPeerStore implements TrustedPeerStore {
 export interface ClientOptions {
   endpoint: string;
   device: DeviceProfile;
+  deviceId?: string;
   socketFactory: WebSocketFactory;
   store?: TrustedPeerStore;
   discoveryKey?: string;
@@ -109,6 +110,8 @@ export class SignalingClient implements SignalingPort {
   private readonly endpoint: string;
   private self: Device | undefined;
   private relayEnabled = false;
+  private streamEnabled = false;
+  get lanStreamAvailable(): boolean { return this.streamEnabled && this.status === 'online'; }
   private readonly binarySubscribers = new Set<Callback<ArrayBuffer>>();
   get lanRelayAvailable(): boolean { return this.relayEnabled && this.status === 'online'; }
   openRelay(peerId: string, sessionId: string, signal?: AbortSignal): Promise<RelayTransport> {
@@ -166,7 +169,7 @@ export class SignalingClient implements SignalingPort {
 
   register(): void {
     this.registeredTokenRevision = this.tokenRevision;
-    this.send({ version: 1, type: 'register', device: this.profile, visibility: this.visibility, trustedTokens: this.tokens, ...(this.options.discoveryKey === undefined ? {} : { discoveryKey: this.options.discoveryKey }) });
+    this.send({ version: 1, type: 'register', device: this.profile, ...(this.options.deviceId ? { deviceId: this.options.deviceId } : {}), visibility: this.visibility, trustedTokens: this.tokens, ...(this.options.discoveryKey === undefined ? {} : { discoveryKey: this.options.discoveryKey }) });
   }
   rename(name: string): void { this.send({ version: 1, type: 'rename', name }); }
   createPair(): void { this.send({ version: 1, type: 'pair.create' }); }
@@ -175,6 +178,18 @@ export class SignalingClient implements SignalingPort {
   cancelPair(): void { this.send({ version: 1, type: 'pair.cancel' }); }
   sendSignal(message: Extract<ClientMessage, { type: 'signal.offer' | 'signal.answer' | 'signal.ice' }>): void { this.send(message); }
   closeSession(to: string, sessionId: string): void { this.send({ version: 1, type: 'session.close', to, sessionId }); }
+  createLanStream(to: string, sessionId: string, transferId: string, entries: Extract<ClientMessage, { type: 'lan-stream.create' }>['entries'], manifestHash: string): void {
+    this.send({ version: 1, type: 'lan-stream.create', to, sessionId, transferId, entries, manifestHash });
+  }
+  respondLanStream(to: string, sessionId: string, transferId: string, accept: boolean, acceptedFileIndices?: number[]): void {
+    this.send({ version: 1, type: 'lan-stream.respond', to, sessionId, transferId, accept, ...(acceptedFileIndices ? { acceptedFileIndices } : {}) });
+  }
+  publishLanStream(to: string, sessionId: string, transferId: string, fileIndex: number, sha256: string, sourceUrl: string): void {
+    this.send({ version: 1, type: 'lan-stream.publish', to, sessionId, transferId, fileIndex, sha256, sourceUrl });
+  }
+  confirmLanStream(to: string, sessionId: string, transferId: string, fileIndex: number, sha256: string): void {
+    this.send({ version: 1, type: 'lan-stream.received', to, sessionId, transferId, fileIndex, sha256 });
+  }
   setVisibility(visibility: 'network' | 'trusted'): void { this.send({ version: 1, type: 'visibility.set', visibility }); }
   async forgetTrusted(token: string): Promise<void> { await this.updateTokens(this.tokens.filter((entry) => entry !== token)); }
   async forgetAllTrusted(): Promise<void> { await this.updateTokens([]); }
@@ -241,6 +256,7 @@ export class SignalingClient implements SignalingPort {
       if (this.status !== 'registering') return;
       const host = new URL(this.endpoint).hostname;
       this.relayEnabled = message.lanRelay === true && (isLocalhost(host) || isPrivateLanIp(host));
+      this.streamEnabled = message.lanStream === true && (isLocalhost(host) || isPrivateLanIp(host));
       this.self = message.self; this.profile = { name: message.self.name, type: message.self.type, os: message.self.os }; this.attempts = 0;
       clearTimeout(this.registrationTimer); this.registrationTimer = undefined;
       // Trust may have changed while the registration reply was in flight.

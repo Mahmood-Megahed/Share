@@ -13,6 +13,7 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -42,10 +43,21 @@ class LanternGuestDropServer(
     private val filename = name.filterNot { Character.isISOControl(it) }.replace('/', '_').replace('\\', '_').take(180).ifBlank { "download" }
     private val addresses = wifiAddresses()
     private val server = ServerSocket()
+    private var sha256 = ""
 
     init {
         try {
             require(uri.scheme == "content" && size >= 0 && addresses.isNotEmpty()) { "A Wi-Fi content source is required" }
+            val digest = MessageDigest.getInstance("SHA-256")
+            resolver.openInputStream(uri)?.use { input ->
+                val buffer = ByteArray(64 * 1024); var remaining = size
+                while (remaining > 0) {
+                    check(!stopped.get()); val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                    check(count >= 0) { "Source ended early" }; if (count == 0) continue
+                    digest.update(buffer, 0, count); remaining -= count
+                }
+            } ?: error("Source unavailable")
+            sha256 = digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
             server.bind(java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 4)
             server.soTimeout = 1000
             worker.execute { acceptLoop() }
@@ -55,7 +67,7 @@ class LanternGuestDropServer(
 
     fun status(): JSObject = JSObject().put("token", token).put("expiresAt", expiresAt)
         .put("urls", JSArray(addresses.map { "http://$it:${server.localPort}/drop/$token" }))
-        .put("downloads", downloads.get()).put("running", !stopped.get() && System.currentTimeMillis() < expiresAt)
+        .put("sha256", sha256).put("downloads", downloads.get()).put("running", !stopped.get() && System.currentTimeMillis() < expiresAt)
 
     private fun acceptLoop() {
         while (!stopped.get()) {
@@ -99,15 +111,17 @@ class LanternGuestDropServer(
                         val output = socket.getOutputStream()
                         output.write(header.toByteArray(Charsets.US_ASCII))
                         val buffer = ByteArray(64 * 1024)
+                        val digest = MessageDigest.getInstance("SHA-256")
                         var remaining = size
                         while (remaining > 0 && !stopped.get()) {
                             val count = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
                             if (count < 0) return
                             if (count == 0) continue
+                            digest.update(buffer, 0, count)
                             output.write(buffer, 0, count)
                             remaining -= count
                         }
-                        if (remaining == 0L && !stopped.get()) {
+                        if (remaining == 0L && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
                             output.flush()
                             downloads.incrementAndGet()
                             if (oneTime) close()

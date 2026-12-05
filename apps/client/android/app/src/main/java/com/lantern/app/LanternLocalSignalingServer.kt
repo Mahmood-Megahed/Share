@@ -27,11 +27,11 @@ private const val RELAY_MAX_PAYLOAD_BYTES = 131_072
 private const val RELAY_MAX_FRAME_BYTES = RELAY_HEADER_BYTES + RELAY_MAX_PAYLOAD_BYTES
 private const val RELAY_QUEUE_BYTES = 512 * 1024
 
-class LanternLocalSignalingServer(port: Int) : WebSocketServer(
+class LanternLocalSignalingServer(port: Int, cache: java.io.File) : WebSocketServer(
     InetSocketAddress("0.0.0.0", port), 1, listOf(Draft_6455(emptyList(), RELAY_MAX_FRAME_BYTES)),
 ) {
     private class Peer(val socket: WebSocket) {
-        val id = UUID.randomUUID().toString()
+        var id = UUID.randomUUID().toString()
         var device: JSONObject? = null
         var room = "lan:local"
         var visibility = "network"
@@ -47,7 +47,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
     }
     private data class Ticket(val owner: String, val code: String, val token: String, val expiresAt: Long)
     private data class Pending(val id: String, val ticket: Ticket, val joiner: String, val expiresAt: Long)
-    private data class Session(val id: String, val initiator: String, val receiver: String, var answered: Boolean = false, var updatedAt: Long = System.currentTimeMillis(), val relayPeers: MutableSet<String> = mutableSetOf()) {
+    private data class Session(val id: String, val initiator: String, val receiver: String, var answered: Boolean = false, var updatedAt: Long = System.currentTimeMillis(), val relayPeers: MutableSet<String> = mutableSetOf(), val streamTransferId: String? = null) {
         fun matches(a: String, b: String) = initiator == a && receiver == b || initiator == b && receiver == a
     }
     private val ready = CountDownLatch(1)
@@ -57,6 +57,21 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
     private val tickets = linkedMapOf<String, Ticket>()
     private val pending = linkedMapOf<String, Pending>()
     private val sessions = linkedMapOf<String, Session>()
+    private val streams = LanternLanStreamServer(cache) { id, transferId, sender, index, bytes, sha256 ->
+        synchronized(this) {
+            val session = sessions[id]
+            if (session != null && session.streamTransferId == transferId) {
+                session.updatedAt = System.currentTimeMillis()
+                listOf(session.receiver to sender, sender to session.receiver).forEach { (target, from) ->
+                    find(target)?.let { peer ->
+                        val event = envelope(if (sha256 != null) "lan-stream.complete" else "lan-stream.progress").put("from", from).put("sessionId", id).put("transferId", transferId).put("fileIndex", index)
+                        if (sha256 != null) event.put("sha256", sha256) else event.put("bytes", bytes)
+                        send(peer, event)
+                    }
+                }
+            }
+        }
+    }
     @Volatile var startupError: Exception? = null
         private set
     @Volatile var advertisedUrl = ""
@@ -140,6 +155,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         if (peer.device == null) { fail(peer, "NOT_REGISTERED", "Register before sending messages"); return }
         peer.lastSeen = now
         when (type) {
+            "lan-stream.create", "lan-stream.respond", "lan-stream.publish", "lan-stream.received" -> streamMessage(peer, json)
             "relay.open" -> openRelay(peer, json)
             "heartbeat" -> { peer.lastSeen = now; send(peer, envelope("heartbeat.ack").put("serverTime", now)) }
             "rename" -> peer.device?.let { it.put("name", json.getString("name").trim()); send(peer, envelope("device.upsert").put("device", it)); publish() }
@@ -197,13 +213,16 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
     private fun register(peer: Peer, json: JSONObject) {
         if (peer.device != null) { fail(peer, "ALREADY_REGISTERED", "This connection is already registered"); return }
         val profile = json.getJSONObject("device")
+        val stableId = json.optString("deviceId", peer.id)
+        find(stableId)?.takeIf { it !== peer }?.let { evict(it, "Device reconnected") }
+        peer.id = stableId
         peer.device = JSONObject().put("id", peer.id).put("name", profile.getString("name").trim()).put("type", profile.getString("type")).put("os", profile.getString("os").trim())
         peer.room = json.optString("discoveryKey", "lan:local")
         peer.visibility = json.optString("visibility", "network")
         peer.tokens = tokens(json)
         peer.lastSeen = System.currentTimeMillis()
         restoreLinks(peer)
-        peer.device?.let { send(peer, envelope("welcome").put("self", it).put("heartbeatIntervalMs", 15000).put("presenceTimeoutMs", 90000).put("lanRelay", true)) }
+        peer.device?.let { send(peer, envelope("welcome").put("self", it).put("heartbeatIntervalMs", 15000).put("presenceTimeoutMs", 90000).put("lanRelay", true).put("lanStream", true)) }
         val devices = JSONArray()
         val snapshot = envelope("presence").put("devices", devices)
         peers.values.toList().filter { canReach(peer, it) }.forEach { other ->
@@ -298,7 +317,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         var session = sessions[id]
         if (type == "session.close") {
             if (session == null || !session.matches(peer.id, to)) { fail(peer, "SESSION_UNAVAILABLE", "No matching negotiation exists"); return }
-            sessions.remove(id)
+            sessions.remove(id); streams.cancel(id, true)
             other?.let { send(it, envelope("session.closed").put("from", peer.id).put("sessionId", id)) }
             return
         }
@@ -321,6 +340,65 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         if (type == "signal.ice") relay.put("candidate", json.get("candidate")) else relay.put("sdp", json.getString("sdp"))
         send(other, relay)
     }
+    private fun streamMessage(peer: Peer, json: JSONObject) {
+        try {
+            val id = json.getString("sessionId"); val to = json.getString("to"); val transferId = json.getString("transferId")
+            val other = find(to) ?: error("Peer unavailable")
+            check(canReach(peer, other))
+            when (json.getString("type")) {
+                "lan-stream.create" -> {
+                    check(sessions[id] == null && sessions.values.none { it.matches(peer.id, to) } && listOf(peer.id, to).all { target -> sessions.values.count { it.initiator == target || it.receiver == target } < 8 })
+                    val entries = json.getJSONArray("entries")
+                    val prepared = streams.prepare(peer.id, to, id, transferId, entries)
+                    sessions[id] = Session(id, peer.id, to, streamTransferId = transferId)
+                    val offer = envelope("lan-stream.offer").put("sessionId", id).put("transferId", transferId).put("token", prepared.getString("token")).put("urls", prepared.getJSONArray("urls")).put("entries", entries).put("manifestHash", json.getString("manifestHash"))
+                    send(peer, JSONObject(offer.toString()).put("from", to)); send(other, JSONObject(offer.toString()).put("from", peer.id))
+                }
+                "lan-stream.respond" -> {
+                    val session = sessions[id] ?: error("Unknown stream")
+                    check(session.receiver == peer.id && session.initiator == to && session.streamTransferId == transferId && !session.answered)
+                    val accept = json.getBoolean("accept")
+                    val indices = if (accept) streams.respond(id, peer.id, transferId, json.optJSONArray("acceptedFileIndices")) else null
+                    session.answered = true; session.updatedAt = System.currentTimeMillis()
+                    val response = envelope("lan-stream.response").put("from", peer.id).put("sessionId", id).put("transferId", transferId).put("accept", accept)
+                    if (indices != null) response.put("acceptedFileIndices", indices)
+                    send(other, response)
+                    if (!accept) { sessions.remove(id); streams.cancel(id) }
+                }
+                "lan-stream.publish" -> {
+                    val session = sessions[id] ?: error("Unknown stream")
+                    val source = URI(json.getString("sourceUrl"))
+                    check(session.initiator == peer.id && session.receiver == to && session.streamTransferId == transferId && peer.device?.optString("os") == "Android" && other.device?.optString("os") == "Android")
+                    check(source.scheme == "http" && source.userInfo == null && privateIpv4(source.host.orEmpty()) && source.path.matches(Regex("/drop/[A-Za-z0-9_-]{32}")))
+                    check(streams.publish(id, peer.id, transferId, json.getInt("fileIndex"), json.getString("sha256")))
+                    send(other, envelope("lan-stream.complete").put("from", peer.id).put("sessionId", id).put("transferId", transferId).put("fileIndex", json.getInt("fileIndex")).put("sha256", json.getString("sha256")).put("sourceUrl", json.getString("sourceUrl")))
+                    session.updatedAt = System.currentTimeMillis()
+                }
+                "lan-stream.received" -> {
+                    val session = sessions[id] ?: error("Unknown stream")
+                    check(session.receiver == peer.id && session.initiator == to && session.streamTransferId == transferId && streams.received(id, peer.id, transferId, json.getInt("fileIndex"), json.getString("sha256")))
+                    val receipt = JSONObject(json.toString()); receipt.remove("to"); receipt.put("from", peer.id); send(other, receipt)
+                    session.updatedAt = System.currentTimeMillis()
+                }
+            }
+        } catch (_: Exception) { fail(peer, "SESSION_UNAVAILABLE", "Direct LAN HTTP session unavailable") }
+    }
+    private fun validStreamEntries(entries: JSONArray?): Boolean {
+        if (entries == null || entries.length() !in 1..4096) return false
+        val indices = mutableSetOf<Int>()
+        return (0 until entries.length()).all { index ->
+            val entry = entries.optJSONObject(index) ?: return@all false
+            val path = entry.optString("path")
+            if (path.isBlank() || path.length > 4096) return@all false
+            when (entry.optString("kind")) {
+                "directory" -> keys(entry, setOf("kind", "path"))
+                "file" -> keys(entry, setOf("kind", "path", "fileIndex", "size", "mime")) &&
+                    (entry.opt("fileIndex") as? Number)?.toDouble()?.let { it >= 0 && it <= Int.MAX_VALUE && it % 1.0 == 0.0 && indices.add(it.toInt()) } == true &&
+                    entry.optString("size").matches(Regex("0|[1-9][0-9]{0,12}")) && entry.optString("size").toLongOrNull()?.let { it <= (1L shl 40) } == true && string(entry, "mime", 0, 127)
+                else -> false
+            }
+        } && indices.isNotEmpty()
+    }
     private fun openRelay(peer: Peer, json: JSONObject) {
         val id = json.getString("sessionId")
         val other = find(json.getString("to"))
@@ -333,6 +411,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
             }
             Session(id, peer.id, other.id).also { sessions[id] = it }
         }
+        if (active.streamTransferId != null) { fail(peer, "SESSION_UNAVAILABLE", "HTTP sessions cannot relay binary"); return }
         if (active.relayPeers.add(peer.id)) send(other, envelope("relay.open").put("from", peer.id).put("sessionId", id))
         active.updatedAt = System.currentTimeMillis()
         if (active.relayPeers.size == 2) {
@@ -344,8 +423,8 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         val now = System.currentTimeMillis()
         peers.values.toList().filter { now - it.lastSeen > if (it.device == null) 5000 else 90000 }.forEach { evict(it, "Presence heartbeat expired") }
         tickets.values.toList().filter { ticket -> ticket.expiresAt <= now || pending.values.any { it.ticket == ticket && it.expiresAt <= now } }.forEach { cancelPairs(it.owner, "pair.expired") }
-        sessions.values.toList().filter { it.relayPeers.isEmpty() && now - it.updatedAt > 90000 }.forEach { session ->
-            sessions.remove(session.id)
+        sessions.values.toList().filter { it.relayPeers.isEmpty() && now - it.updatedAt > (if (it.streamTransferId != null) 20 * 60 * 1000L else 90000L) }.forEach { session ->
+            sessions.remove(session.id); streams.cancel(session.id, true)
             listOf(session.initiator to session.receiver, session.receiver to session.initiator).forEach { (target, from) -> find(target)?.let { send(it, envelope("session.closed").put("from", from).put("sessionId", session.id)) } }
         }
     }
@@ -358,7 +437,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
             if (other.visible.remove(peer.id)) send(other, envelope("device.left").put("deviceId", peer.id))
         }
         sessions.values.toList().filter { it.initiator == peer.id || it.receiver == peer.id }.forEach { session ->
-            sessions.remove(session.id)
+            sessions.remove(session.id); streams.cancel(session.id, true)
             find(if (session.initiator == peer.id) session.receiver else session.initiator)?.let { send(it, envelope("session.closed").put("from", peer.id).put("sessionId", session.id)) }
         }
     }
@@ -368,6 +447,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
             clock.shutdownNow()
             peers.values.toList().forEach { send(it, envelope("server.shutdown").put("retryAfterMs", 1000)) }
         }
+        streams.close()
         super.stop(timeout)
     }
 
@@ -387,7 +467,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         return when (type) {
             "register" -> {
                 val device = json.optJSONObject("device")
-                keys(json, base + "device", setOf("discoveryKey", "visibility", "trustedTokens")) && device != null && keys(device, setOf("name", "type", "os")) && text(device, "name", 48) && text(device, "os", 32) && device.optString("type") in setOf("desktop", "laptop", "phone", "tablet", "unknown") && (!json.has("visibility") || json.optString("visibility") in setOf("network", "trusted")) && (!json.has("trustedTokens") || validTokens(json)) && (!json.has("discoveryKey") || (json.opt("discoveryKey") as? String)?.matches(Regex("[A-Za-z0-9_-]{32,128}")) == true)
+                keys(json, base + "device", setOf("discoveryKey", "visibility", "trustedTokens", "deviceId")) && device != null && keys(device, setOf("name", "type", "os")) && text(device, "name", 48) && text(device, "os", 32) && device.optString("type") in setOf("desktop", "laptop", "phone", "tablet", "unknown") && (!json.has("visibility") || json.optString("visibility") in setOf("network", "trusted")) && (!json.has("trustedTokens") || validTokens(json)) && (!json.has("deviceId") || uuid(json, "deviceId")) && (!json.has("discoveryKey") || (json.opt("discoveryKey") as? String)?.matches(Regex("[A-Za-z0-9_-]{32,128}")) == true)
             }
             "heartbeat", "pair.create", "pair.cancel" -> shape()
             "rename" -> shape("name") && text(json, "name", 48)
@@ -395,6 +475,10 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
             "visibility.set" -> shape("visibility") && json.optString("visibility") in setOf("network", "trusted")
             "pair.join" -> keys(json, base, setOf("code", "token")) && (json.has("code") xor json.has("token")) && if (json.has("code")) (json.opt("code") as? String)?.matches(Regex("[0-9]{4}")) == true else (json.opt("token") as? String)?.matches(Regex("[A-Za-z0-9_-]{43}")) == true
             "pair.respond" -> shape("requestId", "accept") && uuid(json, "requestId") && json.opt("accept") is Boolean
+            "lan-stream.create" -> shape("to", "sessionId", "transferId", "entries", "manifestHash") && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && json.optString("manifestHash").matches(Regex("[0-9a-f]{64}")) && validStreamEntries(json.optJSONArray("entries"))
+            "lan-stream.respond" -> keys(json, base + setOf("to", "sessionId", "transferId", "accept"), setOf("acceptedFileIndices")) && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && json.opt("accept") is Boolean && (!json.has("acceptedFileIndices") || json.optJSONArray("acceptedFileIndices")?.let { values -> values.length() in 1..4096 && (0 until values.length()).all { (values.opt(it) as? Number)?.toDouble()?.let { value -> value in 0.0..Int.MAX_VALUE.toDouble() && value % 1.0 == 0.0 } == true } } == true)
+            "lan-stream.publish" -> shape("to", "sessionId", "transferId", "fileIndex", "sha256", "sourceUrl") && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && (json.opt("fileIndex") as? Number)?.toDouble()?.let { it in 0.0..Int.MAX_VALUE.toDouble() && it % 1.0 == 0.0 } == true && json.optString("sha256").matches(Regex("[0-9a-f]{64}")) && string(json, "sourceUrl", 1, 512)
+            "lan-stream.received" -> shape("to", "sessionId", "transferId", "fileIndex", "sha256") && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && (json.opt("fileIndex") as? Number)?.toDouble()?.let { it in 0.0..Int.MAX_VALUE.toDouble() && it % 1.0 == 0.0 } == true && json.optString("sha256").matches(Regex("[0-9a-f]{64}"))
             "session.close", "relay.open" -> shape("to", "sessionId") && uuid(json, "to") && uuid(json, "sessionId")
             "signal.offer", "signal.answer" -> shape("to", "sessionId", "sdp") && uuid(json, "to") && uuid(json, "sessionId") && string(json, "sdp", 1, 12000)
             "signal.ice" -> shape("to", "sessionId", "candidate") && uuid(json, "to") && uuid(json, "sessionId") && (json.isNull("candidate") || json.optJSONObject("candidate")?.let { candidate ->

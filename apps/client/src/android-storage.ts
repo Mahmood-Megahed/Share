@@ -26,13 +26,16 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+const nativeSources = new Set<string>();
+export function nativeSourceHandle(source: ReadableSource): string | undefined { return nativeSources.has(source.id) ? source.id : undefined; }
+
 class AndroidReadableSource implements ReadableSource {
   readonly size: bigint;
   private closed = false;
 
   constructor(readonly id: string, size: string, private readonly plugin: AndroidStoragePlugin) {
     if (!/^(0|[1-9][0-9]{0,12})$/u.test(size) || BigInt(size) > MAX_FILE_SIZE) throw new Error('Invalid native source size');
-    this.size = BigInt(size);
+    this.size = BigInt(size); nativeSources.add(id);
   }
 
   async read(offset: bigint, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
@@ -49,7 +52,7 @@ class AndroidReadableSource implements ReadableSource {
 
   async close(): Promise<void> {
     if (this.closed) return;
-    this.closed = true;
+    this.closed = true; nativeSources.delete(this.id);
     await this.plugin.releaseSource({ handle: this.id });
   }
 }

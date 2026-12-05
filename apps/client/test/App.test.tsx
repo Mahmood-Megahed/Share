@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App, safeHttpLink } from '../src/App';
 import { historyEntryFromTransfer, type ClientModel, type ClientSnapshot, type TransferView } from '../src/runtime';
 import { selectFiles } from '../src/sources';
+import { TransferQueue } from '../src/transfer-queue';
 
 const device = { id: '12345678-1234-4123-8123-123456789012', name: 'Studio laptop', type: 'laptop' as const, os: 'macOS' };
 function model(overrides: Partial<ClientSnapshot> = {}): ClientModel {
@@ -37,7 +38,7 @@ describe('transport settings and indicator', () => {
     expect(toggle.checked).toBe(false);
     await userEvent.click(toggle);
     expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
-    expect(screen.getByText('LanShare v1.0.4')).toBeTruthy();
+    expect(screen.getByText('LanShare v1.1.0')).toBeTruthy();
   });
 
   it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {
@@ -260,16 +261,25 @@ describe('composer keyboard controls', () => {
 });
 
  describe('LAN Guest Drop and multi-peer composer', () => {
-  it('stages a batch while busy and submits two selected peers together', async () => {
+  it.each(['en', 'ar'] as const)('queues both peers with checked cards and blocks single-peer shortcuts in %s', async (language) => {
+    localStorage.setItem('lantern.language', language);
     const runtime = model({ devices: [device, { ...device, id: 'second', name: 'Phone' }], active: { id: 'busy', peer: device, direction: 'send', state: 'connecting', primaryName: 'old', fileCount: 1, folderCount: 0, totalBytes: '3', verified: false, progress: null } });
-    runtime.sendMany = vi.fn(); render(<App runtime={runtime} />);
+    const executed: string[] = [];
+    const queue = new TransferQueue(async (_tree, peer) => { executed.push(peer.id); }, () => false, () => {});
+    runtime.sendMany = vi.fn((tree, peers) => queue.enqueue(tree, peers)); render(<App runtime={runtime} />);
     fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['new'], 'new.txt')] } });
-    await userEvent.click(screen.getByRole('button', { name: 'Multi-Select' }));
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: device.id } });
+    await userEvent.click(screen.getByRole('button', { name: language === 'ar' ? 'تحديد عدة أجهزة' : 'Multi-Select' }));
     await userEvent.click(screen.getByRole('checkbox', { name: 'Studio laptop' }));
     await userEvent.click(screen.getByRole('checkbox', { name: 'Phone' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Send to selected (2)' }));
+    for (const metaKey of [true, false]) fireEvent.keyDown(document, { key: 'Enter', ctrlKey: !metaKey, metaKey });
+    expect(runtime.send).not.toHaveBeenCalled(); expect(runtime.sendMany).not.toHaveBeenCalled();
+    expect((screen.getByRole('checkbox', { name: 'Studio laptop' }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole('checkbox', { name: 'Phone' }).closest('label')?.classList.contains('peer-checked')).toBe(true);
+    await userEvent.click(screen.getByRole('button', { name: language === 'ar' ? 'إرسال إلى 2 أجهزة' : 'Send to 2 devices' }));
     expect(runtime.sendMany).toHaveBeenCalledWith(expect.objectContaining({ manifest: expect.objectContaining({ fileCount: 1 }) }), runtime.getSnapshot().devices);
     expect(runtime.send).not.toHaveBeenCalled();
+    await waitFor(() => expect(executed).toEqual([device.id, 'second']));
   });
   it('creates a LAN drop, displays its URL and countdown, and revokes on Stop Sharing', async () => {
     const request = vi.fn(async (_url: string, options?: RequestInit) => new Response(JSON.stringify(options?.method === 'POST' ? { token: 'token', urls: ['http://192.168.1.2:3000/drop/token'], expiresAt: Date.now() + 600000 } : {}), { status: 200 }));

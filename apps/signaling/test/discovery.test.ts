@@ -21,6 +21,24 @@ describe('discovery and presence over real WebSockets', () => {
     expect(server.hub.countAddress('127.0.0.1')).toBe(1);
   });
 
+  it('replaces a stale connection when the same stable device ID reconnects', async () => {
+    const { server, url } = await startServer();
+    const observer = await registered(url, 'Observer');
+    const deviceId = '62345678-1234-4123-8123-123456789012';
+    const first = await connect(url);
+    first.socket.send(JSON.stringify({ version: 1, type: 'register', deviceId, device: { name: 'Browser', type: 'desktop', os: 'Test' } }));
+    expect((await first.wait('welcome')).self.id).toBe(deviceId);
+    await observer.client.wait('device.upsert', (message) => message.device.id === deviceId);
+
+    const replacement = await connect(url);
+    replacement.socket.send(JSON.stringify({ version: 1, type: 'register', deviceId, device: { name: 'Browser', type: 'desktop', os: 'Test' } }));
+    expect((await replacement.wait('welcome')).self.id).toBe(deviceId);
+    await expect(first.closed).resolves.toMatchObject({ code: 1000 });
+    expect(await observer.client.wait('device.left')).toMatchObject({ deviceId });
+    expect(await observer.client.wait('device.upsert')).toMatchObject({ device: { id: deviceId, name: 'Browser' } });
+    expect(server.hub.size).toBe(2);
+  });
+
   it('removes a trusted-only device from subnet visibility in both directions', async () => {
     const { url } = await startServer();
     const a = await registered(url, 'Private');

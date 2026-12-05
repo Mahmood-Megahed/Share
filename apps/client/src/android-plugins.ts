@@ -9,6 +9,9 @@ export interface NativeSourceEntry {
 }
 
 export interface AndroidStoragePlugin {
+  uploadHttp(options: { operationId: string; handle: string; url: string; peerId: string; sessionId: string; fileIndex: number }): Promise<{ size: string; sha256: string }>;
+  downloadHttp(options: { operationId: string; url: string; path: string; size: string; mime: string; sha256: string }): Promise<{ uri: string; path: string; size: string; sha256: string }>;
+  cancelHttp(options: { operationId: string }): Promise<void>;
   getAvailableStorageBytes(): Promise<{ bytes: string }>;
   checkpointDestination(options: { handle: string; close?: boolean }): Promise<{ offset: string }>;
   readDestination(options: { handle: string; offset: string; length: number }): Promise<{ data: string }>;

@@ -1,3 +1,4 @@
+import { sendLanHttp, receiveLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from './lan-stream';
 import type { ReceivedFile } from './storage';
 import { PeerPresence } from './peer-presence';
 import { TransferQueue, type QueuedTransfer } from './transfer-queue';
@@ -21,7 +22,7 @@ export const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostSta
 export type ProblemKey = keyof typeof words.en;
 export type HistoryStatus = 'complete' | 'cancelled' | 'declined' | 'interrupted' | 'partial-failure' | 'failed';
 export interface TransferSummary { kind?: 'text'; text?: string; fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
-export interface TransferView extends TransferSummary { acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; transportKind?: 'p2p' | 'lan-tcp' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
+export interface TransferView extends TransferSummary { acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
 export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt: number; }
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
 export interface TransferHistoryEntry extends TransferSummary { id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
@@ -57,6 +58,15 @@ function profile(): DeviceProfile {
   const os = /Android/u.test(ua) ? 'Android' : /iPhone|iPad/u.test(ua) ? 'iOS' : /Windows/u.test(ua) ? 'Windows' : /Mac/u.test(ua) ? 'macOS' : /Linux/u.test(ua) ? 'Linux' : 'Browser';
   const type = /iPhone|Android.*Mobile/u.test(ua) ? 'phone' : /iPad|Android/u.test(ua) ? 'tablet' : /Mac/u.test(ua) ? 'laptop' : 'desktop';
   return { name: readPreference('name') || (os + ' ' + type), os, type };
+}
+function stableDeviceId(): string | undefined {
+  const saved = readPreference('deviceId');
+  if (saved && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(saved)) return saved;
+  try {
+    const generated = crypto.randomUUID();
+    savePreference('deviceId', generated);
+    return generated;
+  } catch { return undefined; }
 }
 function readJson<T>(key: string, fallback: T): T {
   try { const value: unknown = JSON.parse(readPreference(key) || 'null'); return value === null ? fallback : value as T; } catch { return fallback; }
@@ -113,10 +123,12 @@ export class ClientRuntime implements ClientModel {
   private peer: Awaited<ReturnType<typeof connectTransferPeer>> | undefined;
   private negotiation: { peerId: string; sessionId: string } | undefined;
   private readonly localTcpPeers = new Set<string>();
+  private httpSession: { sessionId: string; peerId: string; incoming: boolean } | undefined;
   private storage: { destination: WritableDestination; prepare(offer: IncomingTransfer, automatic?: boolean, acceptedFileIndices?: readonly number[]): Promise<void>; cleanup(): Promise<void>; readonly text?: string | undefined; readonly downloadUrl?: string | undefined; readonly historyFile?: { uri: string; mime: string } | undefined } | undefined;
   private readonly transferService: AndroidTransferServiceAdapter | undefined = createTransferService();
   private consent: ((accept: boolean | { acceptedFileIndices: number[] }) => void) | undefined;
   private generation = 0;
+  private readonly deviceId = stableDeviceId();
   private sourceTree: SourceTree | undefined;
   private resumeDeadline = 0;
   private resumeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -267,7 +279,7 @@ export class ClientRuntime implements ClientModel {
   private connectSignaling(endpoint: string): void {
     try {
       this.endpoint = endpoint; this.patch({ serverUrl: endpoint, connectionRoute: connectionRoute(endpoint) });
-      const client = new SignalingClient({ endpoint, device: this.snapshot.profile, socketFactory: (url) => new WebSocket(url), visibility: this.snapshot.visibility });
+      const client = new SignalingClient({ endpoint, device: this.snapshot.profile, ...(this.deviceId ? { deviceId: this.deviceId } : {}), socketFactory: (url) => new WebSocket(url), visibility: this.snapshot.visibility });
       this.client = client;
       this.unsubscribers = [client.onDevices((devices) => this.presence.update(devices)), client.onStatus((status) => {
         if (status !== 'online') this.localTcpPeers.clear();
@@ -318,12 +330,12 @@ export class ClientRuntime implements ClientModel {
     const incoming = this.snapshot.incoming;
     const storage = this.storage;
     const consent = this.consent;
-    if (!incoming || !storage) return;
+    if (!incoming || !storage && !this.httpSession?.incoming) return;
     const files = incoming.offer.manifest.entries.filter((entry) => entry.kind === 'file');
     if (acceptedFileIndices && (!acceptedFileIndices.length || new Set(acceptedFileIndices).size !== acceptedFileIndices.length || acceptedFileIndices.some((index) => !files.some((file) => file.fileIndex === index)))) return;
     const indices = acceptedFileIndices && files.filter((file) => acceptedFileIndices.includes(file.fileIndex)).map((file) => file.fileIndex);
     try {
-      await storage.prepare(incoming.offer, false, indices);
+      if (storage) await storage.prepare(incoming.offer, false, indices);
       await this.beginNativeService();
       if (!incoming.offer.signal.aborted && this.consent === consent) {
         this.active({ ...this.summary(incoming.offer.manifest, indices), ...(indices ? { acceptedFileIndices: indices } : {}) });
@@ -396,6 +408,11 @@ export class ClientRuntime implements ClientModel {
     savePreference('trustedPeers', JSON.stringify(trustedPeers));
   }
   private message(message: ServerMessage): void {
+    if (message.type === 'lan-stream.offer') {
+      if (this.httpSession?.sessionId !== message.sessionId) void this.receiveHttp(message);
+      return;
+    }
+    if (message.type === 'session.closed' && message.sessionId === this.httpSession?.sessionId && this.busy()) { this.fail(); return; }
     if (message.type === 'pair.created') this.patch({ pairTicket: { code: message.code, expiresAt: message.expiresAt, qrPayload: message.qrPayload }, pairMessage: null });
     else if (message.type === 'pair.request') this.patch({ pairRequest: { requestId: message.requestId, from: message.from, expiresAt: message.expiresAt } });
     else if (message.type === 'pair.pending') this.patch({ pairPending: { requestId: message.requestId, expiresAt: message.expiresAt }, pairMessage: 'pairPending' });
@@ -436,6 +453,43 @@ export class ClientRuntime implements ClientModel {
     if (pending?.resumable) this.armResumeDeadline();
     const token = this.generation;
     void this.connect(peer, false, message).catch(() => { if (token === this.generation) { if (pending?.resumable) this.interrupted(); else this.fail(); } });
+  }
+  private async receiveHttp(message: LanStreamOffer): Promise<void> {
+    const client = this.client; const endpoint = this.endpoint;
+    const device = this.snapshot.devices.find((peer) => peer.id === message.from);
+    if (!client || !endpoint || !device) return;
+    if (this.busy() || this.queue.executing) { client.respondLanStream(message.from, message.sessionId, message.transferId, false); return; }
+    this.release(); await this.cleanupBarrier;
+    const controller = new AbortController(); this.controller = controller;
+    const generation = this.generation;
+    this.httpSession = { sessionId: message.sessionId, peerId: message.from, incoming: true };
+    try {
+      const manifest = streamManifest(message);
+      this.patch({ active: { ...this.summary(manifest), id: message.transferId, peer: device, direction: 'receive', state: 'awaiting-consent', transportKind: 'lan-http', progress: null, verified: false }, problem: null });
+      const offer: IncomingTransfer = { transferId: message.transferId, manifest, peerIdentity: device.id, resume: false, signal: controller.signal };
+      await receiveLanHttp(client, message, manifest, endpoint, controller.signal, async () => {
+        if (shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, device.trusted === true)) { await this.beginNativeService(); return manifest.entries.filter((entry) => entry.kind === 'file').map((file) => file.fileIndex); }
+        return new Promise<false | number[]>((resolve) => {
+          const finish = (accepted: boolean | { acceptedFileIndices: number[] }) => {
+            clearTimeout(timer); controller.signal.removeEventListener('abort', cancel);
+            if (this.consent === finish) { this.consent = undefined; this.patch({ incoming: null }); }
+            if (accepted === false) this.active({ state: 'declined' });
+            resolve(accepted === false ? false : accepted === true ? manifest.entries.filter((entry) => entry.kind === 'file').map((file) => file.fileIndex) : accepted.acceptedFileIndices);
+          };
+          const cancel = () => finish(false);
+          const timer = setTimeout(cancel, 60_000); this.consent = finish;
+          controller.signal.addEventListener('abort', cancel, { once: true });
+          this.patch({ incoming: { offer, peer: device, expiresAt: Date.now() + 60_000 } });
+          if (controller.signal.aborted) cancel();
+        });
+      }, (progress) => {
+        if (generation === this.generation) { this.active({ progress, state: progress.state, ...this.summary(manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
+      }, (downloads, published) => {
+        if (generation === this.generation) this.active({ state: 'complete', verified: true, httpDownloads: downloads, ...(published ? { publishedUri: published.uri, mimeType: published.mime } : {}) });
+      });
+      void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
+    } catch { if (generation === this.generation && !controller.signal.aborted) this.fail(); }
+    finally { if (generation === this.generation) this.release(); }
   }
   private summary(manifest: Manifest | undefined, acceptedFileIndices?: readonly number[]): TransferSummary {
     const entries = manifest?.entries ?? [];
@@ -595,8 +649,22 @@ export class ClientRuntime implements ClientModel {
     const token = this.generation;
     try {
       await this.beginNativeService();
-      const peer = await this.connect(device, true);
-      await peer.engine.sendTree(tree, { transferId: id });
+      const client = this.client;
+      if (client?.lanStreamAvailable && this.endpoint && !isTextManifest(tree.manifest) && tree.manifest.fileCount) {
+        const controller = new AbortController(); this.controller = controller;
+        const sessionId = randomTransferId(); this.httpSession = { sessionId, peerId: device.id, incoming: false };
+        this.active({ transportKind: 'lan-http' });
+        await sendLanHttp(client, tree, device.id, id, sessionId, this.endpoint, controller.signal, {
+          state: (state) => this.active({ state }),
+          progress: (progress) => {
+            if (token === this.generation) { this.active({ progress, state: progress.state, ...this.summary(tree.manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
+          },
+        });
+        if (this.snapshot.active?.state === 'declined') return;
+      } else {
+        const peer = await this.connect(device, true);
+        await peer.engine.sendTree(tree, { transferId: id });
+      }
       if (token === this.generation) this.active({ state: 'complete', verified: true });
       void this.transferService?.stop().catch(() => undefined);
     } catch { if (token === this.generation && !this.snapshot.active?.resumable) this.fail(); }
@@ -610,6 +678,8 @@ export class ClientRuntime implements ClientModel {
     }
   }
   private release(preserve = false): void {
+    const http = this.httpSession; this.httpSession = undefined;
+    if (http) { try { this.client?.closeSession(http.peerId, http.sessionId); } catch { /* The server expires disconnected sessions. */ } }
     this.generation++;
     this.resuming = false;
     this.consent?.(false);
