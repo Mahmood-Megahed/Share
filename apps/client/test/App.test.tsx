@@ -27,6 +27,26 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); this.dispatchEvent(new Event('close')); };
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+describe('transport settings and indicator', () => {
+  it.each([['en', 'Settings & privacy', 'Prefer Local TCP on LAN (Skip WebRTC wait)'], ['ar', 'الإعدادات والخصوصية', 'تفضيل النقل المحلي المباشر (أكثر استقرارًا)']] as const)('shows an off-by-default transport switch in %s and forwards changes', async (language, settings, label) => {
+    localStorage.setItem('lantern.language', language);
+    const runtime = model(); runtime.setPreferLocalTcp = vi.fn();
+    render(<App runtime={runtime} />);
+    await userEvent.click(screen.getAllByRole('button', { name: settings })[0]!);
+    const toggle = screen.getByRole('switch', { name: label }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    await userEvent.click(toggle);
+    expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
+    expect(screen.getByText('LanShare v1.0.2')).toBeTruthy();
+  });
+
+  it.each([['p2p', 'P2P'], ['lan-tcp', 'LAN TCP']] as const)('shows the actual %s transport on the active transfer', (transportKind, label) => {
+    const active: TransferView = { id: 'active', peer: device, direction: 'send', state: 'transferring', primaryName: 'file', fileCount: 1, folderCount: 0, totalBytes: '3', verified: false, progress: null, transportKind };
+    render(<App runtime={model({ active })} />);
+    expect(screen.getByText(label).closest('.transfer-panel')).toBeTruthy();
+  });
+});
+
 describe('Phase 4B client', () => {
   it('renders live devices and toggles English LTR / Arabic RTL with a real click', async () => {
     render(<App runtime={model()} />);

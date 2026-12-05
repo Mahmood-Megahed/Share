@@ -10,7 +10,7 @@ export interface RelayTransport {
   getMaxMessageSize(): number;
   close(): void;
 }
-const MAX_FRAME = 65_536;
+const MAX_FRAME = 131_072;
 const HEADER = 37;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -19,7 +19,33 @@ export class RelayChannel extends EventTarget {
   readyState: 'connecting' | 'open' | 'closing' | 'closed' = 'connecting';
   bufferedAmountLowThreshold = 0;
   get bufferedAmount(): number { return this.socket.bufferedAmount ?? 0; }
+  private listening = false;
+  private scheduled = false;
+  private pendingBytes = 0;
+  private readonly pending: ArrayBuffer[] = [];
   constructor(private readonly socket: RelaySocket, private readonly sessionId: string, private readonly channel: number, private readonly closeTransport: () => void) { super(); }
+  override addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: AddEventListenerOptions | boolean): void {
+    super.addEventListener(type, listener, options);
+    if (type === 'message' && listener) { this.listening = true; this.flush(); }
+  }
+  receive(frame: ArrayBuffer): void {
+    if (this.readyState !== 'open') return;
+    if (this.pendingBytes + frame.byteLength > 4 * MAX_FRAME) { this.closeTransport(); return; }
+    this.pending.push(frame); this.pendingBytes += frame.byteLength; this.flush();
+  }
+  private flush(): void {
+    if (!this.listening || this.scheduled || this.pending.length === 0) return;
+    this.scheduled = true;
+    // ws may deliver ready and binary frames in the same turn, before the engine attaches.
+    queueMicrotask(() => {
+      this.scheduled = false;
+      const frames = this.pending.splice(0); this.pendingBytes = 0;
+      for (const frame of frames) {
+        if (this.readyState === 'open') this.dispatchEvent(new MessageEvent('message', { data: frame }));
+      }
+    });
+  }
+  discardPending(): void { this.pending.length = 0; this.pendingBytes = 0; }
   send(data: ArrayBuffer): void {
     if (this.readyState !== 'open' || this.socket.readyState !== 1 || data.byteLength > MAX_FRAME) throw new Error('Local relay channel is closed or frame exceeds its bound');
     const frame = new Uint8Array(HEADER + data.byteLength);
@@ -37,7 +63,7 @@ export function openRelay(socket: RelaySocket, peerId: string, sessionId: string
       if (closed) return;
       closed = true;
       for (const cleanup of cleanups.splice(0)) cleanup();
-      for (const channel of [control, data]) { channel.readyState = 'closed'; channel.dispatchEvent(new Event('close')); }
+      for (const channel of [control, data]) { channel.readyState = 'closed'; channel.discardPending(); channel.dispatchEvent(new Event('close')); }
       if (notify) { try { send({ version: 1, type: 'session.close', to: peerId, sessionId }); } catch { /* Socket teardown already cleans the session. */ } }
       if (!ready) reject(new Error('Local TCP relay setup interrupted'));
     };
@@ -56,7 +82,7 @@ export function openRelay(socket: RelaySocket, peerId: string, sessionId: string
       if (!ready || closed || frame.byteLength <= HEADER || frame.byteLength > HEADER + MAX_FRAME) return;
       const bytes = new Uint8Array(frame);
       if (decoder.decode(bytes.subarray(0, 36)) !== sessionId || (bytes[36] ?? 255) > 1) return;
-      (bytes[36] === 0 ? control : data).dispatchEvent(new MessageEvent('message', { data: frame.slice(HEADER) }));
+      (bytes[36] === 0 ? control : data).receive(frame.slice(HEADER));
     }));
     const timer = setTimeout(finish, 10_000);
     const poll = setInterval(() => {

@@ -121,6 +121,46 @@ describe('LAN-only WebRTC peer', () => {
     pc.dispatchChannel('lantern.data.v1').open();
     await connecting;
   });
+  it.each(['closed', 'disconnected', 'failed'] as const)('rejects pre-open %s states immediately', async (state) => {
+    const sig = signaling();
+    const connecting = LanPeerConnection.connect({ signaling: sig.api, peerId: signalId, sessionId: signalId, initiator: true, createPeerConnection: (config) => new FakePeerConnection(config) as unknown as RTCPeerConnection });
+    const rejection = expect(connecting).rejects.toBeInstanceOf(TransferConnectivityError);
+    const pc = lastPc();
+    pc.connectionState = state;
+    pc.dispatchEvent(new Event('connectionstatechange'));
+    await rejection;
+  });
+
+  it('times out a hung SDP operation and suppresses its late offer', async () => {
+    vi.useFakeTimers();
+    try {
+      const sig = signaling();
+      let resolveOffer: ((offer: RTCSessionDescriptionInit) => void) | undefined;
+      const connecting = LanPeerConnection.connect({ signaling: sig.api, peerId: signalId, sessionId: signalId, initiator: true, timeoutMs: 4000, createPeerConnection: (config) => {
+        const pc = new FakePeerConnection(config);
+        pc.createOffer = () => new Promise((resolve) => { resolveOffer = resolve; });
+        return pc as unknown as RTCPeerConnection;
+      } });
+      const rejection = expect(connecting).rejects.toThrow('Timed out');
+      await vi.advanceTimersByTimeAsync(4000);
+      await rejection;
+      resolveOffer?.({ type: 'offer', sdp: validSdp() });
+      await Promise.resolve();
+      expect(sig.send).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['icecandidateerror', 'iceconnectionstatechange', 'channel-close', 'channel-error'] as const)('rejects %s before opening channels', async (event) => {
+    const sig = signaling();
+    const connecting = LanPeerConnection.connect({ signaling: sig.api, peerId: signalId, sessionId: signalId, initiator: true, createPeerConnection: (config) => new FakePeerConnection(config) as unknown as RTCPeerConnection });
+    const rejection = expect(connecting).rejects.toBeInstanceOf(TransferConnectivityError);
+    const pc = lastPc();
+    if (event === 'channel-close') pc.channels[0]?.close();
+    else if (event === 'channel-error') pc.channels[0]?.dispatchEvent(new Event('error'));
+    else { pc.iceConnectionState = 'failed'; pc.dispatchEvent(new Event(event)); }
+    await rejection;
+  });
+
   it('surfaces a typed actionable error when host-only ICE cannot connect', async () => {
     const sig = signaling();
     const offer = { ...base, type: 'signal.offer' as const, sdp: validSdp() };

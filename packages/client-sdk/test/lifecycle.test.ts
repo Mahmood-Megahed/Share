@@ -103,6 +103,16 @@ describe('signaling SDK deadlines and lifecycle', () => {
     let observed: string | undefined; client.subscribe((message) => { if (message.type === 'welcome') { observed = client.currentDevice?.name; client.stop(); } });
     socket.welcome(); expect(observed).toBe('Self'); expect(client.connectionStatus).toBe('stopped'); expect(vi.getTimerCount()).toBe(0);
   });
+  it('does not replay the current offer to a peer subscribed during delivery', async () => {
+    const { client, online } = setup(); const socket = await online();
+    const added = vi.fn();
+    client.subscribe((message) => { if (message.type === 'signal.offer') client.subscribe(added); });
+    socket.message({ version: 1, type: 'signal.offer', from: peer.id, sessionId: peer.id, sdp: 'offer' });
+    expect(added).not.toHaveBeenCalled();
+    socket.message({ version: 1, type: 'relay.open', from: peer.id, sessionId: peer.id });
+    expect(added).toHaveBeenCalledOnce();
+  });
+
   it('does not let duplicate welcomes create duplicate heartbeat intervals', async () => {
     const { online } = setup(); const socket = await online(); socket.welcome(); await vi.advanceTimersByTimeAsync(1000);
     expect(socket.sent.filter((message) => message.type === 'heartbeat')).toHaveLength(1);

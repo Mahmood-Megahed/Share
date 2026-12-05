@@ -6,7 +6,7 @@ import { Bonjour } from 'bonjour-service';
 import { WebSocketServer } from 'ws';
 import { MAX_MESSAGE_BYTES } from '@lantern/protocol';
 import type { Config } from './config.js';
-import { SignalingHub } from './hub.js';
+import { SignalingHub, RELAY_MAX_FRAME_BYTES } from './hub.js';
 import { clientAddress } from './network.js';
 import { RateLimiter } from './rate-limit.js';
 import { hasClient, serveClient } from './static.js';
@@ -65,7 +65,7 @@ export function createSignalingServer(config: Config) {
     socket.once('close', () => connections.delete(socket));
   });
   const sockets = new WebSocketServer({
-    noServer: true, maxPayload: Math.max(MAX_MESSAGE_BYTES, 65_573), perMessageDeflate: false, clientTracking: true,
+    noServer: true, maxPayload: Math.max(MAX_MESSAGE_BYTES, RELAY_MAX_FRAME_BYTES), perMessageDeflate: false, clientTracking: true,
   });
 
   function reject(socket: Duplex, status: 400 | 403 | 404 | 429 | 503): void {

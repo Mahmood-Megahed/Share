@@ -65,7 +65,7 @@ export class LanPeerConnection {
     let rejectConnect!: (error: Error) => void;
     const connectionPromise = new Promise<LanPeerConnection>((resolve, reject) => { resolveConnect = resolve; rejectConnect = reject; });
     const timer = setTimeout(() => fail('Timed out establishing the direct connection'), timeoutMs);
-    const send = (message: ClientMessage) => options.signaling.send(message);
+    const send = (message: ClientMessage) => { if (!settled) options.signaling.send(message); };
     const signalBase = { version: 1 as const, to: options.peerId, sessionId };
     const cleanups: Array<() => void> = [() => {
       if (disconnectGrace !== undefined) clearTimeout(disconnectGrace);
@@ -134,7 +134,7 @@ export class LanPeerConnection {
       // session.closed and device.left do not affect an established direct data channel.
     };
 
-    try {
+    const setup = async () => {
       unsubscribe = options.signaling.subscribe(receiveSignal);
       if (options.signal) {
         const onAbort = () => fail('Connection aborted');
@@ -158,19 +158,27 @@ export class LanPeerConnection {
         } catch (error) { fail('Could not send validated LAN ICE signaling', error); }
       };
       add(pc, 'icecandidate', onIce);
+      add(pc, 'icecandidateerror', (event) => {
+        const error = event as RTCPeerConnectionIceErrorEvent;
+        fail(`ICE candidate gathering failed${error.errorCode ? ` (${error.errorCode})` : ''}${error.errorText ? `: ${error.errorText}` : ''}`);
+      });
+      add(pc, 'iceconnectionstatechange', () => {
+        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') fail(`ICE connection ${pc.iceConnectionState}`);
+      });
       const onConnectionState = () => {
-        if (pc.connectionState === 'failed') fail('ICE connection failed. Check that both devices share a reachable LAN and allow peer-to-peer traffic through their firewalls.');
-      if (pc.connectionState === 'disconnected' && disconnectGrace === undefined) {
-        disconnectGrace = setTimeout(() => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') fail(`WebRTC connection ${pc.connectionState}`);
+        if (pc.connectionState === 'disconnected' && !established) fail('WebRTC disconnected before DataChannels opened');
+        if (pc.connectionState === 'disconnected' && established && disconnectGrace === undefined) {
+          disconnectGrace = setTimeout(() => {
+            disconnectGrace = undefined;
+            if (pc.connectionState !== 'connected') fail('ICE connection stayed disconnected. Check AP isolation, VPN routing, and firewall rules.');
+          }, 5_000);
+        }
+        if (pc.connectionState === 'connected' && disconnectGrace !== undefined) {
+          clearTimeout(disconnectGrace);
           disconnectGrace = undefined;
-          if (pc.connectionState !== 'connected') fail('ICE connection stayed disconnected. Check AP isolation, VPN routing, and firewall rules.');
-        }, 5_000);
-      }
-      if (pc.connectionState === 'connected' && disconnectGrace !== undefined) {
-        clearTimeout(disconnectGrace);
-        disconnectGrace = undefined;
-      }
-      maybeEstablish();
+        }
+        maybeEstablish();
       };
       const maybeEstablish = () => {
         if (settled || pc.connectionState !== 'connected' || channels.control?.readyState !== 'open' || channels.data?.readyState !== 'open') return;
@@ -180,7 +188,7 @@ export class LanPeerConnection {
         const peer = new LanPeerConnection(pc, channels as { control: RTCDataChannel; data: RTCDataChannel }, unsubscribe);
         livePeer = peer;
         peer.cleanups.push(...cleanups.splice(0));
-        try { send({ ...signalBase, type: 'session.close' }); }
+        try { options.signaling.send({ ...signalBase, type: 'session.close' }); }
         catch { /* A signaling disconnect does not invalidate an established direct channel. */ }
         resolveConnect(peer);
       };
@@ -195,7 +203,7 @@ export class LanPeerConnection {
         channels[key] = channel;
         const onOpen = () => maybeEstablish();
         add(channel, 'open', onOpen);
-        add(channel, 'close', () => { if (established) fail(`${key} data channel closed`); });
+        add(channel, 'close', () => fail(`${key} data channel closed`));
         add(channel, 'error', () => fail(`${key} data channel errored`));
         maybeEstablish();
       };
@@ -205,25 +213,29 @@ export class LanPeerConnection {
         acceptChannel(pc.createDataChannel(CONTROL, init));
         acceptChannel(pc.createDataChannel(DATA, init));
         const offer = await pc.createOffer();
+        if (settled) return;
         const localSdp = sanitizeLocalSdp(offer.sdp ?? '');
         await pc.setLocalDescription({ type: 'offer', sdp: localSdp });
+        if (settled) return;
         sendLocalDescription('signal.offer', localSdp);
       } else {
         const remoteSdp = options.offer!.sdp;
         validateRemoteSdp(remoteSdp);
         await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
+        if (settled) return;
         remoteDescriptionReady = true;
         await applyIce();
+        if (settled) return;
         const answer = await pc.createAnswer();
+        if (settled) return;
         const localSdp = sanitizeLocalSdp(answer.sdp ?? '');
         await pc.setLocalDescription({ type: 'answer', sdp: localSdp });
+        if (settled) return;
         sendLocalDescription('signal.answer', localSdp);
       }
-      return await connectionPromise;
-    } catch (error) {
-      fail('Unable to establish the direct WebRTC connection', error);
-      return await connectionPromise;
-    }
+    };
+    void setup().catch((error: unknown) => fail('Unable to establish the direct WebRTC connection', error));
+    return await connectionPromise;
   }
 
   close(): void {

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { randomTransferId } from '@lantern/transfer-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
@@ -13,13 +13,34 @@ beforeEach(() => {
 });
 
 describe('HTTP LAN guest capabilities', () => {
-  it('renders the HTTPS/APK explanation without randomUUID, subtle, or WebRTC', () => {
+  it.each([false, true])('allows LAN signaling without WebRTC when secure context is %s', async (secure) => {
+    vi.stubGlobal('isSecureContext', secure);
+    vi.stubGlobal('crypto', { getRandomValues });
+    vi.stubGlobal('RTCPeerConnection', undefined);
+    const socket = vi.fn(function () { return Object.assign(new EventTarget(), { readyState: 0, close: () => {}, send: () => {} }); });
+    vi.stubGlobal('WebSocket', socket);
+    localStorage.setItem('lantern.serverUrl', 'ws://192.168.1.2:8787/ws');
+    const runtime = new ClientRuntime();
+    try {
+      runtime.start();
+      await waitFor(() => expect(socket).toHaveBeenCalledOnce());
+      expect(runtime.getSnapshot()).toMatchObject({ connectionRoute: 'lan', problem: null, status: 'connecting' });
+      const connection = socket.mock.results[0]!.value;
+      connection.readyState = 1; connection.dispatchEvent(new Event('open'));
+      connection.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ version: 1, type: 'welcome', self: { id: '12345678-1234-4123-8123-123456789012', name: 'Self', type: 'desktop', os: 'Windows' }, heartbeatIntervalMs: 1000, presenceTimeoutMs: 3000, lanRelay: true }) }));
+      expect(runtime.getSnapshot()).toMatchObject({ status: 'online', lanRelayAvailable: true });
+      runtime.stop(); expect(runtime.getSnapshot().lanRelayAvailable).toBe(false);
+    } finally { runtime.stop(); }
+  });
+
+  it('renders the HTTPS/APK explanation for cloud without randomUUID, subtle, or WebRTC', async () => {
+    localStorage.setItem('lantern.serverUrl', 'wss://signal.example/ws');
     vi.stubGlobal('isSecureContext', false);
     vi.stubGlobal('crypto', { getRandomValues });
     vi.stubGlobal('RTCPeerConnection', undefined);
     const runtime = new ClientRuntime();
     render(<App runtime={runtime} />);
-    expect(runtime.getSnapshot().problem).toBe('insecure');
+    await waitFor(() => expect(runtime.getSnapshot().problem).toBe('insecure'));
     expect(runtime.getSnapshot().status).toBe('stopped');
     expect(screen.getByText(/install the LanShare Android APK or use HTTPS/u)).toBeTruthy();
   });

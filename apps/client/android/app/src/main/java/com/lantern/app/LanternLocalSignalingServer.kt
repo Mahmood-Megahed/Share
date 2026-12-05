@@ -22,8 +22,12 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+private const val RELAY_HEADER_BYTES = 37
+private const val RELAY_MAX_PAYLOAD_BYTES = 131_072
+private const val RELAY_MAX_FRAME_BYTES = RELAY_HEADER_BYTES + RELAY_MAX_PAYLOAD_BYTES
+
 class LanternLocalSignalingServer(port: Int) : WebSocketServer(
-    InetSocketAddress("0.0.0.0", port), 1, listOf(Draft_6455(emptyList(), 65573)),
+    InetSocketAddress("0.0.0.0", port), 1, listOf(Draft_6455(emptyList(), RELAY_MAX_FRAME_BYTES)),
 ) {
     private class Peer(val socket: WebSocket) {
         val id = UUID.randomUUID().toString()
@@ -92,7 +96,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
     @Synchronized override fun onMessage(conn: WebSocket?, message: ByteBuffer?) {
         val peer = conn?.let { peers[it] } ?: return
         val frame = message?.duplicate() ?: return
-        if (frame.remaining() !in 38..65573) { evict(peer, "Invalid relay frame"); return }
+        if (frame.remaining() !in (RELAY_HEADER_BYTES + 1)..RELAY_MAX_FRAME_BYTES) { evict(peer, "Invalid relay frame"); return }
         val bytes = ByteArray(frame.remaining()); frame.get(bytes)
         if (bytes[36].toInt() !in 0..1) { evict(peer, "Invalid relay channel"); return }
         val session = sessions[String(bytes, 0, 36, Charsets.US_ASCII)]
@@ -307,11 +311,18 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
     private fun openRelay(peer: Peer, json: JSONObject) {
         val id = json.getString("sessionId")
         val other = find(json.getString("to"))
-        val session = sessions[id]
-        if (other == null || session == null || !session.matches(peer.id, other.id) || !canReach(peer, other)) { fail(peer, "SESSION_UNAVAILABLE", "Local relay requires a LAN negotiation"); return }
-        session.relayPeers.add(peer.id); session.updatedAt = System.currentTimeMillis()
-        send(other, envelope("relay.open").put("from", peer.id).put("sessionId", id))
-        if (session.relayPeers.size == 2) {
+        if (other == null || !canReach(peer, other)) { fail(peer, "SESSION_UNAVAILABLE", "Local relay requires a LAN negotiation"); return }
+        val existing = sessions[id]
+        if (existing != null && !existing.matches(peer.id, other.id)) { fail(peer, "SESSION_UNAVAILABLE", "Local relay requires a LAN negotiation"); return }
+        val active = existing ?: run {
+            if (sessions.values.any { it.matches(peer.id, other.id) } || listOf(peer.id, other.id).any { target -> sessions.values.count { it.initiator == target || it.receiver == target } >= 8 }) {
+                fail(peer, "SESSION_UNAVAILABLE", "Session already exists or negotiation limit reached"); return
+            }
+            Session(id, peer.id, other.id).also { sessions[id] = it }
+        }
+        if (active.relayPeers.add(peer.id)) send(other, envelope("relay.open").put("from", peer.id).put("sessionId", id))
+        active.updatedAt = System.currentTimeMillis()
+        if (active.relayPeers.size == 2) {
             send(peer, envelope("relay.ready").put("from", other.id).put("sessionId", id))
             send(other, envelope("relay.ready").put("from", peer.id).put("sessionId", id))
         }

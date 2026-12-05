@@ -267,11 +267,11 @@ export class SignalingClient implements SignalingPort {
       if (message.peer.id !== this.self?.id) { this.devices.set(message.peer.id, message.peer); this.publishDevices(); }
     } else if (message.type === 'server.shutdown') {
       this.retryAfterMs = Math.min(message.retryAfterMs, 2_147_483_647);
-      for (const listener of this.subscribers) listener(message);
+      for (const listener of [...this.subscribers]) listener(message);
       this.disconnect(socket, 4012, 'Server shutdown'); return;
     } else if (message.type === 'error') this.report(new Error(`${message.code}: ${message.message}`));
     if (!this.current(socket)) return;
-    for (const listener of this.subscribers) listener(message);
+    for (const listener of [...this.subscribers]) listener(message);
   }
   private async remember(token: string): Promise<void> { if (!this.tokens.includes(token)) await this.updateTokens([...this.tokens, token]); }
   private armAckWatchdog(socket: SocketLike): void {

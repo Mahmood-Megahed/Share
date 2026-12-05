@@ -111,16 +111,16 @@ describe('mobile LAN transport regressions', () => {
     expect(incoming.connection.transport.data.readyState).toBe('closed');
   });
 
-  it('caps local DataChannel setup at six seconds and leaves cloud failure on WebRTC', async () => {
+  it('caps local DataChannel setup at four seconds and leaves cloud failure on WebRTC', async () => {
     const connect = vi.spyOn(LanPeerConnection, 'connect').mockRejectedValue(new Error('UDP blocked'));
     const transport = { control: Object.assign(new EventTarget(), { readyState: 'open', close() {} }), data: Object.assign(new EventTarget(), { readyState: 'open', close() {} }), getMaxMessageSize: () => 65536, close() {} };
     const openRelay = vi.fn().mockRejectedValue(new Error('test relay'));
     const signaling = { send() {}, subscribe() { return () => {}; }, lanRelayAvailable: true, openRelay };
     const options = { signaling, peerId: randomUUID(), sessionId: randomUUID(), initiator: true, timeoutMs: 25_000 };
     await expect(connectTransferPeer(options)).rejects.toThrow('test relay');
-    expect(connect).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 6000 })); expect(openRelay).toHaveBeenCalledTimes(1);
+    expect(connect).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 4000 })); expect(openRelay).toHaveBeenCalledTimes(1);
     signaling.lanRelayAvailable = false; openRelay.mockResolvedValue(transport);
-    await expect(connectTransferPeer(options)).rejects.toThrow('UDP blocked');
+    await expect(connectTransferPeer({ ...options, preferLocalTcp: true })).rejects.toThrow('UDP blocked');
     expect(connect).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 25_000 })); expect(openRelay).toHaveBeenCalledTimes(1);
   });
 

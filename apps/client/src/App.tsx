@@ -58,7 +58,7 @@ function Transfer({ transfer, t, language, cancel, resume, discard }: { transfer
   const remaining = 100 - completed;
   const status = done ? t.complete : transfer.state === 'connecting' ? t.preparing : transfer.state === 'awaiting-consent' ? t.waiting : failed ? transfer.state === 'cancelled' ? t.cancelled : transfer.state === 'declined' ? t.declined : t.failed : transfer.direction === 'send' ? t.sending : t.receiving;
   return <motion.section className={`transfer-panel ${failed ? 'transfer-error' : ''}`} initial={{ y: 15, opacity: 0 }} animate={{ y: 0, opacity: 1 }} aria-label={status}>
-    <div className='flex items-center gap-3'><span className='transfer-icon'>{done ? <Check size={24} /> : <DeviceIcon type={transfer.peer.type} />}</span><div><p className='eyebrow'>{status}</p><h3 dir='auto'>{transfer.peer.name}</h3></div>{!done && !failed && <button className='quiet-button ms-auto' onClick={cancel}>{t.cancel}</button>}</div>
+    <div className='flex items-center gap-3'><span className='transfer-icon'>{done ? <Check size={24} /> : <DeviceIcon type={transfer.peer.type} />}</span><div><p className='eyebrow'>{status}</p><h3 dir='auto'>{transfer.peer.name}</h3>{transfer.transportKind && <small className='muted' dir='ltr' aria-label={t.activeTransport}>{transfer.transportKind === 'p2p' ? 'P2P' : 'LAN TCP'}</small>}</div>{!done && !failed && <button className='quiet-button ms-auto' onClick={cancel}>{t.cancel}</button>}</div>
     <div className='progress-heading'><strong dir='ltr'>{formatBytes(done ? p?.totalBytes ?? 0n : p?.bytesTransferred ?? 0n)} <span>/ {formatBytes(p?.totalBytes ?? 0n)}</span></strong><span>{completed}%</span></div>
     <div className='progress-track' role='progressbar' aria-valuemin={0} aria-valuemax={100} aria-valuenow={completed} aria-label={t.completed}><motion.div animate={{ width: `${completed}%` }} transition={{ duration: 0.25, ease: 'linear' }} /></div>
     <p className='percentages'>{language === 'ar' ? `${t.completed} ${completed}% · ${t.remaining} ${remaining}%` : `${completed}% ${t.completed} · ${remaining}% ${t.remaining}`}</p>
@@ -226,6 +226,7 @@ function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; 
       <option value='auto'>{t.modeAuto}</option><option value='lan'>{t.modeLan}</option><option value='cloud'>{t.modeCloud}</option>
     </select>
     <p className='muted settings-empty'>{t.connectionModeHint}</p>
+    <label className='visibility-toggle'><span><strong>{t.preferLocalTcp}</strong><small>{t.preferLocalTcpHint}</small></span><input type='checkbox' role='switch' aria-label={t.preferLocalTcp} checked={state.preferLocalTcp ?? false} onChange={(event) => runtime.setPreferLocalTcp?.(event.target.checked)} /></label>
     {state.connectionMode !== 'cloud' && <button className='secondary-button' disabled={transferBusy || state.discovering} onClick={() => runtime.rescanLan?.()}>{state.discovering ? t.scanningLan : t.rescanLan}</button>}
     {isNativeAndroid() && <button className='secondary-button' disabled={transferBusy || state.hostingOffline} onClick={() => runtime.hostOfflineRoom?.()}><Wifi size={17} />{t.hostOfflineRoom}</button>}
     {state.status === 'online' && state.connectionRoute && <p className='pair-notice' role='status'>{state.hostingOffline ? t.hostingOffline : state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling}</p>}
@@ -250,7 +251,7 @@ function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; 
     <h2 className='settings-subtitle'>{language === 'ar' ? 'البيانات المنقولة محليًا' : 'Offline transfers'}</h2>
     <p className='muted settings-empty' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
     <button className='quiet-button' onClick={() => runtime.resetLanBytesSaved?.()}>{language === 'ar' ? 'إعادة تعيين العداد' : 'Reset data-saved counter'}</button>
-    <small className='settings-version' dir='ltr'>LanShare v1.0.1</small>
+    <small className='settings-version' dir='ltr'>LanShare v1.0.2</small>
   </Sheet>;
 }
 function HistorySection({ history, runtime, t, language, adapter, android, busy, onForward }: { history: readonly TransferHistoryEntry[]; runtime: ClientModel; t: Text; language: Language; adapter?: PlatformAdapter | undefined; android: boolean; busy: boolean; onForward: (entry: TransferHistoryEntry) => Promise<void> }) {

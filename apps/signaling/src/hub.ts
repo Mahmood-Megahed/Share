@@ -24,6 +24,9 @@ interface Session { id: string; initiator: string; receiver: string; answered: b
 
 const tokenHash = (token: string): string => createHash('sha256').update(token).digest('hex');
 const decoder = new TextDecoder('utf-8', { fatal: true });
+export const RELAY_HEADER_BYTES = 37;
+export const RELAY_MAX_PAYLOAD_BYTES = 131_072;
+export const RELAY_MAX_FRAME_BYTES = RELAY_HEADER_BYTES + RELAY_MAX_PAYLOAD_BYTES;
 
 export class SignalingHub {
   private readonly peers = new Map<string, Peer>();
@@ -394,13 +397,27 @@ export class SignalingHub {
   }
 
   private openRelay(peer: Peer, to: string, sessionId: string): void {
-    const other = this.peers.get(to), session = this.sessions.get(sessionId);
-    if (!this.relayAllowed(peer) || !other || !this.relayAllowed(other) || !this.canReach(peer, other) || !session || !(session.initiator === peer.id && session.receiver === to || session.receiver === peer.id && session.initiator === to)) {
+    const other = this.peers.get(to);
+    if (!this.relayAllowed(peer) || !other || !this.relayAllowed(other) || !this.canReach(peer, other)) {
       this.fail(peer, 'SESSION_UNAVAILABLE', 'Local relay requires an authorized LAN negotiation'); return;
     }
-    session.relayPeers ??= new Set(); session.relayPeers.add(peer.id); session.updatedAt = Date.now();
-    this.send(other, { version: 1, type: 'relay.open', from: peer.id, sessionId });
-    if (session.relayPeers.size === 2) {
+    let session = this.sessions.get(sessionId);
+    if (session === undefined) {
+      if (this.sessionCount(peer.id) >= this.config.maxSessionsPerDevice || this.sessionCount(other.id) >= this.config.maxSessionsPerDevice) {
+        this.fail(peer, 'SESSION_UNAVAILABLE', 'Session already exists or negotiation limit reached'); return;
+      }
+      const existing = [...this.sessions.values()].some((entry) => entry.initiator === peer.id && entry.receiver === other.id || entry.initiator === other.id && entry.receiver === peer.id);
+      if (existing) { this.fail(peer, 'SESSION_UNAVAILABLE', 'A negotiation with this peer is already active'); return; }
+      session = { id: sessionId, initiator: peer.id, receiver: other.id, answered: false, updatedAt: Date.now() };
+      this.sessions.set(sessionId, session);
+    } else if (!(session.initiator === peer.id && session.receiver === to || session.receiver === peer.id && session.initiator === to)) {
+      this.fail(peer, 'SESSION_UNAVAILABLE', 'Local relay requires an authorized LAN negotiation'); return;
+    }
+    session.relayPeers ??= new Set();
+    const wasMember = session.relayPeers.has(peer.id);
+    session.relayPeers.add(peer.id); session.updatedAt = Date.now();
+    if (!wasMember && !this.send(other, { version: 1, type: 'relay.open', from: peer.id, sessionId })) return;
+    if (session.relayPeers.size === 2 && !wasMember) {
       this.send(peer, { version: 1, type: 'relay.ready', from: to, sessionId });
       this.send(other, { version: 1, type: 'relay.ready', from: peer.id, sessionId });
     }
@@ -408,7 +425,7 @@ export class SignalingHub {
 
   private relayBinary(peer: Peer, raw: RawData): void {
     const bytes = Array.isArray(raw) ? Buffer.concat(raw) : raw instanceof ArrayBuffer ? Buffer.from(raw) : raw;
-    if (!this.relayAllowed(peer) || bytes.length <= 37 || bytes.length > 65_573 || bytes[36] === undefined || bytes[36] > 1) { this.evict(peer, 1003, 'Invalid local relay frame'); return; }
+    if (!this.relayAllowed(peer) || bytes.length <= RELAY_HEADER_BYTES || bytes.length > RELAY_MAX_FRAME_BYTES || bytes[36] === undefined || bytes[36] > 1) { this.evict(peer, 1003, 'Invalid local relay frame'); return; }
     const session = this.sessions.get(bytes.toString('ascii', 0, 36));
     const other = session && this.peers.get(session.initiator === peer.id ? session.receiver : session.initiator);
     if (!session || !session.relayPeers?.has(peer.id) || session.relayPeers.size !== 2 || !other || !this.relayAllowed(other) || !this.canReach(peer, other)) { this.evict(peer, 1008, 'Unauthorized relay session'); return; }
