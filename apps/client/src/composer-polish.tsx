@@ -4,6 +4,7 @@ import type { SourceTree, ReadableSource } from '@lantern/transfer-core';
 import type { ClientModel, ClientSnapshot } from './runtime';
 import { formatBytes, words, type Language } from './preferences';
 import { sourcePreview } from './sources';
+import { deferSourceCleanup } from './transfer-queue';
 import { ThumbnailUrls } from './staging';
 import { diagnosticHost, diagnosticSummary, diagnosticsPayload } from './diagnostics';
 import { nativeAndroid } from './server-url';
@@ -28,7 +29,7 @@ function Thumbnail({ source, mime }: { source: ReadableSource; mime: string }) {
       }
       if (active && blob) setUrl(urls.create(blob));
     })().catch(() => undefined);
-    return () => { active = false; urls.clear(); };
+    return () => { active = false; deferSourceCleanup(source, () => urls.clear()); };
   }, [source, mime]);
   return url ? <img className='staged-thumbnail' src={url} alt='' decoding='async' /> : <FileIcon size={20} aria-hidden='true' />;
 }

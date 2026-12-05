@@ -1,3 +1,4 @@
+import { createGuestDrop, type DropSession } from './guest-drop';
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import { ArrowUpRight, Check, File as FileIcon, Folder, Globe, Laptop, LoaderCircle, Monitor, Moon, Pencil, Radio, Settings2, ShieldCheck, Smartphone, Sun, Tablet, Wifi, X } from 'lucide-react';
@@ -108,6 +109,31 @@ function TextCard({ text, t }: { text: string; t: Text }) {
 function PhoneJoinSheet({ urls, t, onClose }: { urls: readonly string[]; t: Text; onClose: () => void }) {
   const [selected, setSelected] = useState(urls[0] ?? '');
   return <Sheet title={t.openPhone} onClose={onClose}><div className='pair-display'><p className='muted'>{t.phoneHint}</p>{selected && <QrDisplay payload={selected} label={t.openPhone} />}<label className='input-label' htmlFor='lan-address'>{t.lanAddress}</label><select id='lan-address' className='name-input' dir='ltr' value={selected} onChange={(event) => setSelected(event.target.value)}>{urls.map((url) => <option key={url} value={url}>{url}</option>)}</select><CopyButton value={selected} t={t} />{selected.startsWith('http:') && <p className='muted settings-empty'>{t.lanSecureHint}</p>}</div></Sheet>;
+}
+function GuestDropSheet({ session, language, t, onClose }: { session: DropSession; language: Language; t: Text; onClose: () => void }) {
+  const [status, setStatus] = useState({ running: true, downloads: 0 });
+  const [now, setNow] = useState(Date.now());
+  const [error, setError] = useState(false);
+  const [url, setUrl] = useState(session.urls[0] ?? '');
+  const ar = language === 'ar';
+  useEffect(() => {
+    let active = true; let polling = false;
+    const timer = setInterval(() => {
+      setNow(Date.now());
+      if (!polling) { polling = true; void session.status().then((value) => { if (active) { setStatus((previous) => ({ ...previous, ...value })); setError(false); } }).catch(() => { if (active) setError(true); }).finally(() => { polling = false; }); }
+    }, 1000);
+    return () => { active = false; clearInterval(timer); };
+  }, [session]);
+  const seconds = Math.max(0, Math.ceil((session.expiresAt - now) / 1000));
+  const stop = () => { void session.stop().then(onClose).catch(() => setError(true)); };
+  return <Sheet title={ar ? 'مشاركة برابط مباشر' : 'Share via Direct Link'} onClose={stop}><div className='pair-display'>
+    {status.running && seconds > 0 && <QrDisplay payload={url} label={t.qrCode} />}
+    <select className='name-input' aria-label={t.lanAddress} dir='ltr' value={url} onChange={(event) => setUrl(event.target.value)}>{session.urls.map((value) => <option key={value}>{value}</option>)}</select><CopyButton value={url} t={t} />
+    <p role='status'>{seconds}s · {!status.running || !seconds ? (ar ? 'انتهت المشاركة' : 'Sharing ended') : (ar ? 'جاهز للتنزيل' : 'Ready to download')} · {status.downloads} {ar ? 'تنزيلات مكتملة' : 'completed downloads'}</p>
+    <p className='muted'>{ar ? 'افتح الرابط على نفس شبكة Wi-Fi. الرابط متاح لمن يملكه لمدة 10 دقائق.' : 'Open on the same Wi-Fi network. Anyone with this link can download for 10 minutes.'}</p>
+    {error && <p role='alert'>{ar ? 'تعذر تحديث الرابط أو إيقافه.' : 'Could not update or stop the link. Try again.'}</p>}
+    <button className='secondary-button' onClick={stop}>{ar ? 'إيقاف الرابط' : 'Stop Sharing'}</button>
+  </div></Sheet>;
 }
 function cameraAvailable(): boolean {
   return typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia &&
@@ -258,6 +284,14 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   const selectionRef = useRef<SourceTree | null>(null);
   const mounted = useRef(true);
   const [selectedPeer, setSelectedPeer] = useState('');
+  const [multi, setMulti] = useState(false);
+  const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
+  const [guestDrop, setGuestDrop] = useState<DropSession | null>(null);
+  const guestRef = useRef<DropSession | null>(null);
+  const [creatingDrop, setCreatingDrop] = useState(false);
+  const [dropError, setDropError] = useState(false);
+  const [oneTime, setOneTime] = useState(false);
+  useEffect(() => () => { void guestRef.current?.stop().catch(() => undefined); }, []);
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(state.profile.name);
   const [dragging, setDragging] = useState(false);
@@ -288,7 +322,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   useEffect(() => {
     if (nativeAndroid) return;
     return watchDesktopInput({
-      busy,
+      busy: false,
       files: (tree) => { stage(tree); setTextComposer(false); setLocalError(false); },
       text: (value) => { setTextDraft(value); setTextComposer(true); setTextError(false); },
       dragging: setDragging,
@@ -419,7 +453,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   };
   useEffect(() => {
     const submit = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.key !== 'Enter' || busy || state.status !== 'online') return;
+      if (!(event.ctrlKey || event.metaKey) || event.key !== 'Enter' || state.status !== 'online') return;
       const peer = state.devices.find((device) => device.id === selectedPeer);
       if (!peer || state.incoming || settings || pairing || state.pairRequest || phoneJoin) return;
       if (textComposer && textDraft.trim() && textBytes <= MAX_TEXT_BYTES) { event.preventDefault(); setTextComposer(false); setTextDraft(''); void runtime.sendText?.(textDraft, peer); }
@@ -428,6 +462,12 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     document.addEventListener('keydown', submit);
     return () => document.removeEventListener('keydown', submit);
   });
+  const multiControls = <><button className='quiet-button' aria-pressed={multi} onClick={() => { setMulti(!multi); setSelectedPeers([]); }}>{language === 'ar' ? 'تحديد عدة أجهزة' : 'Multi-Select'}</button>{multi && <div className='target-list'>{state.devices.map((peer) => <label className='device-card' key={peer.id}><input type='checkbox' checked={selectedPeers.includes(peer.id)} onChange={() => setSelectedPeers((ids) => ids.includes(peer.id) ? ids.filter((id) => id !== peer.id) : [...ids, peer.id])} /><span dir='auto'>{peer.name}</span></label>)}<button className='primary-button' disabled={state.status !== 'online' || !selectedPeers.length || (textComposer ? !textDraft.trim() || textBytes > MAX_TEXT_BYTES : !selection)} onClick={() => {
+    const peers = state.devices.filter((peer) => selectedPeers.includes(peer.id));
+    if (textComposer) { runtime.sendTextMany?.(textDraft, peers); setTextDraft(''); setTextComposer(false); }
+    else if (selection) { runtime.sendMany?.(selection, peers); selectionRef.current = null; setSelection(null); }
+    setSelectedPeers([]);
+  }}>{language === 'ar' ? 'إرسال إلى المحدد' : 'Send to selected'} ({selectedPeers.length})</button></div>}</>;
   const peerPicker = <select className='name-input' title='Ctrl / ⌘ + Enter' aria-label={t.choose} value={selectedPeer} onChange={(event) => setSelectedPeer(event.target.value)}><option value=''>{t.choose}</option>{state.devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select>;
   const incoming = state.incoming;
   return <MotionConfig reducedMotion='user'><div className='app-shell'>
@@ -436,10 +476,11 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
       <section className='hero'><span className='network-pill'><span className={state.status === 'online' ? 'live-dot' : 'status-dot'} />{state.discovering ? t.scanningLan : state.status === 'online' && state.connectionRoute ? state.hostingOffline ? t.hostingOffline : state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling : t[state.status]}</span>{(state.status !== 'online' || state.hostingOffline) && <button className='quiet-button' disabled={state.discovering || busy} onClick={() => runtime.rescanLan?.()}>{state.discovering ? t.scanningLan : t.rescanLan}</button>}<h1>{t.nearby}</h1><p className='hero-intro'>{t.intro}</p><p className='hero-description'>{t.description}</p>
         <div className='radar' aria-hidden='true'><i /><i /><i /><div className='radar-orbit orbit-one'><Smartphone size={19} /></div><div className='radar-orbit orbit-two'><Laptop size={21} /></div><div className='radar-center'><Radio size={43} strokeWidth={1.2} /></div><span className='radar-spark' /></div>
-        <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()} disabled={busy}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()} disabled={busy}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'><button className='secondary-button' disabled={busy} onClick={() => setTextComposer(true)}>{t.sendText}</button>{lanUrls.length > 0 && <button className='secondary-button' onClick={() => setPhoneJoin(true)}><Smartphone size={17} />{t.openPhone}</button>}<button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
+        <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'><button className='secondary-button' onClick={() => setTextComposer(true)}>{t.sendText}</button>{lanUrls.length > 0 && <button className='secondary-button' onClick={() => setPhoneJoin(true)}><Smartphone size={17} />{t.openPhone}</button>}<button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
         {isNativeAndroid() && state.status !== 'online' && <button className='secondary-button' disabled={busy || state.hostingOffline} onClick={() => runtime.hostOfflineRoom?.()}><Wifi size={17} />{t.hostOfflineRoom}</button>}
         <input ref={files} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.browse} data-testid='files-input' onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} /><input ref={folders} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.folders} onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} />
       </section>
+      {!!state.queue?.length && <section className='transfer-panel' aria-label={language === 'ar' ? 'الطابور' : 'Queue'}><div className='section-heading'><h2>{language === 'ar' ? 'الطابور' : 'Queue'} ({state.queue.length})</h2><button className='quiet-button' onClick={() => runtime.clearQueue?.()}>{language === 'ar' ? 'مسح الطابور' : 'Clear queue'}</button></div><ul>{state.queue.map((job) => <li className='device-card' key={job.id}><span dir='auto'>{job.peer.name} · {job.name}</span><button className='icon-button ms-auto' aria-label={`${t.removeItem} ${job.peer.name}`} onClick={() => runtime.removeQueued?.(job.id)}>×</button></li>)}</ul></section>}
       {state.active && <Transfer transfer={state.active} t={t} language={language} cancel={() => runtime.cancel()} resume={() => { void runtime.resume?.(); }} discard={() => { void runtime.discard?.(); }} />}
       <section className='devices-section'><div className='section-heading'><h2>{t.devices}<span className='count-badge'>{state.devices.length}</span></h2><span className='scanning-indicator'><Wifi size={14} />{t[state.status]}</span></div>
         <AnimatePresence mode='popLayout'>{state.devices.length ? <motion.div className='device-grid' initial={{ opacity: 0 }} animate={{ opacity: 1 }}>{state.devices.map((device) => <motion.div key={device.id} layout initial={{ y: 8, opacity: 0 }} animate={{ y: 0, opacity: 1 }}><DeviceCard device={device} t={t} /></motion.div>)}</motion.div> : <motion.div className='empty-devices' initial={{ opacity: 0 }} animate={{ opacity: 1 }}><span className='empty-icon'><Radio size={24} strokeWidth={1.4} /></span><strong>{t.empty}</strong><p>{t.emptyHint}</p></motion.div>}</AnimatePresence>
@@ -449,9 +490,10 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       <HistorySection history={state.history} runtime={runtime} t={t} language={language} adapter={platformAdapter} android={nativeAndroid} busy={busy} onForward={forward} />
       <div className='trust-row'><span><ShieldCheck size={15} />{t.private}</span><span><Wifi size={15} />{t.direct}</span><span><Check size={15} />{t.encrypted}</span></div>
     </main><footer><span className='footer-mark'>LanShare.</span><span>{t.footer}</span><span className='footer-hint'>{t.hint}</span></footer>
-    {textComposer && !incoming && <Sheet title={t.sendText} onClose={() => setTextComposer(false)}><label className='input-label' htmlFor='text-drop'>{t.textHint}</label><textarea autoFocus id='text-drop' className='payload-input text-composer' dir='auto' value={textDraft} maxLength={MAX_TEXT_BYTES} onChange={(event) => setTextDraft(event.target.value)} aria-describedby='text-budget' /><p id='text-budget' className='muted text-budget' role='status'>{textBytes > MAX_TEXT_BYTES ? t.textLimit : `${textBytes.toLocaleString()} / 65,536 B`}</p><h2 className='settings-subtitle'>{t.choose}</h2>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} t={t} disabled={busy || state.status !== 'online' || !textDraft.trim() || textBytes > MAX_TEXT_BYTES} onClick={() => { const text = textDraft; setTextComposer(false); setTextDraft(''); void runtime.sendText?.(text, device); }} />)}{!state.devices.length && <p className='muted settings-empty'>{t.emptyHint}</p>}</div></Sheet>}
+    {textComposer && !incoming && <Sheet title={t.sendText} onClose={() => setTextComposer(false)}><label className='input-label' htmlFor='text-drop'>{t.textHint}</label><textarea autoFocus id='text-drop' className='payload-input text-composer' dir='auto' value={textDraft} maxLength={MAX_TEXT_BYTES} onChange={(event) => setTextDraft(event.target.value)} aria-describedby='text-budget' /><p id='text-budget' className='muted text-budget' role='status'>{textBytes > MAX_TEXT_BYTES ? t.textLimit : `${textBytes.toLocaleString()} / 65,536 B`}</p><h2 className='settings-subtitle'>{t.choose}</h2>{multiControls}{!multi && <>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} t={t} disabled={state.status !== 'online' || !textDraft.trim() || textBytes > MAX_TEXT_BYTES} onClick={() => { const text = textDraft; setTextComposer(false); setTextDraft(''); void runtime.sendText?.(text, device); }} />)}{!state.devices.length && <p className='muted settings-empty'>{t.emptyHint}</p>}</div></>}</Sheet>}
+    {guestDrop && <GuestDropSheet session={guestDrop} language={language} t={t} onClose={() => { guestRef.current = null; setGuestDrop(null); }} />}
     {phoneJoin && lanUrls.length > 0 && <PhoneJoinSheet urls={lanUrls} t={t} onClose={() => setPhoneJoin(false)} />}
-    {selection && !textComposer && !incoming && <Sheet title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p><StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} /><div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} onClick={() => target(device)} t={t} disabled={busy || state.status !== 'online'} />)}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</div></Sheet>}
+    {selection && !guestDrop && !textComposer && !incoming && <Sheet title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p><StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><label><input type='checkbox' checked={oneTime} onChange={(event) => setOneTime(event.target.checked)} />{language === 'ar' ? 'تنزيل لمرة واحدة' : 'One-time download'}</label><button className='secondary-button' disabled={creatingDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid, oneTime).then(async (session) => { if (!mounted.current) { await session.stop(); return; } guestRef.current = session; setGuestDrop(session); }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{!multi && <>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} onClick={() => target(device)} t={t} disabled={state.status !== 'online'} />)}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</div></>}</Sheet>}
     {pairing && !state.pairRequest && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}
     {state.pairRequest && <PairRequestSheet request={state.pairRequest} runtime={runtime} t={t} now={now} />}
     {settings && <SettingsSheet state={state} runtime={runtime} t={t} onClose={() => setSettings(false)} />}

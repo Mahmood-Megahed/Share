@@ -175,3 +175,36 @@ describe('composer keyboard controls', () => {
     fireEvent.keyDown(document, { key: 'Escape' }); expect(screen.queryByRole('dialog')).toBeNull();
   });
 });
+
+ describe('LAN Guest Drop and multi-peer composer', () => {
+  it('stages a batch while busy and submits two selected peers together', async () => {
+    const runtime = model({ devices: [device, { ...device, id: 'second', name: 'Phone' }], active: { id: 'busy', peer: device, direction: 'send', state: 'connecting', primaryName: 'old', fileCount: 1, folderCount: 0, totalBytes: '3', verified: false, progress: null } });
+    runtime.sendMany = vi.fn(); render(<App runtime={runtime} />);
+    fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['new'], 'new.txt')] } });
+    await userEvent.click(screen.getByRole('button', { name: 'Multi-Select' }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Studio laptop' }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Phone' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Send to selected (2)' }));
+    expect(runtime.sendMany).toHaveBeenCalledWith(expect.objectContaining({ manifest: expect.objectContaining({ fileCount: 1 }) }), runtime.getSnapshot().devices);
+    expect(runtime.send).not.toHaveBeenCalled();
+  });
+  it('creates a LAN drop, displays its URL and countdown, and revokes on Stop Sharing', async () => {
+    const request = vi.fn(async (_url: string, options?: RequestInit) => new Response(JSON.stringify(options?.method === 'POST' ? { token: 'token', urls: ['http://192.168.1.2:3000/drop/token'], expiresAt: Date.now() + 600000 } : {}), { status: 200 }));
+    vi.stubGlobal('fetch', request);
+    render(<App runtime={model({ connectionMode: 'lan', connectionRoute: 'lan' })} />);
+    fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['hello'], 'hello.txt')] } });
+    await userEvent.click(screen.getByRole('button', { name: 'Share via Direct Link' }));
+    expect(await screen.findByRole('dialog', { name: 'Share via Direct Link' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'http://192.168.1.2:3000/drop/token' })).toBeTruthy();
+    expect(screen.getByText(/Ready to download/)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'Stop Sharing' }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith('/api/drops/token', expect.objectContaining({ method: 'DELETE' })));
+  });
+  it('hides Direct Link in cloud mode and exposes queue removal and clear controls', async () => {
+    const runtime = model({ connectionMode: 'cloud', connectionRoute: 'cloud', queue: [{ id: 'q', peer: device, name: 'queued.txt' }] });
+    runtime.removeQueued = vi.fn(); runtime.clearQueue = vi.fn(); render(<App runtime={runtime} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Remove Studio laptop' })); expect(runtime.removeQueued).toHaveBeenCalledWith('q');
+    await userEvent.click(screen.getByRole('button', { name: 'Clear queue' })); expect(runtime.clearQueue).toHaveBeenCalledOnce();
+    fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['x'], 'x.txt')] } }); expect(screen.queryByRole('button', { name: 'Share via Direct Link' })).toBeNull();
+  });
+});

@@ -1,0 +1,149 @@
+package com.lantern.app
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.util.Base64
+import com.getcapacitor.JSArray
+import com.getcapacitor.JSObject
+import java.io.Closeable
+import java.io.InputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLEncoder
+import java.security.SecureRandom
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class LanternGuestDropServer(
+    private val resolver: ContentResolver,
+    private val uri: Uri,
+    name: String,
+    private val size: Long,
+    private val oneTime: Boolean,
+) : Closeable {
+    val token: String = ByteArray(24).also { SecureRandom().nextBytes(it) }.let {
+        Base64.encodeToString(it, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+    private val expiresAt = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)
+    private val stopped = AtomicBoolean(false)
+    private val downloading = AtomicBoolean(false)
+    private val downloads = AtomicInteger(0)
+    private val connections = ConcurrentHashMap.newKeySet<Socket>()
+    private val streams = ConcurrentHashMap.newKeySet<InputStream>()
+    private val worker = Executors.newSingleThreadExecutor()
+    private val expiry = Executors.newSingleThreadScheduledExecutor()
+    private val filename = name.filterNot { Character.isISOControl(it) }.replace('/', '_').replace('\\', '_').take(180).ifBlank { "download" }
+    private val addresses = wifiAddresses()
+    private val server = ServerSocket()
+
+    init {
+        try {
+            require(uri.scheme == "content" && size >= 0 && addresses.isNotEmpty()) { "A Wi-Fi content source is required" }
+            server.bind(java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 4)
+            server.soTimeout = 1000
+            worker.execute { acceptLoop() }
+            expiry.schedule({ close() }, 10, TimeUnit.MINUTES)
+        } catch (error: Exception) { close(); throw error }
+    }
+
+    fun status(): JSObject = JSObject().put("token", token).put("expiresAt", expiresAt)
+        .put("urls", JSArray(addresses.map { "http://$it:${server.localPort}/drop/$token" }))
+        .put("downloads", downloads.get()).put("running", !stopped.get() && System.currentTimeMillis() < expiresAt)
+
+    private fun acceptLoop() {
+        while (!stopped.get()) {
+            try {
+                val socket = server.accept()
+                connections.add(socket)
+                if (stopped.get()) { connections.remove(socket); socket.close(); break }
+                socket.use { serve(it) }
+                connections.remove(socket)
+            } catch (_: java.net.SocketTimeoutException) { /* Check stop between accepts. */ }
+            catch (_: Exception) { if (stopped.get()) break }
+        }
+    }
+
+    private fun serve(socket: Socket) {
+        try {
+            socket.soTimeout = 5000
+            val input = socket.getInputStream()
+            val request = StringBuilder()
+            while (request.length < 8192 && !request.endsWith("\r\n\r\n")) {
+                val value = input.read()
+                if (value < 0) return
+                request.append(value.toChar())
+            }
+            val first = request.toString().substringBefore("\r\n").split(' ')
+            val remote = socket.inetAddress
+            val local = remote is Inet4Address && privateIpv4(remote.hostAddress ?: "")
+            if (!local || !request.endsWith("\r\n\r\n") || first.size != 3 || first[0] != "GET" || first[1] != "/drop/$token" || stopped.get() || System.currentTimeMillis() >= expiresAt || !downloading.compareAndSet(false, true)) {
+                socket.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                return
+            }
+            try {
+                val source = resolver.openInputStream(uri) ?: return
+                streams.add(source)
+                try {
+                    source.use { stream ->
+                        if (stopped.get()) return
+                        val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20").replace("*", "%2A")
+                        val fallback = filename.map { if (it.code in 32..126 && it !in "\"\\;") it else '_' }.joinToString("")
+                        val header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $size\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+                        val output = socket.getOutputStream()
+                        output.write(header.toByteArray(Charsets.US_ASCII))
+                        val buffer = ByteArray(64 * 1024)
+                        var remaining = size
+                        while (remaining > 0 && !stopped.get()) {
+                            val count = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                            if (count < 0) return
+                            if (count == 0) continue
+                            output.write(buffer, 0, count)
+                            remaining -= count
+                        }
+                        if (remaining == 0L && !stopped.get()) {
+                            output.flush()
+                            downloads.incrementAndGet()
+                            if (oneTime) close()
+                        }
+                    }
+                } finally { streams.remove(source) }
+            } finally { downloading.set(false) }
+        } finally { connections.remove(socket) }
+    }
+
+    override fun close() {
+        if (!stopped.compareAndSet(false, true)) return
+        runCatching { server.close() }
+        connections.forEach { runCatching { it.close() } }
+        streams.forEach { runCatching { it.close() } }
+        connections.clear()
+        streams.clear()
+        expiry.shutdownNow()
+        worker.shutdownNow()
+    }
+
+    companion object {
+        private fun privateIpv4(address: String): Boolean {
+            val parts = address.split('.').map { it.toIntOrNull() }
+            if (parts.size != 4 || parts.any { it == null || it !in 0..255 }) return false
+            return parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && (parts[1]?.let { it in 16..31 } == true)
+        }
+        private fun wifiAddresses(): List<String> {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            return Collections.list(interfaces).filter { network ->
+                val name = network.name.lowercase(java.util.Locale.ROOT)
+                network.isUp && !network.isLoopback && !network.isVirtual &&
+                    listOf("wlan", "swlan", "ap", "softap", "wifi", "p2p").any { name.startsWith(it) } &&
+                    listOf("rmnet", "ccmni", "pdp", "tun", "ppp").none { name.startsWith(it) }
+            }.flatMap { Collections.list(it.inetAddresses) }.filterIsInstance<Inet4Address>()
+                .filterNot { it.isLoopbackAddress }.mapNotNull { it.hostAddress }.filter { privateIpv4(it) }.distinct()
+        }
+    }
+}

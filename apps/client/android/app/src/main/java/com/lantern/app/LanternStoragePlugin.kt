@@ -40,6 +40,9 @@ import java.util.concurrent.Executors
 class LanternStoragePlugin : Plugin() {
     private val io: ExecutorService = Executors.newSingleThreadExecutor()
     private val sources = ConcurrentHashMap<String, SourceHandle>()
+    private val guestLock = Any()
+    private var destroyed = false
+    @Volatile private var guestDrop: LanternGuestDropServer? = null
     private val destinations = ConcurrentHashMap<String, DestinationHandle>()
 
     private data class Metadata(val name: String, val size: Long, val mime: String)
@@ -98,6 +101,7 @@ class LanternStoragePlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
+        synchronized(guestLock) { destroyed = true; guestDrop?.close(); guestDrop = null }
         io.execute {
             sources.values.forEach { runCatching { it.close() } }
             destinations.values.forEach { runCatching { deleteDestination(it) } }
@@ -106,6 +110,40 @@ class LanternStoragePlugin : Plugin() {
         }
         io.shutdown()
         super.handleOnDestroy()
+    }
+
+    @PluginMethod
+    fun startGuestDrop(call: PluginCall) {
+        val handle = call.getString("handle") ?: return call.reject("Missing source handle")
+        io.execute {
+            try {
+                val source = sources[handle] ?: throw IllegalStateException("Source expired")
+                guestDrop?.close()
+                guestDrop = null
+                val name = metadata(source.uri).name
+                val server = LanternGuestDropServer(context.contentResolver, source.uri, name, source.size, call.getBoolean("oneTime") == true)
+                synchronized(guestLock) {
+                    if (destroyed) { server.close(); throw IllegalStateException("Plugin destroyed") }
+                    guestDrop = server
+                }
+                call.resolve(server.status())
+            } catch (error: Exception) { call.reject("Could not create direct link", error) }
+        }
+    }
+
+    @PluginMethod
+    fun getGuestDropStatus(call: PluginCall) {
+        val server = guestDrop ?: return call.reject("Unknown direct link")
+        if (call.getString("token") != server.token) return call.reject("Unknown direct link")
+        call.resolve(server.status())
+    }
+
+    @PluginMethod
+    fun stopGuestDrop(call: PluginCall) {
+        val server = guestDrop ?: return call.resolve()
+        if (call.getString("token") != server.token) return call.reject("Unknown direct link")
+        server.close()
+        call.resolve(server.status())
     }
 
     @PluginMethod
