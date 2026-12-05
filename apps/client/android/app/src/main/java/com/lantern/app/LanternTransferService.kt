@@ -9,17 +9,13 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.Locale
 
 class LanternTransferService : Service() {
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
     private var transferred = 0L
     private var total = 0L
     private var speedBytesPerSecond = 0.0
@@ -45,16 +41,16 @@ class LanternTransferService : Service() {
                         .setAutoCancel(true).setTimeoutAfter(8000).build()
                     runCatching { getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID + 1, notification) }
                 }
-                releaseLocks(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId)
+                releaseTransferState(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId)
             }
             ACTION_CANCEL -> {
                 runCatching { cancelAction?.invoke() }
-                releaseLocks()
+                releaseTransferState()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(startId)
             }
             ACTION_STOP -> {
-                releaseLocks()
+                releaseTransferState()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(startId)
             }
@@ -78,11 +74,10 @@ class LanternTransferService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: RuntimeException) {
-            releaseLocks()
+            releaseTransferState()
             stopSelf()
             return
         }
-        acquireLocks()
         lastNotificationAt = System.currentTimeMillis()
     }
 
@@ -113,26 +108,8 @@ class LanternTransferService : Service() {
             .build()
     }
 
-    private fun acquireLocks() {
-        if (wakeLock?.isHeld != true) {
-            wakeLock = getSystemService(PowerManager::class.java)
-                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:LanternTransfer")?.also { it.acquire() }
-        }
-        if (wifiLock?.isHeld != true) {
-            val manager = applicationContext.getSystemService(WifiManager::class.java) ?: return
-            @Suppress("DEPRECATION")
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            @Suppress("DEPRECATION")
-            wifiLock = manager.createWifiLock(mode, "$packageName:LanternTransferWifi").also { it.acquire() }
-        }
-    }
-
-    private fun releaseLocks() {
+    private fun releaseTransferState() {
         LanternNativeUiPlugin.clearTransferActive()
-        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
-        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
-        wakeLock = null
-        wifiLock = null
     }
 
     private fun createNotificationChannel() {
@@ -155,13 +132,14 @@ class LanternTransferService : Service() {
     private fun formatSpeed(value: Double): String = String.format(Locale.ROOT, "%.2f MB/s", value / 1_000_000.0)
 
     override fun onTimeout(startId: Int, foregroundServiceType: Int) {
-        releaseLocks()
+        runCatching { cancelAction?.invoke() }
+        releaseTransferState()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
 
     override fun onDestroy() {
-        releaseLocks()
+        releaseTransferState()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

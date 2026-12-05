@@ -1,5 +1,6 @@
 package com.lantern.app
 
+import android.content.Context
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,7 +26,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-class LanternLanStreamServer(cache: File, private val notify: (String, String, String, Int, String?, String?) -> Unit) : Closeable {
+class LanternLanStreamServer(private val context: Context, cache: File, private val notify: (String, String, String, Int, String?, String?) -> Unit) : Closeable {
     private class Entry(val index: Int, val path: String, val size: Long, val file: File) {
         val uploading = AtomicBoolean(false)
         @Volatile var sha256: String? = null
@@ -152,6 +153,7 @@ class LanternLanStreamServer(cache: File, private val notify: (String, String, S
         if (session == null || file == null || session.stopped.get() || session.expiresAt <= System.currentTimeMillis() || (headers["x-lanshare-session"] ?: query["sessionId"]) != session.id) { reply(socket, 404, headers = cors); return }
         if (session.accepted?.contains(file.index) != true) { reply(socket, 403, headers = cors); return }
         session.sockets.add(socket)
+        var transferLocks: LanternTransferLocks? = null
         try {
             if (session.stopped.get()) return
             when {
@@ -166,6 +168,7 @@ class LanternLanStreamServer(cache: File, private val notify: (String, String, S
                     if (file.sha256 != null || !file.uploading.compareAndSet(false, true)) { reply(socket, 409, headers = cors); return }
                     val digest = MessageDigest.getInstance("SHA-256"); var remaining = file.size - offset; var lastProgress = 0L
                     try {
+                        transferLocks = LanternTransferLocks(context)
                         if (file.file.length() != offset) { reply(socket, 409, headers = cors + mapOf("Upload-Offset" to file.file.length().toString())); return }
                         if (session.directory.usableSpace < remaining + 16 * 1024 * 1024L) { reply(socket, 507, headers = cors); return }
                         if (offset > 0) file.file.inputStream().use { prefix ->
@@ -202,6 +205,7 @@ class LanternLanStreamServer(cache: File, private val notify: (String, String, S
                     val match = range?.let { Regex("bytes=(0|[1-9][0-9]*)-").matchEntire(it) }
                     val offset = if (range == null) 0L else match?.groupValues?.get(1)?.toLongOrNull()
                     if (offset == null || range != null && offset >= file.size) { reply(socket, 416, headers = cors + mapOf("Content-Range" to "bytes */${file.size}")); return }
+                    transferLocks = LanternTransferLocks(context)
                     val status = if (range == null) "200 OK" else "206 Partial Content"
                     val rangeHeader = if (range == null) "" else "Content-Range: bytes $offset-${file.size - 1}/${file.size}\r\n"
                     val filename = file.path.substringAfterLast('/').filterNot { Character.isISOControl(it) }.take(180).ifBlank { "download" }
@@ -222,7 +226,7 @@ class LanternLanStreamServer(cache: File, private val notify: (String, String, S
                 }
                 else -> reply(socket, 403, headers = cors)
             }
-        } finally { session.sockets.remove(socket) }
+        } finally { try { transferLocks?.close() } finally { session.sockets.remove(socket) } }
     }
     override fun close() {
         if (!stopped.compareAndSet(false, true)) return

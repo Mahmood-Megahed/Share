@@ -12,7 +12,9 @@ export class InsufficientStorageError extends Error {
   }
 }
 
+export const STORAGE_RESERVE_BYTES = 50n * 1024n * 1024n;
+
 export function checkAvailableStorage(total: bigint, available: bigint | undefined): void {
-  const required = total + (total / 100n > 4096n ? total / 100n : 4096n);
+  const required = total + STORAGE_RESERVE_BYTES;
   if (available !== undefined && required > available) throw new InsufficientStorageError(required, available);
 }

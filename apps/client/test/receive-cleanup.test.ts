@@ -8,7 +8,7 @@ function fixture() {
   const removeEntry = vi.fn(async () => {});
   const inbox = { removeEntry, getDirectoryHandle: vi.fn(async () => ({})) };
   vi.stubGlobal('navigator', {
-    storage: { estimate: async () => ({ quota: 10000 }), getDirectory: async () => ({ getDirectoryHandle: async () => inbox }) },
+    storage: { estimate: async () => ({ quota: 50 * 1024 * 1024 + 10000 }), getDirectory: async () => ({ getDirectoryHandle: async () => inbox }) },
     serviceWorker: { register: async () => ({}), ready: Promise.resolve(), controller: {} },
   });
   const controller = new AbortController();

@@ -6,7 +6,7 @@ import { ReceiverStorage } from '../src/storage';
 
 afterEach(() => vi.unstubAllGlobals());
 
-function storageFixture(quota = 10000) {
+function storageFixture(quota = 50 * 1024 * 1024 + 10000) {
   const getFile = vi.fn(async () => new File(['image'], 'photo.png'));
   const getFileHandle = vi.fn(async () => ({ getFile }));
   const directory = { getFileHandle, getDirectoryHandle: vi.fn(), removeEntry: vi.fn(async () => {}) };
@@ -26,7 +26,7 @@ function storageFixture(quota = 10000) {
 
 describe('selected browser storage', () => {
   it('checks quota against selected bytes and exports only selected original indices with MIME', async () => {
-    const { storage, offer, getFileHandle } = storageFixture(4101);
+    const { storage, offer, getFileHandle } = storageFixture(50 * 1024 * 1024 + 5);
     await storage.prepare(offer, false, [1]);
     const files = await storage.completedFiles();
     expect(files).toHaveLength(1);

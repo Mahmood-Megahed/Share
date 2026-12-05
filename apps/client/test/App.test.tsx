@@ -33,12 +33,12 @@ describe('transport settings and indicator', () => {
     localStorage.setItem('lantern.language', language);
     const runtime = model(); runtime.setPreferLocalTcp = vi.fn();
     render(<App runtime={runtime} />);
-    await userEvent.click(screen.getAllByRole('button', { name: settings })[0]!);
+    fireEvent.click(screen.getAllByRole('button', { name: settings })[0]!);
     const toggle = screen.getByRole('switch', { name: label }) as HTMLInputElement;
     expect(toggle.checked).toBe(false);
-    await userEvent.click(toggle);
+    fireEvent.click(toggle);
     expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
-    expect(screen.getByText('LanShare v1.3.0')).toBeTruthy();
+    expect(screen.getByText('LanShare v1.4.0')).toBeTruthy();
   });
 
   it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {

@@ -1,5 +1,6 @@
 package com.lantern.app
 
+import android.content.Context
 import android.content.ContentResolver
 import android.net.Uri
 import android.util.Base64
@@ -23,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class LanternGuestDropServer(
+    private val context: Context,
     private val resolver: ContentResolver,
     private val uri: Uri,
     name: String,
@@ -99,6 +101,7 @@ class LanternGuestDropServer(
                 socket.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 return
             }
+            var transferLocks: LanternTransferLocks? = null
             try {
                 val ranges = request.toString().split("\r\n").drop(1).filter { it.substringBefore(':').equals("Range", ignoreCase = true) }
                 val range = ranges.singleOrNull()?.substringAfter(':')?.trim()
@@ -108,6 +111,7 @@ class LanternGuestDropServer(
                     socket.getOutputStream().write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     return
                 }
+                transferLocks = LanternTransferLocks(context)
                 val source = resolver.openInputStream(uri) ?: return
                 streams.add(source)
                 try {
@@ -145,7 +149,7 @@ class LanternGuestDropServer(
                         }
                     }
                 } finally { streams.remove(source) }
-            } finally { downloading.set(false) }
+            } finally { try { transferLocks?.close() } finally { downloading.set(false) } }
         } finally { connections.remove(socket) }
     }
 

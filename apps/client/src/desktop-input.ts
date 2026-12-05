@@ -29,7 +29,16 @@ export function watchDesktopInput(handlers: DesktopInput): () => void {
     }
     if (files.length) {
       event.preventDefault(); revision++;
-      try { handlers.files(selectFiles(files)); } catch { handlers.error(); }
+      try {
+        const now = new Date();
+        const pad = (value: number) => String(value).padStart(2, '0');
+        const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+        handlers.files(selectFiles(files.map((file, index) => {
+          if (!file.type.startsWith('image/')) return file;
+          const extension = file.type === 'image/jpeg' ? 'jpg' : file.type.split('/')[1]?.replace(/[^a-z0-9]/gu, '') || 'png';
+          return new File([file], `clipboard-${stamp}${index ? `-${index + 1}` : ''}.${extension}`, { type: file.type, lastModified: now.getTime() });
+        })));
+      } catch { handlers.error(); }
     } else {
       const text = clipboard.getData('text/plain');
       if (text.trim()) { event.preventDefault(); revision++; handlers.text(text); }

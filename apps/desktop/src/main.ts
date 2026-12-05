@@ -1,7 +1,8 @@
+import { LaunchFileQueue, parseFileArguments, SummonHotkey } from './launch.js';
 import type * as DesktopServer from './server.js';
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, shell, Tray, type IpcMainInvokeEvent } from 'electron';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, shell, Tray, type IpcMainInvokeEvent } from 'electron';
+import { mkdir, open, readFile, realpath, stat, statfs, writeFile } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isInsideDirectory } from '../../signaling/src/disk-storage.js';
@@ -17,6 +18,21 @@ let powerId: number | undefined;
 let downloads = '';
 const operations = new Map<string, AbortController>();
 const sources = new Set<string>();
+const launchFiles = new LaunchFileQueue();
+const diskSources = new Map<string, string>();
+let rendererReady = false;
+let hotkeyEnabled = true;
+const summon = new SummonHotkey(globalShortcut, focus);
+async function enqueueLaunchFiles(argv: string[], cwd: string): Promise<void> {
+  launchFiles.add(await parseFileArguments(argv, cwd, app.isPackaged));
+  focus();
+  if (rendererReady) window?.webContents.send('desktop:launch-files-available');
+}
+async function saveSettings(): Promise<void> {
+  await mkdir(app.getPath('userData'), { recursive: true });
+  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled }), { mode: 0o600 });
+}
+function currentSettings() { return { downloadsFolder: downloads, ...summon.status }; }
 function focus(): void { if (!window) return; if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
 function releasePower(): void { if (powerId !== undefined && powerSaveBlocker.isStarted(powerId)) powerSaveBlocker.stop(powerId); powerId = undefined; }
 function trusted(event: IpcMainInvokeEvent): void {
@@ -29,23 +45,52 @@ function string(value: unknown, limit = 4096): string { if (typeof value !== 'st
 function record(input: unknown): Record<string, unknown> { if (!input || typeof input !== 'object') throw new Error('Invalid desktop arguments'); return input as Record<string, unknown>; }
 async function settings(): Promise<void> {
   downloads = join(app.getPath('downloads'), 'LanShare');
-  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
+  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; hotkeyEnabled = record(value)['hotkeyEnabled'] !== false; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
   await mkdir(downloads, { recursive: true }); downloads = await realpath(downloads);
 }
 function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostics, firewallCommand: string): void {
   handle('desktop:diagnostics', () => getDiagnostics());
   handle('desktop:copy-firewall', () => { clipboard.writeText(firewallCommand); });
   handle('desktop:clean-temp', () => { if (!server) throw new Error('Desktop server unavailable'); return server.cleanTempFiles(); });
-  handle('desktop:settings', () => ({ downloadsFolder: downloads }));
+  handle('desktop:settings', currentSettings);
+  handle('desktop:free-space', async () => { const info = await statfs(downloads, { bigint: true }); return { bytes: (info.bavail * info.bsize).toString() }; });
+  handle('desktop:hotkey', async (enabled) => {
+    if (typeof enabled !== 'boolean') throw new Error('Invalid hotkey setting');
+    const previous = hotkeyEnabled; hotkeyEnabled = enabled;
+    try { await saveSettings(); } catch (error) { hotkeyEnabled = previous; throw error; }
+    summon.setEnabled(enabled); return currentSettings();
+  });
+  handle('desktop:take-launch-files', async () => {
+    rendererReady = true; const paths: string[] = []; launchFiles.flush((batch) => paths.push(...batch));
+    const files = [];
+    for (const path of paths) {
+      if (diskSources.size >= 256) break;
+      try {
+        const info = await stat(path); if (!info.isFile() || !Number.isSafeInteger(info.size) || info.size > 2 ** 40) continue;
+        const id = randomUUID(); diskSources.set(id, path);
+        files.push({ id, name: basename(path), size: String(info.size), mime: 'application/octet-stream' });
+      } catch { /* A launch source may disappear before the renderer is ready. */ }
+    }
+    return files;
+  });
+  handle('desktop:read-source', async (input) => {
+    const args = record(input); const path = diskSources.get(string(args['id'], 100));
+    const offset = Number(string(args['offset'], 20)); const length = args['length'];
+    if (!path || !Number.isSafeInteger(offset) || offset < 0 || typeof length !== 'number' || !Number.isSafeInteger(length) || length < 1 || length > 512 * 1024) throw new Error('Invalid source read');
+    const file = await open(path, 'r');
+    try { const bytes = Buffer.alloc(length); const result = await file.read(bytes, 0, length, offset); return { data: bytes.subarray(0, result.bytesRead).toString('base64') }; }
+    finally { await file.close(); }
+  });
+  handle('desktop:release-source', (id) => { diskSources.delete(string(id, 100)); });
   handle('desktop:pick-folder', async () => {
     if (operations.size || sources.size) throw new Error('Wait for active transfers before changing folders');
     const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'], defaultPath: downloads });
     if (!result.canceled && result.filePaths[0]) {
       const next = await realpath(result.filePaths[0]);
-      await mkdir(app.getPath('userData'), { recursive: true });
-      await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads: next }), { mode: 0o600 }); downloads = next;
+      const previous = downloads; downloads = next;
+      try { await saveSettings(); } catch (error) { downloads = previous; throw error; }
     }
-    return { downloadsFolder: downloads };
+    return currentSettings();
   });
   handle('desktop:reveal', async (input) => {
     const path = await realpath(string(input));
@@ -64,7 +109,8 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
   handle('desktop:cancel', (input) => operations.get(string(input, 200))?.abort());
   handle('desktop:register', async (input) => {
     const args = record(input);
-    const path = string(args['diskPath']);
+    const path = args['sourceId'] === undefined ? string(args['diskPath']) : diskSources.get(string(args['sourceId'], 100));
+    if (!path) throw new Error('Source expired');
     const sessionId = string(args['sessionId'], 100); const peerId = string(args['peerId'], 100); const receiverId = string(args['receiverId'], 100);
     const fileIndex = args['fileIndex'];
     if (!Number.isSafeInteger(fileIndex) || (fileIndex as number) < 0 || !server || sources.size >= 64) throw new Error('Invalid disk registration');
@@ -103,16 +149,17 @@ function menu(): void {
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', focus);
+  app.on('second-instance', (_event, argv, cwd) => { void enqueueLaunchFiles(argv, cwd).catch(() => focus()); });
   app.on('window-all-closed', () => {});
   app.on('before-quit', (event) => {
-    if (quitting) return; event.preventDefault(); quitting = true; releasePower();
+    if (quitting) return; event.preventDefault(); quitting = true; summon.dispose(); releasePower();
     for (const operation of operations.values()) operation.abort();
     void (server?.close() ?? Promise.resolve()).finally(() => { tray?.destroy(); app.quit(); });
   });
   void app.whenReady().then(async () => {
     app.setAppUserModelId('com.lantern.desktop');
-    await settings();
+    await settings(); summon.setEnabled(hotkeyEnabled);
+    await enqueueLaunchFiles(process.argv, process.cwd());
     process.env['LANSHARE_CLIENT_DIR'] = app.isPackaged ? join(process.resourcesPath, 'client') : resolve(here, '../../client/dist');
     const modulePath = './server.mjs';
     const bundled = await import(modulePath) as typeof DesktopServer;
@@ -127,7 +174,8 @@ else {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event, url) => { if (new URL(url).origin !== origin) event.preventDefault(); });
     window.on('close', (event) => { if (!quitting) { event.preventDefault(); window?.hide(); } });
-    window.webContents.on('render-process-gone', () => { releasePower(); for (const operation of operations.values()) operation.abort(); });
+    window.webContents.on('did-start-loading', () => { rendererReady = false; });
+    window.webContents.on('render-process-gone', () => { rendererReady = false; diskSources.clear(); releasePower(); for (const operation of operations.values()) operation.abort(); });
     const icon = nativeImage.createFromPath(join(here, '../assets/tray.png'));
     tray = new Tray(icon); tray.setToolTip('LanShare'); tray.on('double-click', focus); menu();
     await window.loadURL(origin);

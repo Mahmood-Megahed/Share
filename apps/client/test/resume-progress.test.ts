@@ -82,9 +82,9 @@ describe('receive checkpoint lifetime', () => {
 describe('space guard', () => {
   it('includes a safety buffer and reports required and available space bilingually', () => {
     expect(() => checkAvailableStorage(100n, 100n)).toThrow(InsufficientStorageError);
-    expect(() => checkAvailableStorage(100n, 100n)).toThrow('المطلوب 4196');
+    expect(() => checkAvailableStorage(100n, 100n)).toThrow('المطلوب 52428900');
     expect(() => checkAvailableStorage(100n, undefined)).not.toThrow();
-    expect(() => checkAvailableStorage(100n, 4196n)).not.toThrow();
+    expect(() => checkAvailableStorage(100n, 52428900n)).not.toThrow();
   });
   it('blocks before creating or writing any receiver staging file', async () => {
     const getDirectory = vi.fn();

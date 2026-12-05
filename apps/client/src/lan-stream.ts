@@ -1,3 +1,5 @@
+import { preflightNativeStorage } from './storage-preflight';
+import { desktopSourceId } from './desktop-sources';
 import { desktopBridge } from './desktop-bridge';
 import { createGuestDrop, type DropSession } from './guest-drop';
 import type { SignalingClient, ServerMessage } from '@lantern/client-sdk';
@@ -136,9 +138,11 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
         let sha256: string;
         const desktop = desktopBridge();
         const diskFile = tree.sources[file.fileIndex] && sourcePreview(tree.sources[file.fileIndex]!);
-        if (desktop && diskFile instanceof File) {
+        const sourceId = desktopSourceId(tree.sources[file.fileIndex]!);
+        if (desktop && (sourceId || diskFile instanceof File && desktop.hasDiskPath(diskFile))) {
           const self = client.currentDevice?.id; if (!self) throw new Error('Disconnected');
-          const registered = await desktop.registerSource(diskFile, { sessionId, peerId: self, receiverId: peerId, fileIndex: file.fileIndex, path: file.path, size: file.size });
+          const metadata = { sessionId, peerId: self, receiverId: peerId, fileIndex: file.fileIndex, path: file.path, size: file.size };
+          const registered = sourceId ? await desktop.registerDiskSource(sourceId, metadata) : await desktop.registerSource(diskFile as File, metadata);
           signal.throwIfAborted();
           sha256 = registered.sha256;
           client.publishLanStream(peerId, sessionId, transferId, file.fileIndex, sha256, registered.sourceUrl);
@@ -173,6 +177,8 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
   try {
     const base = lanStreamUrl(offer, endpoint);
     const indices = await consent(); signal.throwIfAborted();
+    if (indices) await preflightNativeStorage(manifest, indices);
+    signal.throwIfAborted();
     client.respondLanStream(offer.from, offer.sessionId, offer.transferId, indices !== false, indices || undefined);
     if (!indices) return;
     const files = manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file' && indices.includes(entry.fileIndex));

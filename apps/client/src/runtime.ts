@@ -1,3 +1,4 @@
+import { preflightNativeStorage } from './storage-preflight';
 import { readTrustedDevices, saveTrustedDevices, shouldAutoAcceptTrusted, type TrustedDevice } from './trusted-devices';
 export { shouldAutoAcceptTrusted } from './trusted-devices';
 import { sendLanHttp, receiveLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from './lan-stream';
@@ -350,6 +351,7 @@ export class ClientRuntime implements ClientModel {
     const indices = acceptedFileIndices && files.filter((file) => acceptedFileIndices.includes(file.fileIndex)).map((file) => file.fileIndex);
     try {
       if (storage) await storage.prepare(incoming.offer, false, indices);
+      else await preflightNativeStorage(incoming.offer.manifest, indices);
       await this.beginNativeService();
       if (!incoming.offer.signal.aborted && this.consent === consent) {
         this.active({ ...this.summary(incoming.offer.manifest, indices), ...(indices ? { acceptedFileIndices: indices } : {}) });
@@ -494,6 +496,7 @@ export class ClientRuntime implements ClientModel {
       const offer: IncomingTransfer = { transferId: message.transferId, manifest, peerIdentity: device.id, resume: false, signal: controller.signal };
       await receiveLanHttp(client, message, manifest, endpoint, controller.signal, async () => {
         if (this.autoAccepts(device)) {
+          await preflightNativeStorage(manifest);
           await this.beginNativeService();
           if (!controller.signal.aborted && generation === this.generation && this.autoAccepts(device)) {
             this.active({ autoAccepted: true });
@@ -519,7 +522,7 @@ export class ClientRuntime implements ClientModel {
         if (generation === this.generation) this.active({ state: 'complete', verified: true, httpDownloads: downloads, ...(published ? { publishedUri: published.uri, mimeType: published.mime } : {}) });
       });
       void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
-    } catch { if (generation === this.generation && !controller.signal.aborted) this.fail(); }
+    } catch (error) { if (generation === this.generation && !controller.signal.aborted) { if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); this.fail(); } }
     finally { if (generation === this.generation) this.release(); }
   }
   private summary(manifest: Manifest | undefined, acceptedFileIndices?: readonly number[]): TransferSummary {

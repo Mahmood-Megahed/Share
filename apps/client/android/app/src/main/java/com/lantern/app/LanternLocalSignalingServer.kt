@@ -27,7 +27,7 @@ private const val RELAY_MAX_PAYLOAD_BYTES = 131_072
 private const val RELAY_MAX_FRAME_BYTES = RELAY_HEADER_BYTES + RELAY_MAX_PAYLOAD_BYTES
 private const val RELAY_QUEUE_BYTES = 512 * 1024
 
-class LanternLocalSignalingServer(port: Int, cache: java.io.File) : WebSocketServer(
+class LanternLocalSignalingServer(context: android.content.Context, port: Int, cache: java.io.File) : WebSocketServer(
     InetSocketAddress("0.0.0.0", port), 1, listOf(Draft_6455(emptyList(), RELAY_MAX_FRAME_BYTES)),
 ) {
     private class Peer(val socket: WebSocket) {
@@ -57,7 +57,7 @@ class LanternLocalSignalingServer(port: Int, cache: java.io.File) : WebSocketSer
     private val tickets = linkedMapOf<String, Ticket>()
     private val pending = linkedMapOf<String, Pending>()
     private val sessions = linkedMapOf<String, Session>()
-    private val streams = LanternLanStreamServer(cache) { id, transferId, sender, index, bytes, sha256 ->
+    private val streams = LanternLanStreamServer(context, cache) { id, transferId, sender, index, bytes, sha256 ->
         synchronized(this) {
             val session = sessions[id]
             if (session != null && session.streamTransferId == transferId) {

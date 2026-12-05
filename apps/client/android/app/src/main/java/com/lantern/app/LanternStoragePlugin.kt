@@ -1,10 +1,12 @@
 package com.lantern.app
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.database.Cursor
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.StatFs
@@ -13,16 +15,20 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.activity.result.ActivityResult
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
+import com.getcapacitor.PermissionState
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
+import com.getcapacitor.annotation.Permission
+import com.getcapacitor.annotation.PermissionCallback
 import java.io.File
 import java.io.RandomAccessFile
 import org.json.JSONObject
@@ -41,7 +47,7 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-@CapacitorPlugin(name = "LanternStorage")
+@CapacitorPlugin(name = "LanternStorage", permissions = [Permission(alias = "legacyStorage", strings = [Manifest.permission.WRITE_EXTERNAL_STORAGE])])
 class LanternStoragePlugin : Plugin() {
     private val io: ExecutorService = Executors.newSingleThreadExecutor()
     private val writerLock = Any()
@@ -166,7 +172,7 @@ class LanternStoragePlugin : Plugin() {
         @Volatile var output: OutputStream? = null
         private val stopped = java.util.concurrent.CountDownLatch(1)
         fun closeConnection() {
-            connection?.disconnect(); connection = null
+            runCatching { connection?.disconnect() }; connection = null
             runCatching { input?.close() }; input = null
         }
         fun cancel() {
@@ -201,9 +207,9 @@ class LanternStoragePlugin : Plugin() {
         }
         try {
             io.execute {
-                try { task.check(); operation(task) }
+                try { task.check(); LanternTransferLocks(context).use { operation(task) } }
                 catch (error: Exception) { call.reject("Direct LAN HTTP failed", error) }
-                finally { task.cancel(); httpTasks.remove(id, task) }
+                finally { try { task.cancel() } finally { httpTasks.remove(id, task) } }
             }
         } catch (error: RejectedExecutionException) { httpTasks.remove(id, task); task.cancel(); call.reject("HTTP worker closed", error) }
     }
@@ -297,7 +303,7 @@ class LanternStoragePlugin : Plugin() {
         val path = call.getString("path") ?: return call.reject("Missing download path")
         val size = call.getString("size")?.toLongOrNull() ?: return call.reject("Invalid download size")
         val sha256 = call.getString("sha256") ?: return call.reject("Missing download digest")
-        val mime = call.getString("mime")?.take(127) ?: "application/octet-stream"
+        val mime = receivedMime(path, call.getString("mime"))
         if (size !in 0..MAX_FILE_SIZE || !safeRelativePath(path) || !sha256.matches(Regex("[0-9a-f]{64}"))) return call.reject("Invalid download metadata")
         runHttp(call) { task ->
             var pending: DestinationHandle? = null
@@ -339,15 +345,7 @@ class LanternStoragePlugin : Plugin() {
                 check(received == size && actual == sha256) { "Download SHA-256 mismatch" }
                 target.output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
                 target.output.close(); target.closed = true; task.check()
-                if (target.uri != null) {
-                    val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                    check(context.contentResolver.update(target.uri, values, null, null) == 1) { "Could not publish download" }
-                } else {
-                    val temporary = target.temporaryFile ?: error("Pending file missing")
-                    val finalFile = target.file ?: error("Final file missing")
-                    check(temporary.renameTo(finalFile)) { "Could not publish download" }
-                }
-                target.committed = true
+                publishDestination(target, mime)
                 val uri = target.uri ?: target.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) } ?: error("Download URI missing")
                 call.resolve(JSObject().put("uri", uri.toString()).put("path", target.path).put("size", size.toString()).put("sha256", actual))
             } catch (error: Exception) { pending?.let { runCatching { deleteDestination(it) } }; throw error }
@@ -363,7 +361,7 @@ class LanternStoragePlugin : Plugin() {
                 guestDrop?.close()
                 guestDrop = null
                 val name = metadata(source.uri).name
-                val server = LanternGuestDropServer(context.contentResolver, source.uri, name, source.size, call.getBoolean("oneTime") == true)
+                val server = LanternGuestDropServer(context, context.contentResolver, source.uri, name, source.size, call.getBoolean("oneTime") == true)
                 synchronized(guestLock) {
                     if (destroyed) { server.close(); throw IllegalStateException("Plugin destroyed") }
                     guestDrop = server
@@ -654,13 +652,31 @@ class LanternStoragePlugin : Plugin() {
         }
     }
 
+    private fun downloadsRoot(): File {
+        @Suppress("DEPRECATION")
+        val root = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "LanShare")
+        check(root.mkdirs() || root.isDirectory) { "Could not open downloads directory" }
+        return root
+    }
+
+    @PermissionCallback
+    private fun legacyStoragePermission(call: PluginCall) {
+        if (getPermissionState("legacyStorage") == PermissionState.GRANTED) getAvailableStorageBytes(call)
+        else call.reject("Allow storage access to save files in Downloads / اسمح بالوصول للتخزين لحفظ الملفات")
+    }
+
     @PluginMethod
     fun getAvailableStorageBytes(call: PluginCall) {
-        enqueueStorage(call) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && getPermissionState("legacyStorage") != PermissionState.GRANTED) {
+            requestPermissionForAlias("legacyStorage", call, "legacyStoragePermission")
+            return
+        }
+        io.execute {
             try {
-                pruneStaging()
-                val directory = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Environment.getExternalStorageDirectory()
-                    else context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+                @Suppress("DEPRECATION")
+                val directory = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).takeIf { it.isDirectory } ?: Environment.getExternalStorageDirectory()
+                } else downloadsRoot()
                 call.resolve(JSObject().put("bytes", StatFs(directory.absolutePath).availableBytes.toString()))
             } catch (error: Exception) { call.reject("Could not query free storage", error) }
         }
@@ -670,7 +686,7 @@ class LanternStoragePlugin : Plugin() {
     fun createDestination(call: PluginCall) {
         val path = call.getString("path") ?: return call.reject("Missing destination path")
         val size = call.getString("size")?.toLongOrNull() ?: return call.reject("Invalid destination size")
-        val mime = call.getString("mime")?.take(128) ?: "application/octet-stream"
+        val mime = receivedMime(path, call.getString("mime"))
         if (size < 0 || size > MAX_FILE_SIZE || !safeRelativePath(path)) return call.reject("Invalid destination metadata")
         enqueueStorage(call) {
             try {
@@ -812,15 +828,7 @@ class LanternStoragePlugin : Plugin() {
                 target.output.flush()
                 if (target.output is FileOutputStream) target.output.fd.sync()
                 target.output.close(); target.closed = true
-                if (target.uri != null) {
-                    val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                    if (context.contentResolver.update(target.uri, values, null, null) != 1) throw IllegalStateException("Could not publish verified file")
-                } else {
-                    val temporary = target.temporaryFile ?: throw IllegalStateException("Pending file missing")
-                    val finalFile = target.file ?: throw IllegalStateException("Final file missing")
-                    if (!temporary.renameTo(finalFile)) throw IllegalStateException("Could not publish verified file")
-                }
-                target.committed = true
+                publishDestination(target, metadata.getString("mime"))
                 val uri = target.uri ?: target.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) }
                 metadata.put("publishedUri", uri?.toString()).put("expiresAt", System.currentTimeMillis() + 20 * 60 * 1000L)
                 saveStaging(handle, metadata)
@@ -845,6 +853,33 @@ class LanternStoragePlugin : Plugin() {
                 }
                 call.resolve()
             } catch (error: Exception) { call.reject("Could not remove pending destination", error) }
+        }
+    }
+
+    private fun receivedMime(path: String, requested: String?): String {
+        val mime = requested?.take(128)?.trim()?.takeIf { it.isNotEmpty() && it != "application/octet-stream" }
+        return mime ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(path.substringAfterLast('.', "").lowercase(Locale.ROOT)) ?: "application/octet-stream"
+    }
+
+    private fun publishDestination(target: DestinationHandle, mime: String) {
+        val filesystem = if (target.uri != null) {
+            val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            check(context.contentResolver.update(target.uri, values, null, null) == 1) { "Could not publish download" }
+            @Suppress("DEPRECATION")
+            runCatching {
+                context.contentResolver.query(target.uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst() && !cursor.isNull(0)) File(cursor.getString(0)) else null
+                }
+            }.getOrNull()
+        } else {
+            val temporary = target.temporaryFile ?: error("Pending file missing")
+            val file = target.file ?: error("Final file missing")
+            check(temporary.renameTo(file)) { "Could not publish download" }
+            file
+        }
+        target.committed = true
+        if (filesystem != null && listOf("image/", "video/", "audio/").any { mime.startsWith(it) }) {
+            runCatching { MediaScannerConnection.scanFile(context, arrayOf(filesystem.absolutePath), arrayOf(mime), null) }
         }
     }
 
@@ -878,7 +913,7 @@ class LanternStoragePlugin : Plugin() {
                 }
             }
 
-            val root = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "LanShare")
+            val root = downloadsRoot()
             val directory = if (parent.isEmpty()) root else File(root, parent)
             if (!directory.mkdirs() && !directory.isDirectory) throw IllegalStateException("Could not create app-scoped download directory")
             val uniqueName = uniqueFileName(directory, requestedName)
@@ -889,7 +924,7 @@ class LanternStoragePlugin : Plugin() {
                 throw error
             }
             val relative = if (parent.isEmpty()) uniqueName else "$parent/$uniqueName"
-            return DestinationHandle(null, finalFile, temporary, output, size, "App files/Downloads/LanShare/$relative")
+            return DestinationHandle(null, finalFile, temporary, output, size, "Downloads/LanShare/$relative")
         }
     }
 

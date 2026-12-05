@@ -1,11 +1,32 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { DesktopBridge } from '../../client/src/desktop-bridge.js';
+import type { DesktopBridge, DesktopLaunchFile } from '../../client/src/desktop-bridge.js';
 
+const launchCallbacks = new Set<(files: DesktopLaunchFile[]) => void>();
+const pendingLaunchFiles: DesktopLaunchFile[] = [];
+function deliverLaunchFiles(): void {
+  const callback = launchCallbacks.values().next().value;
+  if (callback && pendingLaunchFiles.length) callback(pendingLaunchFiles.splice(0));
+}
 const bridge: DesktopBridge = {
   getDiagnostics: () => ipcRenderer.invoke('desktop:diagnostics'),
   copyFirewallFixCommand: () => ipcRenderer.invoke('desktop:copy-firewall'),
   cleanTempFiles: () => ipcRenderer.invoke('desktop:clean-temp'),
   getSettings: () => ipcRenderer.invoke('desktop:settings'),
+  setHotkeyEnabled: (enabled) => ipcRenderer.invoke('desktop:hotkey', enabled),
+  getFreeSpaceBytes: () => ipcRenderer.invoke('desktop:free-space'),
+  hasDiskPath: (file) => Boolean(webUtils.getPathForFile(file)),
+  registerDiskSource: (id, metadata) => ipcRenderer.invoke('desktop:register', { ...metadata, sourceId: id }),
+  readSource: (id, offset, length) => ipcRenderer.invoke('desktop:read-source', { id, offset, length }),
+  releaseSource: (id) => ipcRenderer.invoke('desktop:release-source', id),
+  onLaunchFiles: (callback) => {
+    launchCallbacks.add(callback);
+    const listener = () => {
+      void ipcRenderer.invoke('desktop:take-launch-files').then((files: DesktopLaunchFile[]) => { pendingLaunchFiles.push(...files); deliverLaunchFiles(); }).catch(() => undefined);
+    };
+    ipcRenderer.on('desktop:launch-files-available', listener);
+    deliverLaunchFiles(); listener();
+    return () => { launchCallbacks.delete(callback); ipcRenderer.removeListener('desktop:launch-files-available', listener); };
+  },
   pickDownloadsFolder: () => ipcRenderer.invoke('desktop:pick-folder'),
   showInFolder: (path) => ipcRenderer.invoke('desktop:reveal', path),
   setTransferActive: (active) => ipcRenderer.invoke('desktop:active', active),

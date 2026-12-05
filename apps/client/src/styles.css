@@ -17,3 +17,5 @@
 .history-tools{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-block-end:14px}.history-filters{display:flex;gap:6px}.history-filters button[aria-pressed=true]{background:var(--soft);color:var(--accent);border-color:var(--accent)}.history-search{flex:1;min-inline-size:180px;margin:0;padding:10px;font-size:12px}.lan-savings{margin-block:24px 0;text-align:center;color:var(--muted);font-size:11px;line-height:1.8}.history-actions{flex-wrap:wrap}
 
 .selectable-peer{cursor:pointer;position:relative}.selectable-peer input{position:absolute;inline-size:1px;block-size:1px;opacity:0}.peer-check{display:grid;place-items:center;flex:none;inline-size:24px;block-size:24px;border:2px solid var(--muted);border-radius:6px}.peer-checked{outline:2px solid var(--accent,#21875c);background:color-mix(in srgb,var(--accent,#21875c) 12%,var(--surface,#fff))}.peer-checked .peer-check{background:var(--accent,#21875c);border-color:var(--accent,#21875c);color:white}.selectable-peer:focus-within{outline:3px solid var(--accent,#21875c);outline-offset:3px}.peer-selection small{color:var(--muted)}
+
+.bidi-isolate, [dir='ltr'] { unicode-bidi: isolate; }

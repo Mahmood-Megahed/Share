@@ -367,7 +367,7 @@ describe('Android selected-file storage', () => {
   }
 
   it('checks selected sizes with staging allowance and only opens selected original indices', async () => {
-    const plugin = storageBridge({ getAvailableStorageBytes: vi.fn(async () => ({ bytes: '4106' })) });
+    const plugin = storageBridge({ getAvailableStorageBytes: vi.fn(async () => ({ bytes: '52428810' })) });
     const adapter = new AndroidStorageAdapter(plugin);
     const incoming = offer();
     await adapter.prepare(incoming, false, [1]);
@@ -380,7 +380,7 @@ describe('Android selected-file storage', () => {
   });
 
   it('rejects insufficient selected space and still checks the full size when selection is omitted', async () => {
-    const plugin = storageBridge({ getAvailableStorageBytes: vi.fn(async () => ({ bytes: '4105' })) });
+    const plugin = storageBridge({ getAvailableStorageBytes: vi.fn(async () => ({ bytes: '52428809' })) });
     const adapter = new AndroidStorageAdapter(plugin);
     await expect(adapter.prepare(offer(), false, [1])).rejects.toThrow();
     await expect(adapter.prepare(offer())).rejects.toThrow();

@@ -1,3 +1,6 @@
+export interface DesktopSettings { downloadsFolder: string; hotkeyEnabled: boolean; hotkeyRegistered: boolean; }
+export interface DesktopLaunchFile { id: string; name: string; size: string; mime: string; }
+export interface DesktopSourceMetadata { sessionId: string; peerId: string; receiverId: string; fileIndex: number; path: string; size: string; }
 export interface DesktopDiagnostics {
   version: string;
   port: number;
@@ -8,12 +11,19 @@ export interface DesktopBridge {
   getDiagnostics(): Promise<DesktopDiagnostics>;
   copyFirewallFixCommand(): Promise<void>;
   cleanTempFiles(): Promise<{ reclaimedBytes: number; removedFiles: number; failedFiles: number }>;
-  getSettings(): Promise<{ downloadsFolder: string }>;
-  pickDownloadsFolder(): Promise<{ downloadsFolder: string }>;
+  getSettings(): Promise<DesktopSettings>;
+  pickDownloadsFolder(): Promise<DesktopSettings>;
+  setHotkeyEnabled(enabled: boolean): Promise<DesktopSettings>;
+  getFreeSpaceBytes(): Promise<{ bytes: string }>;
+  hasDiskPath(file: File): boolean;
+  onLaunchFiles(callback: (files: DesktopLaunchFile[]) => void): () => void;
+  readSource(id: string, offset: string, length: number): Promise<{ data: string }>;
+  releaseSource(id: string): Promise<void>;
+  registerDiskSource(id: string, metadata: DesktopSourceMetadata): Promise<{ sha256: string; sourceUrl: string }>;
   showInFolder(path: string): Promise<void>;
   setTransferActive(active: boolean): Promise<void>;
   notifyIncoming(body: string): Promise<void>;
-  registerSource(file: File, metadata: { sessionId: string; peerId: string; receiverId: string; fileIndex: number; path: string; size: string }): Promise<{ sha256: string; sourceUrl: string }>;
+  registerSource(file: File, metadata: DesktopSourceMetadata): Promise<{ sha256: string; sourceUrl: string }>;
   download(input: { operationId: string; url: string; path: string; size: string; sha256: string }): Promise<{ savedPath: string }>;
   cancel(operationId: string): Promise<void>;
   onProgress(callback: (progress: { operationId: string; bytes: number }) => void): () => void;

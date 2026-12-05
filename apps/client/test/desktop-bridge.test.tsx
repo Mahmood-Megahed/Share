@@ -1,3 +1,4 @@
+import { desktopSourceTree } from '../src/desktop-sources';
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -6,11 +7,16 @@ import { buildManifest } from '@lantern/transfer-core';
 import { App } from '../src/App';
 import { desktopBridge, type DesktopBridge } from '../src/desktop-bridge';
 import { AutoAcceptedNotice, DesktopDiagnostics, DesktopSavedFile, DesktopSettings } from '../src/desktop-ui';
-import { receiveLanHttp, type HttpDownload, type LanStreamOffer } from '../src/lan-stream';
+import { receiveLanHttp, sendLanHttp, type HttpDownload, type LanStreamOffer } from '../src/lan-stream';
 import type { ClientModel, ClientSnapshot } from '../src/runtime';
 
 function bridge(): DesktopBridge {
-  return { getDiagnostics: vi.fn(async () => ({ version: '1.2.1', port: 8787, remoteReachability: 'not-tested' as const, addresses: [{ address: '192.168.1.8', url: 'http://192.168.1.8:8787', reachable: true }] })), copyFirewallFixCommand: vi.fn(async () => {}), cleanTempFiles: vi.fn(async () => ({ reclaimedBytes: 2048, removedFiles: 2, failedFiles: 0 })), getSettings: vi.fn(async () => ({ downloadsFolder: 'C:\\Downloads\\LanShare' })), pickDownloadsFolder: vi.fn(async () => ({ downloadsFolder: 'D:\\Received' })), showInFolder: vi.fn(async () => {}), download: vi.fn(async () => ({ savedPath: 'D:\\Received\\hello.txt' })), registerSource: vi.fn(), cancel: vi.fn(async () => {}), onProgress: vi.fn(() => vi.fn()), setTransferActive: vi.fn(async () => {}), notifyIncoming: vi.fn(async () => {}) };
+  return {
+    setHotkeyEnabled: vi.fn(async (enabled: boolean) => ({ downloadsFolder: 'C:', hotkeyEnabled: enabled, hotkeyRegistered: enabled })),
+    getFreeSpaceBytes: vi.fn(async () => ({ bytes: '1000000000' })),
+    hasDiskPath: vi.fn(() => true), onLaunchFiles: vi.fn(() => vi.fn()),
+    readSource: vi.fn(async () => ({ data: '' })), releaseSource: vi.fn(async () => {}), registerDiskSource: vi.fn(),
+    getDiagnostics: vi.fn(async () => ({ version: '1.2.1', port: 8787, remoteReachability: 'not-tested' as const, addresses: [{ address: '192.168.1.8', url: 'http://192.168.1.8:8787', reachable: true }] })), copyFirewallFixCommand: vi.fn(async () => {}), cleanTempFiles: vi.fn(async () => ({ reclaimedBytes: 2048, removedFiles: 2, failedFiles: 0 })), getSettings: vi.fn(async () => ({ hotkeyEnabled: true, hotkeyRegistered: true, downloadsFolder: 'C:\\Downloads\\LanShare' })), pickDownloadsFolder: vi.fn(async () => ({ hotkeyEnabled: true, hotkeyRegistered: true, downloadsFolder: 'D:\\Received' })), showInFolder: vi.fn(async () => {}), download: vi.fn(async () => ({ savedPath: 'D:\\Received\\hello.txt' })), registerSource: vi.fn(), cancel: vi.fn(async () => {}), onProgress: vi.fn(() => vi.fn()), setTransferActive: vi.fn(async () => {}), notifyIncoming: vi.fn(async () => {}) };
 }
 beforeEach(() => {
   localStorage.clear();
@@ -77,4 +83,58 @@ it('shows desktop LAN reachability, copies the explicit firewall fix, and report
   expect(desktop.copyFirewallFixCommand).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole('button', { name: 'Clean Temp Files / تنظيف الملفات المؤقتة' }));
   expect(await screen.findByText(/2048 bytes/)).toBeTruthy();
+});
+
+it('persists the summon toggle and reports a shortcut conflict without hiding the app settings', async () => {
+  const desktop = bridge(); window.lanternDesktop = desktop;
+  vi.mocked(desktop.getSettings).mockResolvedValue({ downloadsFolder: 'C:', hotkeyEnabled: true, hotkeyRegistered: false });
+  render(<DesktopSettings />);
+  expect(await screen.findByText(/Shortcut unavailable/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('switch', { name: 'Global summon hotkey / اختصار إظهار التطبيق' }));
+  await waitFor(() => expect(desktop.setHotkeyEnabled).toHaveBeenCalledExactlyOnceWith(false));
+});
+it('blocks native HTTP acceptance before responding when the 50 MiB reserve is unavailable', async () => {
+  const desktop = bridge(); window.lanternDesktop = desktop;
+  vi.mocked(desktop.getFreeSpaceBytes).mockResolvedValue({ bytes: String(50 * 1024 * 1024 + 4) });
+  const manifest = buildManifest([{ kind: 'file', path: 'hello.txt', size: '5', fileIndex: 0, mime: 'text/plain' }]);
+  const offer: LanStreamOffer = { version: 1, type: 'lan-stream.offer', from: 'sender', sessionId: 'session', transferId: 'transfer', token: 'a'.repeat(32), urls: [`http://127.0.0.1:8787/api/lan-stream/${'a'.repeat(32)}`], entries: [...manifest.entries], manifestHash: manifest.hash };
+  const client = { onMessage: () => vi.fn(), onStatus: () => vi.fn(), respondLanStream: vi.fn() };
+  await expect(receiveLanHttp(client as unknown as SignalingClient, offer, manifest, 'ws://127.0.0.1:8787/ws', new AbortController().signal, async () => [0], vi.fn(), vi.fn())).rejects.toThrow('Not enough storage');
+  expect(client.respondLanStream).not.toHaveBeenCalled(); expect(desktop.download).not.toHaveBeenCalled();
+});
+it('registers CLI source handles for zero-copy direct LAN HTTP and releases them on close', async () => {
+  const desktop = bridge(); window.lanternDesktop = desktop;
+  const tree = desktopSourceTree([{ id: 'source', name: 'hello.txt', size: '5', mime: 'text/plain' }], desktop);
+  const sha256 = 'b'.repeat(64);
+  vi.mocked(desktop.registerDiskSource).mockResolvedValue({ sha256, sourceUrl: `http://192.168.1.8:8787/api/lan-stream/${'b'.repeat(32)}` });
+  let message: ((message: ServerMessage) => void) | undefined;
+  const common = { version: 1 as const, from: 'receiver', sessionId: 'session', transferId: 'transfer' };
+  const client = { currentDevice: { id: 'sender' }, onMessage: (callback: typeof message) => { message = callback; return vi.fn(); }, onStatus: () => vi.fn(),
+    createLanStream: () => {
+      message?.({ ...common, type: 'lan-stream.offer', token: 'a'.repeat(32), urls: [`http://127.0.0.1:8787/api/lan-stream/${'a'.repeat(32)}`], entries: [...tree.manifest.entries], manifestHash: tree.manifest.hash });
+      message?.({ ...common, type: 'lan-stream.response', accept: true, acceptedFileIndices: [0] });
+    },
+    publishLanStream: vi.fn(() => message?.({ ...common, type: 'lan-stream.received', fileIndex: 0, sha256 })),
+  };
+  await sendLanHttp(client as unknown as SignalingClient, tree, 'receiver', 'transfer', 'session', 'ws://127.0.0.1:8787/ws', new AbortController().signal, { progress: vi.fn(), state: vi.fn() });
+  expect(desktop.registerDiskSource).toHaveBeenCalledWith('source', expect.objectContaining({ path: 'hello.txt', size: '5' }));
+  expect(desktop.readSource).not.toHaveBeenCalled(); expect(desktop.registerSource).not.toHaveBeenCalled();
+  await tree.close(); expect(desktop.releaseSource).toHaveBeenCalledExactlyOnceWith('source');
+});
+
+it('warns in the incoming modal and enables acceptance after selecting a subset that fits', async () => {
+  const desktop = bridge(); window.lanternDesktop = desktop;
+  vi.mocked(desktop.getFreeSpaceBytes).mockResolvedValue({ bytes: String(50 * 1024 * 1024 + 5) });
+  const manifest = buildManifest([{ kind: 'file', path: 'large.bin', size: '1000', fileIndex: 0, mime: '' }, { kind: 'file', path: 'small.bin', size: '5', fileIndex: 1, mime: '' }]);
+  const peer = { id: 'sender', name: 'Phone', type: 'phone', os: 'Android' };
+  const snapshot = { devices: [], profile: { name: 'PC', type: 'desktop', os: 'Windows' }, status: 'online', serverUrl: '', active: null, incoming: { peer, expiresAt: Date.now() + 60000, offer: { transferId: 'space', manifest, peerIdentity: 'sender', resume: false, signal: new AbortController().signal } }, problem: null, pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null, visibility: 'network', trustedPeers: [], history: [] } as ClientSnapshot;
+  const model = { getSnapshot: () => snapshot, subscribe: () => vi.fn(), start: vi.fn(), stop: vi.fn(), accept: vi.fn(async () => {}) } as unknown as ClientModel;
+  render(<App runtime={model} />);
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('Not enough storage'));
+  expect((screen.getByRole('button', { name: /^Accept/ }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('checkbox', { name: 'large.bin' }));
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  const accept = screen.getByRole('button', { name: /^Accept/ });
+  await waitFor(() => expect((accept as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(accept); await waitFor(() => expect(model.accept).toHaveBeenCalledExactlyOnceWith([1]));
 });

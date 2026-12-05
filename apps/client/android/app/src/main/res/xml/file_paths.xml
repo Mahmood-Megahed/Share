@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-files-path name="lantern_downloads" path="Download/LanShare/" />
+    <external-path name="lantern_public_downloads" path="Download/LanShare/" />
     <cache-path name="my_cache_images" path="." />
 </paths>

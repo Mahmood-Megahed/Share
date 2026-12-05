@@ -1,3 +1,5 @@
+import { desktopBridge } from './desktop-bridge';
+import { preflightNativeStorage } from './storage-preflight';
 import { normalizeRelativePath, createSha256, type FileEntry, type IncomingTransfer, type WritableDestination, type WritableSink } from '@lantern/transfer-core';
 import { checkAvailableStorage } from './transfer-presentation';
 
@@ -81,6 +83,7 @@ export class ReceiverStorage {
     const files = offer.manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file');
     if (acceptedFileIndices && (!acceptedFileIndices.length || new Set(acceptedFileIndices).size !== acceptedFileIndices.length || acceptedFileIndices.some((index) => !files.some((file) => file.fileIndex === index)))) throw new Error('Invalid accepted file indices');
     this.selectedFiles = acceptedFileIndices ? files.filter((file) => acceptedFileIndices.includes(file.fileIndex)) : files;
+    if (desktopBridge()) await preflightNativeStorage(offer.manifest, acceptedFileIndices);
     this.preparing = this.prepareDestination(offer, automatic);
     try { await this.preparing; }
     catch (error) { await this.cleanup(); throw error; }
