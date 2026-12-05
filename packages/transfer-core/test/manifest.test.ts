@@ -13,9 +13,12 @@ describe('safe relative paths', () => {
   it.each(['', '/', '/a', '../a', 'a/../b', './a', 'a//b', 'a/', 'C:/a', '\\a', 'a\\b', 'a:b', 'a\u0000', 'a\u001f', 'a\u007f', 'a\u0085', 'a\u202eb', 'a\u2066b', '\ud800', 'CON', 'nul.txt', 'com1.log', 'LPT9', 'a.', 'a ', 'a/..', 'a\u2215b', 'a\uff0fb', 'a\uff3cb'])('rejects dangerous path %j', (path) => {
     expect(() => normalizeRelativePath(path)).toThrowError(expect.objectContaining({ code: 'INVALID_MANIFEST' }));
   });
-  it('enforces component, path-byte and depth bounds', () => {
-    expect(normalizeRelativePath('a'.repeat(255))).toHaveLength(255);
-    for (const path of ['a'.repeat(256), 'é'.repeat(128), Array(33).fill('a').join('/'), Array(8).fill('a'.repeat(128)).join('/')]) expect(() => normalizeRelativePath(path)).toThrow();
+  it('enforces the 180-character segment cap, path-byte and depth bounds', () => {
+    expect(normalizeRelativePath('a'.repeat(180))).toHaveLength(180);
+    for (const path of ['a'.repeat(181), 'é'.repeat(128), Array(33).fill('a').join('/'), Array(8).fill('a'.repeat(128)).join('/')]) expect(() => normalizeRelativePath(path)).toThrow();
+  });
+  it.each(['a?b', 'a*b', 'a<b', 'a>b', 'a|b', 'a"b'])('rejects reserved filename characters in %j', (path) => {
+    expect(() => normalizeRelativePath(path)).toThrowError(expect.objectContaining({ code: 'INVALID_MANIFEST' }));
   });
 });
 

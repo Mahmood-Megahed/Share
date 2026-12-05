@@ -42,31 +42,49 @@ class LanternSharePlugin : Plugin() {
         @JvmStatic
         fun captureIntent(context: android.content.Context, intent: Intent?) {
             if (intent?.action != Intent.ACTION_SEND && intent?.action != Intent.ACTION_SEND_MULTIPLE) return
+            val sharedIntent = intent ?: return
             val uris = linkedSetOf<Uri>()
-            intent.data?.let(uris::add)
+            sharedIntent.data?.let(uris::add)
             if (Build.VERSION.SDK_INT >= 33) {
-                if (intent.action == Intent.ACTION_SEND) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(uris::add)
+                if (sharedIntent.action == Intent.ACTION_SEND) {
+                    sharedIntent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(uris::add)
                 } else {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Parcelable::class.java)
+                    sharedIntent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Parcelable::class.java)
                         ?.mapNotNull { it as? Uri }?.forEach(uris::add)
                 }
             } else {
                 @Suppress("DEPRECATION")
-                if (intent.action == Intent.ACTION_SEND) {
-                    (intent.getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM) as? Uri)?.let(uris::add)
+                if (sharedIntent.action == Intent.ACTION_SEND) {
+                    (sharedIntent.getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM) as? Uri)?.let(uris::add)
                 } else {
                     @Suppress("DEPRECATION")
-                    intent.getParcelableArrayListExtra<Parcelable>(Intent.EXTRA_STREAM)
+                    sharedIntent.getParcelableArrayListExtra<Parcelable>(Intent.EXTRA_STREAM)
                         ?.mapNotNull { it as? Uri }?.forEach(uris::add)
                 }
             }
-            intent.clipData?.let { clip ->
+            sharedIntent.clipData?.let { clip ->
                 for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let(uris::add)
+            }
+            if (uris.isEmpty() && sharedIntent.type == "text/plain") {
+                val sharedText = sharedIntent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                    ?: sharedIntent.clipData?.let { if (it.itemCount > 0) it.getItemAt(0).text?.toString() else null }
+                sharedText?.let { text ->
+                    if (text.isNotBlank()) {
+                        val batch = JSObject().put("id", UUID.randomUUID().toString()).put("files", JSArray())
+                        if (text.toByteArray(Charsets.UTF_8).size <= 65536) batch.put("text", text)
+                        else batch.put("text", "").put("error", "TEXT_TOO_LARGE")
+                        synchronized(LOCK) {
+                            while (pending.size >= MAX_BATCHES) pending.removeFirst()
+                            pending.addLast(batch)
+                            instance?.notifyListeners("shareReceived", batch)
+                        }
+                        return
+                    }
+                }
             }
             if (uris.isEmpty()) return
 
-            val grantFlags = intent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            val grantFlags = sharedIntent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             if (grantFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
                 uris.forEach { uri -> runCatching { context.contentResolver.takePersistableUriPermission(uri, grantFlags) } }
             }
@@ -88,10 +106,10 @@ class LanternSharePlugin : Plugin() {
                         .put("uri", uri.toString())
                         .put("name", name)
                         .put("size", metadata.second.takeIf { it >= 0 }?.toString())
-                        .put("mime", context.contentResolver.getType(uri) ?: "application/octet-stream"))
+                        .put("mime", runCatching { context.contentResolver.getType(uri) }.getOrNull() ?: "application/octet-stream"))
                 } catch (_: Exception) {
                     files.put(JSObject().put("uri", uri.toString()).put("name", uri.lastPathSegment ?: "shared-file")
-                        .put("mime", context.contentResolver.getType(uri) ?: "application/octet-stream"))
+                        .put("mime", runCatching { context.contentResolver.getType(uri) }.getOrNull() ?: "application/octet-stream"))
                 }
             }
             if (files.length() == 0) return

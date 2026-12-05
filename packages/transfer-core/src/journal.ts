@@ -2,7 +2,7 @@ import { validateManifest } from './manifest.js';
 import type { FileResumeRecord, ResumeJournal, TransferRecord } from './types.js';
 
 export const RESUME_JOURNAL_MAX_RECORDS = 32;
-export const RESUME_JOURNAL_TTL_MS = 24 * 60 * 60 * 1_000;
+export const RESUME_JOURNAL_TTL_MS = 20 * 60 * 1_000;
 
 /** A persisted store must enumerate records so limits also hold after process restarts. */
 export interface ResumeJournalStore extends ResumeJournal {

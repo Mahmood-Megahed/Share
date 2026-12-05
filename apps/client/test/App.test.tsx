@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from '../src/App';
+import { App, safeHttpLink } from '../src/App';
 import { historyEntryFromTransfer, type ClientModel, type ClientSnapshot, type TransferView } from '../src/runtime';
 import { selectFiles } from '../src/sources';
 
@@ -82,6 +82,21 @@ describe('Phase 4B client', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Remove trust' }));
     expect(runtime.forgetTrusted).toHaveBeenCalledWith(token);
   });
+  it('validates text-drop links and updates copy status after a completed receive', async () => {
+    expect(safeHttpLink(' https://example.com/path ')).toBe('https://example.com/path');
+    expect(safeHttpLink('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080/');
+    expect(safeHttpLink('javascript:alert(1)')).toBeUndefined();
+    expect(safeHttpLink('data:text/html,hello')).toBeUndefined();
+    expect(safeHttpLink('https://user:pass@example.com')).toBeUndefined();
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const runtime = model({ history: [{ id: 'text-1', direction: 'receive', peerName: device.name, primaryName: 'text.txt', fileCount: 1, folderCount: 0, totalBytes: '19', status: 'complete', verified: true, timestamp: 1, kind: 'text', text: 'https://example.com' }] });
+    render(<App runtime={runtime} />);
+    expect(screen.getByRole('link', { name: 'https://example.com/' }).getAttribute('href')).toBe('https://example.com/');
+    await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    expect(writeText).toHaveBeenCalledWith('https://example.com');
+    expect(screen.getByRole('status').textContent).toBe('Copied');
+  });
   it('records verified completions and cancelled or failed transfer statuses', () => {
     const makeTransfer = (state: TransferView['state'], verified: boolean): TransferView => ({
       id: 'transfer-id', peer: device, direction: 'send', state, progress: null, verified,
@@ -102,7 +117,7 @@ describe('Phase 4B client', () => {
     const file = new File(['hello'], 'hello.txt', { type: 'text/plain' });
     fireEvent.change(input, { target: { files: [file] } });
     expect(await screen.findByRole('dialog', { name: 'Send to a device' })).toBeTruthy();
-    expect(screen.getByText('5 B')).toBeTruthy();
+    expect(screen.getAllByText('5 B')).toHaveLength(2);
     await userEvent.click(screen.getByRole('button', { name: /Studio laptop/u }));
     await waitFor(() => expect(runtime.send).toHaveBeenCalledOnce());
     const [tree, target] = vi.mocked(runtime.send).mock.calls[0]!;
@@ -130,5 +145,33 @@ describe('Phase 4B client', () => {
     expect(screen.getByText(/Request expires in/u)).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: 'Accept' }));
     expect(runtime.accept).toHaveBeenCalledOnce();
+  });
+});
+describe('composer keyboard controls', () => {
+  it('appends more files and submits the chosen peer with Ctrl+Enter', async () => {
+    const runtime = model(); render(<App runtime={runtime} />);
+    const input = screen.getByTestId('files-input');
+    fireEvent.change(input, { target: { files: [new File(['abc'], 'first.txt')] } });
+    fireEvent.change(input, { target: { files: [new File(['12345'], 'second.txt')] } });
+    expect(screen.getByText('8 B')).toBeTruthy();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Send to a device' }), { target: { value: device.id } });
+    fireEvent.keyDown(document, { key: 'Enter', ctrlKey: true });
+    expect(runtime.send).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+  it('submits staged text with Cmd+Enter and closes only the topmost sheet with Escape', async () => {
+    const runtime = model(); runtime.sendText = vi.fn(async () => {});
+    render(<App runtime={runtime} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Send Text' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Send to a device' }), { target: { value: device.id } });
+    fireEvent.keyDown(document, { key: 'Enter', metaKey: true });
+    expect(runtime.sendText).toHaveBeenCalledWith('hello', device);
+    fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['a'], 'a.txt')] } });
+    await userEvent.click(screen.getAllByRole('button', { name: 'Settings & privacy' })[0]!);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Settings & privacy' })).toBeNull();
+    expect(screen.getByRole('dialog', { name: 'Send to a device' })).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' }); expect(screen.queryByRole('dialog')).toBeNull();
   });
 });

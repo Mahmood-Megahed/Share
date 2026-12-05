@@ -19,7 +19,9 @@ function header(size, fields) {
 }
 async function* entries(directory, prefix = '') {
   for await (const [name, handle] of directory.entries()) {
+    if (!name || name === '.' || name === '..' || name.length > 180 || /[\p{Cc}\\<>:"|?*]/u.test(name) || /[. ]$/u.test(name) || /^(CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(name)) throw new Error('Unsafe archive name');
     const path = prefix + name;
+    if (path.split('/').length > 32) throw new Error('Archive depth exceeded');
     if (handle.kind === 'directory') { yield { path: path + '/', file: null }; yield* entries(handle, path + '/'); }
     else yield { path, file: await handle.getFile() };
   }
@@ -68,7 +70,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin || !url.pathname.startsWith('/__lantern_download/')) return;
   event.respondWith((async () => {
     const name = url.pathname.slice('/__lantern_download/'.length);
-    if (!/^Lantern-[a-f0-9-]{36}$/u.test(name)) return new Response('Invalid download', { status: 400 });
+    if (!/^(?:LanShare|Lantern)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u.test(name)) return new Response('Invalid download', { status: 400 });
     try {
       const root = await navigator.storage.getDirectory();
       const inbox = await root.getDirectoryHandle('lantern-inbox');
@@ -78,7 +80,7 @@ self.addEventListener('fetch', (event) => {
         async pull(controller) { try { const next = await iterator.next(); if (next.done) controller.close(); else controller.enqueue(next.value); } catch (error) { controller.error(error); } },
         async cancel() { await iterator.return(); },
       });
-      return new Response(stream, { headers: { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename=Lantern.zip', 'Cache-Control': 'no-store' } });
+      return new Response(stream, { headers: { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename=LanShare.zip', 'Cache-Control': 'no-store' } });
     } catch { return new Response('Download unavailable. It may already have been exported.', { status: 404 }); }
   })());
 });

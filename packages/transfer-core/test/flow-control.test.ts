@@ -15,33 +15,33 @@ const channel = () => new FakeChannel();
 describe('flow control', () => {
   it('caps total frames and normalizes unavailable and unlimited SCTP sizes', () => {
     expect(maxFrameSize(undefined)).toBe(65_536);
-    expect(maxFrameSize(0)).toBe(262_144);
+    expect(maxFrameSize(0)).toBe(65_536);
     expect(maxFrameSize(65_536, 60_000)).toBe(60_000);
-    expect(maxFrameSize(900_000)).toBe(262_144);
+    expect(maxFrameSize(900_000)).toBe(65_536);
     expect(() => maxFrameSize(47)).toThrow();
   });
 
   it('uses the safe fallback and clamps payloads after the 48-byte header', () => {
     expect(maxFrameSize(undefined) - 48).toBe(65_488);
     expect(maxFrameSize(16_384) - 48).toBe(16_336);
-    expect(maxFrameSize(512 * 1024) - 48).toBe(262_096);
+    expect(maxFrameSize(512 * 1024) - 48).toBe(65_488);
   });
 
   it('adapts down to a 16 KiB congestion target without crossing the transport cap', () => {
-    const sizer = new AdaptiveChunkSizer(262_096);
+    const sizer = new AdaptiveChunkSizer(65_488);
     for (let index = 0; index < 16; index++) sizer.observe({ bufferedAmount: 1_048_576, waitedMs: 150 });
     expect(sizer.nextSize(300_000n)).toBe(16_384);
     sizer.setMaximum(10_000);
     expect(sizer.nextSize(300_000n)).toBe(10_000);
   });
 
-  it('starts at 64 KiB, adapts after eight clean drains, and reduces under pressure', () => {
-    const sizer = new AdaptiveChunkSizer(262_096);
-    expect(sizer.nextSize(300_000n)).toBe(65_536);
+  it('stays below the safe frame cap and reduces under pressure', () => {
+    const sizer = new AdaptiveChunkSizer(65_488);
+    expect(sizer.nextSize(300_000n)).toBe(65_488);
     for (let i = 0; i < 8; i++) sizer.observe({ bufferedAmount: 1, waitedMs: 0 });
-    expect(sizer.nextSize(300_000n)).toBe(131_072);
+    expect(sizer.nextSize(300_000n)).toBe(65_488);
     sizer.observe({ bufferedAmount: 900_000, waitedMs: 100 });
-    expect(sizer.nextSize(300_000n)).toBe(65_536);
+    expect(sizer.nextSize(300_000n)).toBe(32_744);
   });
 
   it('never emits a nonfinal chunk below 1 KiB and waits for insufficient credit', () => {
@@ -66,4 +66,10 @@ describe('flow control', () => {
     controller.abort();
     await expect(waiting).rejects.toThrow();
   });
+});
+
+it('recovers when a WebView misses the low-water event', async () => {
+  const dc = channel(); dc.bufferedAmount = 1_048_576;
+  const waiting = waitForCapacity(dc, 65_536, { timeoutMs: 500 }); dc.bufferedAmount = 0;
+  await expect(waiting).resolves.toBeGreaterThanOrEqual(0);
 });

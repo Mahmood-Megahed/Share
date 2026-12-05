@@ -1,19 +1,24 @@
+import { readLanSavings, recordCompletedLanTransfer, resetLanSavings } from './history';
+import { ClientResumeJournal } from './resume-journal';
+import { InsufficientStorageError, updateTransferTitle } from './transfer-presentation';
+import { LanternStorage } from './android-plugins';
 import { SignalingClient, validateEndpoint, type ConnectionStatus, type Device, type DeviceProfile, type ServerMessage } from '@lantern/client-sdk';
-import { connectTransferPeer, type IncomingTransfer, type Manifest, type ProgressSnapshot, type SourceTree, type TransferState } from '@lantern/transfer-core';
+import { connectTransferPeer, randomTransferId, createTextTree, isTextManifest, TextDestination, TEXT_DROP_MIME, type WritableDestination, type IncomingTransfer, type Manifest, type ProgressSnapshot, type SourceTree, type TransferState } from '@lantern/transfer-core';
 import { createStorageAdapter } from './platform';
 import { createTransferService, type AndroidTransferServiceAdapter } from './android-transfer-service';
 import { cloudServerUrl, connectionRoute, defaultServerUrl, nativeAndroid, readConnectionMode, readServerOverride, saveServerUrl, type ConnectionMode, type ConnectionRoute } from './server-url';
 import { discoverLan } from './discovery';
 import { registerPlugin } from '@capacitor/core';
 import { readPreference, savePreference, type words } from './preferences';
+import { LanternNativeUi } from './android-native-plugins';
 
-interface LocalHostStatus { running: boolean; url?: string; lanUrl?: string; port?: number; }
-const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostStatus>; stopLocalHost(): Promise<LocalHostStatus>; getLocalHostStatus(): Promise<LocalHostStatus> }>('LanternLocalHost');
+interface LocalHostStatus { running: boolean; url?: string; lanUrl?: string; port?: number; addresses?: string[]; }
+export const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostStatus>; stopLocalHost(): Promise<LocalHostStatus>; getLocalHostStatus(): Promise<LocalHostStatus> }>('LanternLocalHost');
 
 export type ProblemKey = keyof typeof words.en;
 export type HistoryStatus = 'complete' | 'cancelled' | 'declined' | 'interrupted' | 'partial-failure' | 'failed';
-export interface TransferSummary { fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
-export interface TransferView extends TransferSummary { id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
+export interface TransferSummary { kind?: 'text'; text?: string; fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
+export interface TransferView extends TransferSummary { id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
 export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt: number; }
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
 export interface TransferHistoryEntry extends TransferSummary { id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
@@ -22,11 +27,13 @@ export interface ClientSnapshot {
   pairTicket: { code: string; expiresAt: number; qrPayload: string } | null;
   pairRequest: { requestId: string; from: Device; expiresAt: number } | null;
   pairPending: { requestId: string; expiresAt: number } | null;
-  pairMessage: 'pairPending' | 'pairExpired' | 'pairCancelled' | 'pairRejected' | 'pairSuccess' | 'invalidCode' | 'invalidQr' | null;
-  visibility: 'network' | 'trusted'; trustedPeers: readonly TrustedPeer[]; history: readonly TransferHistoryEntry[];
+  pairMessage: 'pairPending' | 'pairExpired' | 'pairCancelled' | 'pairRejected' | 'pairSuccess' | 'invalidCode' | 'invalidQr' | 'pairUnavailable' | null;
+  lanBytesSaved?: string; autoAcceptTrusted?: boolean; visibility: 'network' | 'trusted'; trustedPeers: readonly TrustedPeer[]; history: readonly TransferHistoryEntry[];
 }
 export interface ClientModel {
   subscribe(listener: () => void): () => void; getSnapshot(): ClientSnapshot; start(): void; stop(): void;
+  resetLanBytesSaved?(): void; resume?(): Promise<void>; discard?(): Promise<void>;
+  sendText?(text: string, peer: Device): Promise<void>; setAutoAcceptTrusted?(value: boolean): void;
   send(tree: SourceTree, peer: Device): Promise<void>; accept(): Promise<void>; decline(): void; cancel(): void; rename(name: string): void; dismiss(): void;
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
   setConnectionMode?(value: ConnectionMode): void; rescanLan?(): void; hostOfflineRoom?(): void;
@@ -67,13 +74,20 @@ export function historyEntryFromTransfer(transfer: TransferView, timestamp = Dat
     id: transfer.id, direction: transfer.direction, peerName: transfer.peer.name, primaryName: transfer.primaryName,
     fileCount: transfer.fileCount, folderCount: transfer.folderCount, totalBytes: transfer.totalBytes, status,
     verified: status === 'complete' && transfer.verified, timestamp,
+    ...(transfer.kind === 'text' ? { kind: 'text' as const, ...(status === 'complete' && transfer.text !== undefined ? { text: transfer.text } : {}) } : {}),
     ...(transfer.publishedUri ? { publishedUri: transfer.publishedUri, mimeType: transfer.mimeType } : {})
   };
 }
+export function shouldAutoAcceptTrusted(enabled: boolean | undefined, verified: boolean): boolean {
+  return enabled === true && verified;
+}
+
 export class ClientRuntime implements ClientModel {
   private snapshot: ClientSnapshot = {
     devices: [], status: 'stopped', profile: profile(), serverUrl: '', connectionMode: readConnectionMode(), connectionRoute: null, serverOverride: readServerOverride(), discovering: false, active: null, incoming: null, problem: null,
     pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null,
+    lanBytesSaved: readLanSavings().lanBytesSaved,
+    autoAcceptTrusted: readPreference('autoAcceptTrusted') === 'true',
     visibility: readPreference('visibility') === 'trusted' ? 'trusted' : 'network', trustedPeers: readTrustedPeers(), history: readHistory()
   };
   private listeners = new Set<() => void>();
@@ -86,43 +100,69 @@ export class ClientRuntime implements ClientModel {
   private unsubscribers: Array<() => void> = [];
   private controller: AbortController | undefined;
   private peer: Awaited<ReturnType<typeof connectTransferPeer>> | undefined;
-  private storage: ReturnType<typeof createStorageAdapter> | undefined;
+  private storage: { destination: WritableDestination; prepare(offer: IncomingTransfer, automatic?: boolean): Promise<void>; cleanup(): Promise<void>; readonly text?: string | undefined; readonly downloadUrl?: string | undefined; readonly historyFile?: { uri: string; mime: string } | undefined } | undefined;
   private readonly transferService: AndroidTransferServiceAdapter | undefined = createTransferService();
   private consent: ((accept: boolean) => void) | undefined;
   private generation = 0;
+  private sourceTree: SourceTree | undefined;
+  private resumeDeadline = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  private resuming = false;
+  private readonly journal = new ClientResumeJournal(async (record) => {
+    if (nativeAndroid()) {
+      for (const file of record.files) if (file.status === 'partial') await LanternStorage.abortDestination({ handle: file.sinkId });
+    } else if (navigator.storage?.getDirectory) {
+      const root = await navigator.storage.getDirectory();
+      try { const inbox = await root.getDirectoryHandle('lantern-inbox'); await inbox.removeEntry(`LanShare-${record.transferId}`, { recursive: true }); }
+      catch (error) { if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error; }
+    }
+  });
   private historyRecorded = new Set<string>();
+  private pairSafetyTimer: ReturnType<typeof setTimeout> | undefined;
   readonly subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
   readonly getSnapshot = (): ClientSnapshot => this.snapshot;
-  private patch(update: Partial<ClientSnapshot>): void { this.snapshot = { ...this.snapshot, ...update }; for (const listener of this.listeners) listener(); }
+  private patch(update: Partial<ClientSnapshot>): void { this.snapshot = { ...this.snapshot, ...update }; updateTransferTitle(this.snapshot.active); for (const listener of this.listeners) listener(); }
   private active(update: Partial<TransferView>): void {
     const current = this.snapshot.active;
     if (!current) return;
     const next = { ...current, ...update };
     this.patch({ active: next });
-    if (terminal.has(next.state as HistoryStatus) && !this.historyRecorded.has(next.id)) this.recordHistory(next);
+    if (terminal.has(next.state as HistoryStatus) && (!this.historyRecorded.has(next.id) || next.verified)) this.recordHistory(next);
   }
   private recordHistory(transfer: TransferView): void {
     const alreadyRecorded = this.historyRecorded.has(transfer.id);
-    if (alreadyRecorded && !transfer.publishedUri) return;
+    if (alreadyRecorded && !transfer.publishedUri && !transfer.verified) return;
     this.historyRecorded.add(transfer.id);
     const entry = historyEntryFromTransfer(transfer);
     const history = [entry, ...this.snapshot.history.filter((item) => item.id !== entry.id)].slice(0, HISTORY_LIMIT);
-    this.patch({ history });
-    savePreference('history', JSON.stringify(history));
+    // The transport validates LAN-only host ICE candidates, including with cloud signaling.
+    this.patch({ history, lanBytesSaved: recordCompletedLanTransfer(transfer) });
+    savePreference('history', JSON.stringify(history.map(({ text: _text, ...entry }) => entry)));
   }
   private busy(): boolean { return !!this.snapshot.active && !terminal.has(this.snapshot.active.state as HistoryStatus); }
 
   start(): void {
+    void this.restoreResume();
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = setInterval(() => { if (!this.busy()) void this.expireResume().catch(() => undefined); }, 60_000);
     if (this.client || this.selection) return;
-    if (!window.isSecureContext || typeof RTCPeerConnection === 'undefined') { this.patch({ problem: 'insecure' }); return; }
+    if (!window.isSecureContext || typeof RTCPeerConnection === 'undefined' || typeof globalThis.crypto?.getRandomValues !== 'function') { this.patch({ problem: 'insecure' }); return; }
     const selection = new AbortController(); this.selection = selection;
     this.patch({ status: 'connecting', problem: null });
-    void this.selectEndpoint(selection.signal).then((endpoint) => {
+    void this.initializeDeviceName().then(() => { selection.signal.throwIfAborted(); return this.selectEndpoint(selection.signal); }).then((endpoint) => {
       if (selection.signal.aborted || this.selection !== selection) return;
       this.selection = undefined; this.patch({ discovering: false });
       if (!endpoint) { this.patch({ status: 'stopped', problem: this.snapshot.connectionMode === 'cloud' ? 'cloudUnavailable' : 'noServerFound' }); return; }
       this.connectSignaling(endpoint);
     }).catch(() => { if (this.selection === selection && !selection.signal.aborted) { this.selection = undefined; this.patch({ status: 'stopped', discovering: false, problem: 'connectionFailed' }); } });
+  }
+  private async initializeDeviceName(): Promise<void> {
+    if (!nativeAndroid() || readPreference('name')) return;
+    try {
+      const device = await LanternNativeUi.getDeviceName?.();
+      if (device?.name && !readPreference('name')) this.rename(device.name);
+    } catch { /* Older native bridges retain the browser default. */ }
   }
   private async selectEndpoint(signal: AbortSignal): Promise<string> {
     const { connectionMode: mode, serverOverride: override } = this.snapshot;
@@ -223,7 +263,10 @@ export class ClientRuntime implements ClientModel {
     } catch { this.patch({ status: 'stopped', connectionRoute: null, problem: 'connectionFailed' }); }
   }
   stop(): void {
-    this.selection?.abort(); this.selection = undefined; this.release();
+    clearInterval(this.expiryTimer); clearTimeout(this.retryTimer);
+    if (this.busy()) this.active({ state: 'interrupted', resumable: true, reconnecting: false });
+    this.selection?.abort(); this.selection = undefined; this.release(this.snapshot.active?.resumable === true);
+    clearTimeout(this.pairSafetyTimer); this.pairSafetyTimer = undefined;
     clearTimeout(this.fallbackTimer); this.fallbackTimer = undefined;
     clearTimeout(this.electionTimer); this.electionTimer = undefined;
     if (nativeAndroid()) void localHost.stopLocalHost().catch(() => undefined);
@@ -253,10 +296,18 @@ export class ClientRuntime implements ClientModel {
     const incoming = this.snapshot.incoming;
     const storage = this.storage;
     if (!incoming || !storage) return;
-    try { await storage.prepare(incoming.offer); await this.beginNativeService(); if (!incoming.offer.signal.aborted) this.consent?.(true); }
-    catch (error) { this.consent?.(false); if (!(error instanceof DOMException && error.name === 'AbortError')) this.patch({ problem: 'unsupported' }); }
+    try { await storage.prepare(incoming.offer, false); await this.beginNativeService(); if (!incoming.offer.signal.aborted) this.consent?.(true); }
+    catch (error) { this.consent?.(false); if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else if (!(error instanceof DOMException && error.name === 'AbortError')) this.patch({ problem: 'unsupported' }); }
   }
-  cancel(): void { this.active({ state: 'cancelled' }); this.release(); }
+  cancel(): void { void this.peer?.engine?.cancel().catch(() => undefined); this.active({ state: 'cancelled' }); this.release(); void this.discard(); }
+  private armPairSafetyTimer(): void {
+    clearTimeout(this.pairSafetyTimer);
+    this.pairSafetyTimer = setTimeout(() => {
+      this.pairSafetyTimer = undefined;
+      if (this.snapshot.pairPending) this.patch({ pairPending: null, pairMessage: 'pairUnavailable' });
+    }, 15_000);
+  }
+  private clearPairSafetyTimer(): void { clearTimeout(this.pairSafetyTimer); this.pairSafetyTimer = undefined; }
   createPair(): void {
     this.patch({ pairMessage: null });
     try { this.client?.createPair(); } catch { this.patch({ pairMessage: 'pairCancelled' }); }
@@ -265,8 +316,8 @@ export class ClientRuntime implements ClientModel {
     const code = value.trim();
     if (!/^\d{4}$/u.test(code)) { this.patch({ pairMessage: 'invalidCode' }); return; }
     this.patch({ pairMessage: null });
-    try { this.client?.joinPair({ code }); this.patch({ pairPending: { requestId: '', expiresAt: Date.now() + 15_000 }, pairMessage: 'pairPending' }); }
-    catch { this.patch({ pairMessage: 'pairCancelled' }); }
+    try { this.client?.joinPair({ code }); this.patch({ pairPending: { requestId: '', expiresAt: Date.now() + 15_000 }, pairMessage: 'pairPending' }); this.armPairSafetyTimer(); }
+    catch { this.clearPairSafetyTimer(); this.patch({ pairPending: null, pairMessage: 'pairUnavailable' }); }
   }
   joinPairQr(payload: string): void {
     try {
@@ -277,8 +328,8 @@ export class ClientRuntime implements ClientModel {
       if (!server || !token || !/^[A-Za-z0-9_-]{43}$/u.test(token) || !this.endpoint || (validateEndpoint(server) !== this.endpoint && validateEndpoint(server) !== this.localLanUrl)) throw new TypeError();
       this.patch({ pairMessage: null });
       this.client?.joinPair({ token });
-      this.patch({ pairPending: { requestId: '', expiresAt: Date.now() + 15_000 }, pairMessage: 'pairPending' });
-    } catch { this.patch({ pairMessage: 'invalidQr' }); }
+      this.patch({ pairPending: { requestId: '', expiresAt: Date.now() + 15_000 }, pairMessage: 'pairPending' }); this.armPairSafetyTimer();
+    } catch { this.clearPairSafetyTimer(); this.patch({ pairPending: null, pairMessage: 'invalidQr' }); }
   }
   respondPair(requestId: string, accept: boolean): void {
     try { this.client?.respondPair(requestId, accept); } catch { /* The request expires independently. */ }
@@ -286,8 +337,10 @@ export class ClientRuntime implements ClientModel {
   }
   cancelPair(): void {
     try { this.client?.cancelPair(); } catch { /* The ticket may already have expired. */ }
-    this.patch({ pairTicket: null, pairPending: null, pairRequest: null, pairMessage: 'pairCancelled' });
+      this.patch({ pairTicket: null, pairPending: null, pairRequest: null, pairMessage: 'pairCancelled' });
+      this.clearPairSafetyTimer();
   }
+  setAutoAcceptTrusted(value: boolean): void { savePreference('autoAcceptTrusted', String(value)); this.patch({ autoAcceptTrusted: value }); }
   setVisibility(value: 'network' | 'trusted'): void {
     savePreference('visibility', value);
     this.patch({ visibility: value });
@@ -301,6 +354,7 @@ export class ClientRuntime implements ClientModel {
     savePreference('trustedPeers', JSON.stringify(trustedPeers));
     void this.client?.forgetTrusted(token);
   }
+  resetLanBytesSaved(): void { this.patch({ lanBytesSaved: resetLanSavings() }); }
   clearHistory(): void { this.historyRecorded.clear(); this.patch({ history: [] }); savePreference('history', '[]'); }
   private rememberPeer(token: string, peer: Device): void {
     const trustedPeers = [{ token, peer: { name: peer.name, type: peer.type, os: peer.os } }, ...this.snapshot.trustedPeers.filter((item) => item.token !== token)].slice(0, 32);
@@ -311,17 +365,31 @@ export class ClientRuntime implements ClientModel {
     if (message.type === 'pair.created') this.patch({ pairTicket: { code: message.code, expiresAt: message.expiresAt, qrPayload: message.qrPayload }, pairMessage: null });
     else if (message.type === 'pair.request') this.patch({ pairRequest: { requestId: message.requestId, from: message.from, expiresAt: message.expiresAt } });
     else if (message.type === 'pair.pending') this.patch({ pairPending: { requestId: message.requestId, expiresAt: message.expiresAt }, pairMessage: 'pairPending' });
-    else if (message.type === 'pair.expired') this.patch({ pairTicket: null, pairRequest: null, pairPending: null, pairMessage: 'pairExpired' });
-    else if (message.type === 'pair.cancelled') this.patch({ pairTicket: null, pairRequest: null, pairPending: null, pairMessage: 'pairCancelled' });
+    else if (message.type === 'pair.expired') { this.clearPairSafetyTimer(); this.patch({ pairTicket: null, pairRequest: null, pairPending: null, pairMessage: 'pairExpired' }); }
+    else if (message.type === 'pair.cancelled') { this.clearPairSafetyTimer(); this.patch({ pairTicket: null, pairRequest: null, pairPending: null, pairMessage: 'pairCancelled' }); }
     else if (message.type === 'pair.linked') {
+      this.clearPairSafetyTimer();
       if (message.trustToken) this.rememberPeer(message.trustToken, message.peer);
       this.patch({ pairTicket: null, pairRequest: null, pairPending: null, pairMessage: 'pairSuccess' });
-    } else if (message.type === 'error' && message.code === 'PAIR_REJECTED') this.patch({ pairPending: null, pairMessage: 'pairRejected' });
+    } else if (message.type === 'error' && this.snapshot.pairPending) {
+      this.clearPairSafetyTimer();
+      this.patch({ pairPending: null, pairMessage: message.code === 'PAIR_REJECTED' ? 'pairRejected' : 'pairUnavailable' });
+    }
     if (message.type !== 'signal.offer') return;
     if (this.busy()) { try { this.client?.closeSession(message.from, message.sessionId); } catch { /* Sender has its own deadline. */ } return; }
     const peer = this.snapshot.devices.find((device) => device.id === message.from);
     if (!peer) return;
-    this.release();
+    if (this.snapshot.active?.resumable && this.snapshot.active.peer.id !== peer.id) { try { this.client?.closeSession(message.from, message.sessionId); } catch { /* Peer has a deadline. */ } return; }
+    const pending = this.snapshot.active;
+    if (pending?.resumable && pending.direction === 'send' && pending.peer.id === peer.id && this.sourceTree) {
+      const tree = this.sourceTree;
+      this.release(true); this.journal.setRole('send');
+      this.active({ state: 'connecting', reconnecting: true });
+      void this.connect(peer, false, message).then((connection) => connection.engine.sendTree(tree, { transferId: pending.id, resume: true })).catch(() => this.interrupted());
+      return;
+    }
+    this.release(this.snapshot.active?.resumable === true);
+    this.journal.setRole('receive');
     const summary = this.summary(this.snapshot.incoming?.offer.manifest);
     this.patch({ active: { ...summary, id: message.sessionId, peer, direction: 'receive', state: 'connecting', progress: null, verified: false }, problem: null });
     void this.connect(peer, false, message).catch(() => this.fail());
@@ -330,6 +398,7 @@ export class ClientRuntime implements ClientModel {
     const entries = manifest?.entries ?? [];
     return {
       fileCount: manifest?.fileCount ?? 0, folderCount: entries.filter((entry) => entry.kind === 'directory').length,
+      ...(manifest && isTextManifest(manifest) ? { kind: 'text' as const } : {}),
       primaryName: entries[0]?.path ?? '', totalBytes: (manifest?.totalBytes ?? 0n).toString()
     };
   }
@@ -338,13 +407,47 @@ export class ClientRuntime implements ClientModel {
     if (!this.client) throw new Error('Offline');
     const token = this.generation;
     const controller = new AbortController(); this.controller = controller;
-    const storage = createStorageAdapter(); this.storage = storage;
-    const peer = await connectTransferPeer({ signaling: this.client, peerId: device.id, initiator, sessionId: offer?.sessionId ?? crypto.randomUUID(), ...(offer ? { offer } : {}), signal: controller.signal, timeoutMs: 25_000, engine: {
-      destination: storage.destination, consentTimeoutMs: 60_000, timeoutMs: 30_000, progressIntervalMs: 150,
+    const files = createStorageAdapter();
+    const text = new TextDestination();
+    let textMode = false;
+    const destination: WritableDestination = {
+      get capabilities() { return textMode ? text.capabilities : files.destination.capabilities; },
+      createDirectory: (path, signal) => (textMode ? text : files.destination).createDirectory(path, signal),
+      openFile: (entry, context, signal) => (textMode ? text : files.destination).openFile(entry, context, signal),
+      verifyCommitted: (record, signal) => files.destination.verifyCommitted?.(record, signal) ?? Promise.resolve(false),
+    };
+    let completed = false;
+    const storage = {
+      destination,
+      async cleanup() { if (!completed && 'cleanup' in files) await files.cleanup(); },
+      async prepare(incoming: IncomingTransfer, automatic = false) {
+        if (textMode) { incoming.signal.throwIfAborted(); return; }
+        await files.prepare(incoming, automatic);
+      },
+      get text() { return text.text; },
+      get downloadUrl() { return 'downloadUrl' in files ? files.downloadUrl : undefined; },
+      get historyFile() { return 'historyFile' in files ? files.historyFile : undefined; },
+    };
+    this.storage = storage;
+    const peer = await connectTransferPeer({ signaling: this.client, peerId: device.id, initiator, sessionId: offer?.sessionId ?? randomTransferId(), ...(offer ? { offer } : {}), signal: controller.signal, timeoutMs: 25_000, engine: {
+      journal: this.journal, destination: storage.destination, consentTimeoutMs: 60_000, timeoutMs: 30_000, progressIntervalMs: 150,
       onIncoming: (incoming) => {
-        if (initiator || token !== this.generation) return false;
+        if ((initiator && this.snapshot.active?.direction !== 'receive') || token !== this.generation) return false;
+        textMode = isTextManifest(incoming.manifest);
+        if (!textMode && incoming.manifest.entries.some((entry) => entry.kind === 'file' && entry.mime === TEXT_DROP_MIME)) return false;
         const active = this.snapshot.active;
         if (active && active.direction === 'receive') this.patch({ active: { ...active, id: incoming.transferId, ...this.summary(incoming.manifest) } });
+        if (incoming.resume) return this.journal.load(incoming.transferId).then(async (record) => {
+          if (!record || record.peerIdentity !== device.id || record.manifest.hash !== incoming.manifest.hash) return false;
+          await storage.prepare(incoming, true); await this.beginNativeService(); return true;
+        });
+        const verified = this.snapshot.devices.find((peer) => peer.id === device.id)?.trusted === true;
+        if (shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, verified)) {
+          return storage.prepare(incoming, true).then(async () => {
+            await this.beginNativeService();
+            return !incoming.signal.aborted && token === this.generation && this.snapshot.autoAcceptTrusted === true && this.snapshot.devices.find((peer) => peer.id === device.id)?.trusted === true;
+          }).catch((error: unknown) => { if (token === this.generation) { if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else this.patch({ problem: 'unsupported' }); } return false; });
+        }
         return new Promise<boolean>((resolve) => {
           const finish = (accepted: boolean) => { clearTimeout(timer); incoming.signal.removeEventListener('abort', aborted); if (this.consent === finish) { this.consent = undefined; this.patch({ incoming: null }); } resolve(accepted); };
           const aborted = () => finish(false);
@@ -366,49 +469,135 @@ export class ClientRuntime implements ClientModel {
     peer.engine.subscribe((event) => {
       if (token !== this.generation) return;
       if (event.type === 'result') {
+        completed = true;
+        clearTimeout(this.retryTimer); this.resumeDeadline = 0;
+        void this.journal.remove(event.result.transferId);
+        void this.sourceTree?.close(); this.sourceTree = undefined;
         const downloadUrl = 'downloadUrl' in storage ? storage.downloadUrl : undefined;
         const historyFile = 'historyFile' in storage ? storage.historyFile : undefined;
-        this.active({ state: 'complete', verified: true, ...(downloadUrl ? { downloadUrl } : {}), ...(historyFile ? { publishedUri: historyFile.uri, mimeType: historyFile.mime } : {}) });
-        void this.transferService?.stop().catch(() => undefined);
+        this.active({ state: 'complete', verified: true, resumable: false, reconnecting: false, ...(textMode && storage.text !== undefined ? { kind: 'text', text: storage.text } : {}), ...(downloadUrl ? { downloadUrl } : {}), ...(historyFile ? { publishedUri: historyFile.uri, mimeType: historyFile.mime } : {}) });
+        void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
         return;
       }
-      if (!this.busy()) return;
+      if (!this.busy() && event.type !== 'error') return;
       if (event.type === 'state') {
         this.active({ state: event.state });
-        if (terminal.has(event.state as HistoryStatus)) void this.transferService?.stop().catch(() => undefined);
+        if (terminal.has(event.state as HistoryStatus)) {
+          if (event.state !== 'complete') void this.transferService?.stop().catch(() => undefined);
+          if (event.state !== 'complete' && event.state !== 'interrupted') void storage.cleanup().catch(() => this.patch({ problem: 'failed' }));
+        }
       }
-      else if (event.type === 'error') { this.active({ state: 'failed' }); this.patch({ problem: 'failed' }); this.release(); }
+      else if (event.type === 'error') {
+        const code = 'code' in event.error ? event.error.code : '';
+        if (!textMode && (code === 'LINK_INTERRUPTED' || code === 'IO_TIMEOUT')) { this.interrupted(); return; }
+        this.active({ state: 'failed' }); this.patch({ problem: 'failed' }); this.release();
+      }
     });
     return peer;
   }
+  async sendText(text: string, device: Device): Promise<void> {
+    try { await this.send(createTextTree(text), device); }
+    catch { this.patch({ problem: 'textLimit' }); }
+  }
   async send(tree: SourceTree, device: Device): Promise<void> {
-    if (this.busy() || this.snapshot.status !== 'online') { await tree.close(); this.patch({ problem: 'busy' }); return; }
+    if (this.busy() || this.snapshot.active?.resumable || this.snapshot.status !== 'online') { await tree.close(); this.patch({ problem: 'busy' }); return; }
+    this.journal.setRole('send');
     const summary = this.summary(tree.manifest);
-    const id = crypto.randomUUID();
+    const id = randomTransferId();
     this.release();
     this.patch({ active: { ...summary, id, peer: device, direction: 'send', state: 'connecting', progress: null, verified: false }, problem: null });
+    this.sourceTree = tree;
     const token = this.generation;
     try {
       await this.beginNativeService();
       const peer = await this.connect(device, true);
-      await peer.engine.sendTree(tree);
+      await peer.engine.sendTree(tree, { transferId: id });
       if (token === this.generation) this.active({ state: 'complete', verified: true });
       void this.transferService?.stop().catch(() => undefined);
-    } catch { if (token === this.generation) this.fail(); }
-    finally { await tree.close(); }
+    } catch { if (token === this.generation && !this.snapshot.active?.resumable) this.fail(); }
+    finally { if (!this.snapshot.active?.resumable) { await tree.close(); this.sourceTree = undefined; } }
   }
-  private release(): void {
+  private release(preserve = false): void {
     this.generation++;
     this.consent?.(false);
     this.consent = undefined;
-    this.controller?.abort();
+    const controller = this.controller;
     this.controller = undefined;
     const peer = this.peer;
     this.peer = undefined;
-    if (peer) void peer.close().catch(() => undefined);
+    const storage = this.storage;
+    void (peer ? (preserve ? peer.engine.interrupt().then(() => peer.close()) : peer.close()) : Promise.resolve()).finally(() => controller?.abort()).catch(() => undefined).then(() => preserve ? undefined : storage?.cleanup()).catch(() => this.patch({ problem: 'failed' }));
     void this.transferService?.stop().catch(() => undefined);
     this.storage = undefined;
     this.patch({ incoming: null });
+  }
+  private async expireResume(): Promise<void> {
+    await this.journal.prune();
+    const active = this.snapshot.active;
+    if (active?.resumable && !await this.journal.load(active.id)) {
+      clearTimeout(this.retryTimer); await this.sourceTree?.close(); this.sourceTree = undefined;
+      this.active({ state: 'cancelled', resumable: false, reconnecting: false });
+    }
+  }
+  private async restoreResume(): Promise<void> {
+    try {
+      const record = await this.journal.recover();
+      if (!record || this.snapshot.active) return;
+      const peer = this.snapshot.devices.find((device) => device.id === record.peerIdentity) ?? { id: record.peerIdentity, name: 'LanShare', type: 'unknown' as const, os: '' };
+      const bytes = record.files.reduce((sum, file) => sum + file.offset, 0n);
+      this.patch({ active: { ...this.summary(record.manifest), id: record.transferId, peer, direction: 'receive', state: 'interrupted', resumable: true, verified: false,
+        progress: { transferId: record.transferId, bytesTransferred: bytes, totalBytes: record.manifest.totalBytes, completedPercent: record.manifest.totalBytes ? Number(bytes * 100n / record.manifest.totalBytes) : 0, remainingPercent: 0, speedBytesPerSec: 0, etaSeconds: null, currentFileIndex: -1, totalFiles: record.manifest.fileCount, currentFileName: '', state: 'interrupted', verifiedFiles: record.files.filter((file) => file.status === 'committed').length } } });
+    } catch { /* A failed recovery must not prevent discovery. */ }
+  }
+  private interrupted(): void {
+    this.active({ state: 'interrupted', resumable: true, reconnecting: true });
+    this.release(true);
+    if (!this.resumeDeadline) this.resumeDeadline = Date.now() + 25_000;
+    this.scheduleResume(500);
+  }
+  private scheduleResume(delay: number): void {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      if (!this.snapshot.active?.resumable) return;
+      if (Date.now() >= this.resumeDeadline) { this.active({ reconnecting: false }); return; }
+      if (this.snapshot.active.direction === 'send' && this.snapshot.status === 'online' && this.snapshot.devices.some((peer) => peer.id === this.snapshot.active?.peer.id)) void this.resume();
+      else this.scheduleResume(Math.min(delay * 2, 4000));
+    }, delay);
+  }
+  async resume(): Promise<void> {
+    const active = this.snapshot.active;
+    if (!active?.resumable || this.resuming) return;
+    if (active.direction === 'receive') {
+      // The sender owns the original sources and initiates RESUME_QUERY.
+      this.resumeDeadline = Date.now() + 25_000; this.active({ reconnecting: true });
+      this.release(true); this.journal.setRole('receive');
+      try { await this.connect(active.peer, true); } catch { this.active({ state: 'interrupted', reconnecting: false }); }
+      this.scheduleResume(500); return;
+    }
+    const tree = this.sourceTree;
+    if (!tree) return;
+    this.resuming = true;
+    if (!this.resumeDeadline || Date.now() >= this.resumeDeadline) this.resumeDeadline = Date.now() + 25_000;
+    this.active({ reconnecting: true, state: 'connecting' });
+    try {
+      this.release(true); this.journal.setRole('send');
+      const peer = await this.connect(active.peer, true);
+      await this.beginNativeService();
+      await peer.engine.sendTree(tree, { transferId: active.id, resume: true });
+    } catch {
+      this.active({ state: 'interrupted', resumable: true, reconnecting: Date.now() < this.resumeDeadline });
+      this.release(true);
+      if (Date.now() < this.resumeDeadline) this.scheduleResume(2000);
+    } finally { this.resuming = false; }
+  }
+  async discard(): Promise<void> {
+    clearTimeout(this.retryTimer); this.resumeDeadline = 0;
+    const active = this.snapshot.active;
+    if (!active) return;
+    this.release();
+    await this.journal.discard(active.id);
+    await this.sourceTree?.close(); this.sourceTree = undefined;
+    this.active({ state: 'cancelled', resumable: false, reconnecting: false });
   }
   private async beginNativeService(): Promise<void> {
     try { await this.transferService?.start(() => this.cancel()); }

@@ -1,6 +1,6 @@
-# Lantern — direct LAN sharing
+# LanShare — direct LAN sharing
 
-Lantern is a staged implementation of a web and Capacitor Android file-sharing platform. **This delivery implements Phase 1 (architecture and binary transfer specification) and Phase 2 (signaling server and shared signaling schemas).** It does not yet transfer files, render a client UI, generate a QR image, or build an Android APK. Those belong to Phases 3–5; their contracts and acceptance gates are specified rather than represented by empty application stubs.
+LanShare is a staged implementation of a web and Capacitor Android file-sharing platform. **This delivery implements Phase 1 (architecture and binary transfer specification) and Phase 2 (signaling server and shared signaling schemas).** It does not yet transfer files, render a client UI, generate a QR image, or build an Android APK. Those belong to Phases 3–5; their contracts and acceptance gates are specified rather than represented by empty application stubs.
 
 ## Documents
 

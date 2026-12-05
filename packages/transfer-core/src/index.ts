@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './text.js';
 export * from './errors.js';
 export * from './framing.js';
 export * from './control.js';

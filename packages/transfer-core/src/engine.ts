@@ -1,3 +1,4 @@
+import { isTextManifest } from './text.js';
 import { TransferError, asTransferError, throwIfAborted } from './errors.js';
 import { decodeControl, encodeControl, type ControlName, type ControlPayloads } from './control.js';
 import { decodeFrame, encodeFrame, FrameType, HEADER_BYTES, SENTINEL_FILE_INDEX, ZERO_TRANSFER_ID, type Frame, type FrameType as FrameCode } from './framing.js';
@@ -168,7 +169,7 @@ function checkedTimeout(value: number | undefined, fallback: number): number {
   return timeout;
 }
 
-function randomTransferId(): string {
+export function randomTransferId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') throw new TransferError('UNSUPPORTED_TRANSPORT', 'Secure random UUID generation is unavailable');
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -233,6 +234,7 @@ function validateReceipt(receipt: CommitReceipt, expected: { path: string; size:
 }
 
 export class TransferEngine {
+  private readonly failingTransfers = new WeakSet<BaseTransfer>();
   private readonly transport: TransferTransport;
   private readonly options: TransferEngineOptions;
   private readonly ioTimeoutMs: number;
@@ -305,7 +307,7 @@ export class TransferEngine {
 
   async sendTree(tree: SourceTree, options: SendOptions = {}): Promise<TransferResult> {
     try { return await this.send(tree.manifest, new Map(tree.sources.map((source, index) => [index, source])), options); }
-    finally { await tree.close(); }
+    finally { if (this.stateValue !== 'interrupted') await tree.close(); }
   }
 
   async send(manifestValue: Manifest, sources: ReadonlyMap<number, ReadableSource>, sendOptions: SendOptions = {}): Promise<TransferResult> {
@@ -352,7 +354,7 @@ export class TransferEngine {
           throw new TransferError(decline.reason === 'timeout' ? 'OFFER_TIMEOUT' : 'DECLINED', `Transfer declined: ${decline.reason}`);
         }
         const accepted = decodeControl('ACCEPT', frame.payload, this.getNegotiated().controlBytes);
-        if (accepted.manifestHash !== manifest.hash || accepted.chunkPayloadBytes > this.getNegotiated().chunkBytes || accepted.controlPayloadBytes > this.getNegotiated().controlBytes || accepted.receiveWindowBytes < accepted.chunkPayloadBytes || accepted.receiveWindowBytes > this.localHello.receiveWindowBytes || !accepted.sink.streamToDisk || !accepted.sink.commitReceipt || (manifest.entries.some((entry) => entry.kind === 'directory') && !accepted.sink.preserveDirectories)) {
+        if (accepted.manifestHash !== manifest.hash || accepted.chunkPayloadBytes > this.getNegotiated().chunkBytes || accepted.controlPayloadBytes > this.getNegotiated().controlBytes || accepted.receiveWindowBytes < accepted.chunkPayloadBytes || accepted.receiveWindowBytes > this.localHello.receiveWindowBytes || (!accepted.sink.streamToDisk && !isTextManifest(manifest)) || !accepted.sink.commitReceipt || (manifest.entries.some((entry) => entry.kind === 'directory') && !accepted.sink.preserveDirectories)) {
           throw new TransferError('UNSUPPORTED_SINK', 'Receiver acceptance is inconsistent with negotiated capabilities');
         }
         this.negotiated = { ...this.getNegotiated(), chunkBytes: accepted.chunkPayloadBytes, controlBytes: accepted.controlPayloadBytes, windowBytes: accepted.receiveWindowBytes };
@@ -374,15 +376,15 @@ export class TransferEngine {
       this.emit({ type: 'result', result: completed });
       return completed;
     } catch (error) {
-      const failure = asTransferError(error, 'UNEXPECTED_STATE');
+      const failure = this.fatalError ?? asTransferError(error, 'UNEXPECTED_STATE');
       if (failure.code !== 'DECLINED' && failure.code !== 'OFFER_TIMEOUT' && failure.code !== 'CANCELLED') await this.sendFailure(id, failure);
-      if (this.stateValue !== 'declined' && this.stateValue !== 'cancelled') this.setState(failure.code === 'CANCELLED' ? 'cancelled' : tx.receipts.length ? 'partial-failure' : 'failed', id);
+      if (this.stateValue !== 'declined' && this.stateValue !== 'cancelled') this.setState(failure.code === 'LINK_INTERRUPTED' || failure.code === 'IO_TIMEOUT' ? 'interrupted' : failure.code === 'CANCELLED' ? 'cancelled' : tx.receipts.length ? 'partial-failure' : 'failed', id);
       this.emit({ type: 'error', error: failure, transferId: id });
       throw failure;
     } finally {
       sendOptions.signal?.removeEventListener('abort', onAbort);
       tx.progress?.dispose();
-      await this.closeSources(sources);
+      if (this.stateValue !== 'interrupted') await this.closeSources(sources);
       if (this.active === tx) this.active = undefined;
     }
   }
@@ -400,9 +402,14 @@ export class TransferEngine {
       } catch { tx.controller.abort(new TransferError('CANCELLED', 'Transfer cancelled')); }
     } else tx.controller.abort(new TransferError('CANCELLED', 'Transfer cancelled'));
     if (tx.kind === 'receive') await this.cleanupReceiver(tx, false);
+    await this.options.journal?.remove(tx.id);
     this.setState('cancelled', tx.id);
     tx.progress?.dispose();
     if (this.active === tx) this.active = undefined;
+  }
+
+  async interrupt(): Promise<void> {
+    await this.handleLinkFailure(new TransferError('LINK_INTERRUPTED', 'Transfer interrupted'));
   }
 
   async close(): Promise<void> {
@@ -605,7 +612,7 @@ export class TransferEngine {
     }
     const context: ReceiverTransfer = {
       kind: 'receive', id: incoming.transferId, manifest, controller: new AbortController(), receipts: [], records: new Map(),
-      progressBytes: 0n, verifiedFiles: 0, peerIdentity: this.options.peerIdentity ?? 'unknown', negotiated: this.getNegotiated(),
+      progressBytes: 0n, verifiedFiles: 0, peerIdentity: this.options.peerIdentity ?? '', negotiated: this.getNegotiated(),
       nextAttempts: new Map(), resumeRequested: false, directoriesCreated: false, currentFile: undefined, preparedResume: undefined,
     };
     this.attachProgress(context);
@@ -616,7 +623,7 @@ export class TransferEngine {
 
   private async acceptIncoming(tx: ReceiverTransfer, resume: boolean): Promise<void> {
     const destination = this.options.destination;
-    if (!destination || !destination.capabilities.streamToDisk || !destination.capabilities.commitReceipt || (tx.manifest.entries.some((entry) => entry.kind === 'directory') && !destination.capabilities.preserveDirectories)) {
+    if (!destination || (!destination.capabilities.streamToDisk && !isTextManifest(tx.manifest)) || !destination.capabilities.commitReceipt || (tx.manifest.entries.some((entry) => entry.kind === 'directory') && !destination.capabilities.preserveDirectories)) {
       await this.decline(tx, 'unsupported');
       return;
     }
@@ -683,7 +690,7 @@ export class TransferEngine {
     const query = decodeControl('RESUME_QUERY', frame.payload, this.getNegotiated().controlBytes);
     if (!this.options.journal || !this.options.destination) throw new TransferError('UNSUPPORTED_SINK', 'Resume journal or destination is unavailable');
     const record = await this.options.journal.load(frame.transferId);
-    if (!record || record.manifest.hash !== query.manifestHash) throw new TransferError('LINK_INTERRUPTED', 'No matching resumable transfer is available');
+    if (!record || record.peerIdentity !== (this.options.peerIdentity ?? '') || record.manifest.hash !== query.manifestHash) throw new TransferError('LINK_INTERRUPTED', 'No matching resumable transfer is available');
     const manifest = validateManifest(record.manifest.entries, query.manifestHash);
     if (!this.options.destination.capabilities.resume || !this.options.destination.capabilities.durableCheckpoint) throw new TransferError('UNSUPPORTED_SINK', 'Destination cannot recover durable checkpoints');
     const tx: ReceiverTransfer = {
@@ -853,7 +860,7 @@ export class TransferEngine {
         this.wakeFile(file);
         const now = Date.now();
         const windowDrained = file.queue.length === 0;
-        if (file.writtenOffset - file.lastFlowAckOffset >= 256 * KiB || now - file.lastFlowAckAt >= 250 || windowDrained) {
+        if (this.options.destination?.capabilities.durableCheckpoint || file.writtenOffset - file.lastFlowAckOffset >= 256 * KiB || now - file.lastFlowAckAt >= 250 || windowDrained) {
           await this.sendControl(FrameType.FLOW_ACK, tx.id, file.entry.fileIndex, file.writtenOffset, 'FLOW_ACK', { attempt: file.attempt, receiveWindowBytes: tx.negotiated.windowBytes }, tx.controller.signal);
           file.lastFlowAckOffset = file.writtenOffset;
           file.lastFlowAckAt = now;
@@ -989,7 +996,7 @@ export class TransferEngine {
   private async maybeCheckpoint(tx: ReceiverTransfer, file: ReceiveFileState): Promise<void> {
     const destination = this.options.destination;
     if (!destination?.capabilities.durableCheckpoint || !destination.capabilities.resume || !this.options.journal || !file.sink.checkpoint || !file.sink.read || !file.sink.truncate) return;
-    if (file.writtenOffset - file.checkpointOffset < MiB) return;
+    if (file.writtenOffset <= file.checkpointOffset) return;
     const checkpoint = await withTimeout(file.sink.checkpoint(), this.ioTimeoutMs, tx.controller.signal);
     if (checkpoint < file.checkpointOffset || checkpoint > file.writtenOffset) throw new TransferError('WRITE_FAILED', 'Sink returned an invalid durable checkpoint');
     file.checkpointOffset = checkpoint;
@@ -1031,7 +1038,7 @@ export class TransferEngine {
       const source = tx.sources.get(entry.fileIndex)!;
       const startOffset = peerState?.offset ?? 0n;
       const saved = tx.records.get(entry.fileIndex);
-      if (resume && startOffset > 0n && (!saved || saved.status !== 'partial' || saved.offset !== startOffset)) throw new TransferError('LINK_INTERRUPTED', 'Sender journal does not match the receiver checkpoint');
+      if (resume && startOffset > 0n && (!saved || saved.status !== 'partial' || saved.offset > startOffset)) throw new TransferError('LINK_INTERRUPTED', 'Sender journal does not match the receiver checkpoint');
       let attempt = resume && saved ? saved.attempt + 1 : 0;
       let mismatchRetries = saved?.mismatchRetries ?? 0;
       let currentOffset = startOffset;
@@ -1233,6 +1240,12 @@ export class TransferEngine {
     if (file) {
       if (file.writerTask) await file.writerTask.catch(() => undefined);
       file.hash.destroy();
+      if (preserveCheckpoint && file.sink.checkpoint && this.options.journal && this.options.destination?.capabilities.resume) {
+        const offset = await file.sink.checkpoint();
+        file.durableOffset = offset;
+        tx.records.set(file.entry.fileIndex, { fileIndex: file.entry.fileIndex, status: 'partial', offset, size: BigInt(file.entry.size), sha256: null, sinkId: file.sink.id, attempt: file.attempt, mismatchRetries: file.mismatchRetries });
+        await this.saveReceiverRecord(tx);
+      }
       await file.sink.abort({ preserveCheckpoint: preserveCheckpoint && file.durableOffset > 0n }).catch((error: unknown) => { throw asTransferError(error, 'CLEANUP_FAILED'); });
       tx.currentFile = undefined;
     }
@@ -1253,19 +1266,21 @@ export class TransferEngine {
       this.options.onError?.(error);
       return;
     }
+    if (this.failingTransfers.has(tx)) return;
+    this.failingTransfers.add(tx);
     if (sendFail) await this.sendFailure(tx.id, error);
     tx.controller.abort(error);
     if (tx.kind === 'receive') {
       try { await this.cleanupReceiver(tx, error.code === 'LINK_INTERRUPTED' || error.code === 'IO_TIMEOUT'); }
       catch (cleanupError) { error = asTransferError(cleanupError, 'CLEANUP_FAILED'); }
-      if (error.code === 'CANCELLED' || error.code === 'CLEANUP_FAILED' || error.code === 'HASH_MISMATCH') {
+      if (error.code !== 'LINK_INTERRUPTED' && error.code !== 'IO_TIMEOUT') {
         try { await this.options.journal?.remove(tx.id); } catch { error = new TransferError('CLEANUP_FAILED', 'Unable to clear incomplete resume journal', { cause: error }); }
       }
     } else {
       tx.currentFile?.hash.destroy();
       this.wakeCredit(tx);
     }
-    this.setState(tx.receipts.length ? 'partial-failure' : error.code === 'CANCELLED' ? 'cancelled' : 'failed', tx.id);
+    this.setState(error.code === 'LINK_INTERRUPTED' || error.code === 'IO_TIMEOUT' ? 'interrupted' : tx.receipts.length ? 'partial-failure' : error.code === 'CANCELLED' ? 'cancelled' : 'failed', tx.id);
     tx.progress?.dispose();
     this.active = undefined;
     this.emit({ type: 'error', error, transferId: tx.id });
@@ -1294,7 +1309,7 @@ export class TransferEngine {
   private async loadSenderRecord(id: string, manifest: Manifest, resume: boolean): Promise<Awaited<ReturnType<ResumeJournal['load']>>> {
     if (!resume || !this.options.journal) return undefined;
     const record = await this.options.journal.load(id);
-    if (!record || record.manifest.hash !== manifest.hash) throw new TransferError('LINK_INTERRUPTED', 'Sender journal does not match the requested resume');
+    if (!record || record.peerIdentity !== (this.options.peerIdentity ?? '') || record.manifest.hash !== manifest.hash) throw new TransferError('LINK_INTERRUPTED', 'Sender journal does not match the requested resume');
     validateManifest(record.manifest.entries, manifest.hash);
     return record;
   }

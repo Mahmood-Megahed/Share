@@ -2,12 +2,19 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNod
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import { ArrowUpRight, Check, File as FileIcon, Folder, Globe, Laptop, LoaderCircle, Monitor, Moon, Pencil, Radio, Settings2, ShieldCheck, Smartphone, Sun, Tablet, Wifi, X } from 'lucide-react';
 import type { Device } from '@lantern/client-sdk';
-import type { SourceTree } from '@lantern/transfer-core';
+import { isTextManifest, MAX_TEXT_BYTES, type SourceTree } from '@lantern/transfer-core';
 import type { ClientModel, ClientSnapshot, PlatformAdapter, TransferHistoryEntry, TransferView } from './runtime';
-import { formatBytes, formatEta, readPreference, savePreference, words, type Language } from './preferences';
-import { droppedFiles, selectFiles } from './sources';
+import { formatBytes, formatEta, formatSpeed, readPreference, savePreference, words, type Language } from './preferences';
+import { canForwardHistory, filterHistory, formatLanSavings, forwardHistory, type HistoryFilter } from './history';
+import { StagingPreview, DiagnosticsCard } from './composer-polish';
+import { appendStaged, removeStaged } from './staging';
+import { playChime, soundEffectsEnabled, saveSoundEffects } from './sounds';
+import { selectFiles } from './sources';
+import { watchDesktopInput, keepScreenAwake } from './desktop-input';
 import { currentPlatform } from './platform';
+import { LanternNativeUi } from './android-native-plugins';
 import { nativeAndroid as isNativeAndroid } from './server-url';
+import { LanternStorage } from './android-plugins';
 import { pickNativeSources } from './android-storage';
 import { watchForSharedFiles, type AndroidClientBridge } from './android-shares';
 
@@ -18,9 +25,20 @@ export function DeviceIcon({ type, size = 26 }: { type: Device['type']; size?: n
 }
 function Sheet({ title, children, onClose }: { title: string; children: ReactNode; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const suppressClose = useRef(false);
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const dialogs = document.querySelectorAll('dialog[open]');
+      if (dialogs[dialogs.length - 1] !== ref.current) return;
+      event.preventDefault(); event.stopImmediatePropagation(); ref.current?.close();
+    };
+    document.addEventListener('keydown', escape, true);
+    return () => document.removeEventListener('keydown', escape, true);
+  }, []);
   const id = useId();
-  useEffect(() => { const dialog = ref.current; dialog?.showModal(); return () => { if (dialog?.open) dialog.close(); }; }, []);
-  return <dialog ref={ref} aria-labelledby={id} onClose={onClose}>
+  useEffect(() => { const dialog = ref.current; suppressClose.current = false; dialog?.showModal(); return () => { if (dialog?.open) { suppressClose.current = true; dialog.close(); } }; }, []);
+  return <dialog ref={ref} aria-labelledby={id} onClose={() => { if (!suppressClose.current) onClose(); }}>
     <motion.div initial={{ y: 22, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ duration: 0.22 }} className='sheet-content'>
       <div className='sheet-grip' /><div className='flex items-center gap-4'><h1 id={id} className='sheet-title'>{title}</h1><button className='icon-button ms-auto' onClick={() => ref.current?.close()} aria-label={words[document.documentElement.lang === 'ar' ? 'ar' : 'en'].close}><X size={20} /></button></div>
       {children}
@@ -31,7 +49,7 @@ function DeviceCard({ device, onClick, t, disabled = false }: { device: Device; 
   const content = <><span className='device-symbol'><DeviceIcon type={device.type} /></span><span className='device-copy'><strong dir='auto'>{device.name}</strong><span className='device-meta'><span className='os-badge'>{device.os}</span><span className='live-dot' />{t.online}</span></span>{onClick && <ArrowUpRight size={18} className='device-arrow' aria-hidden='true' />}</>;
   return onClick ? <button className='device-card' onClick={onClick} disabled={disabled}>{content}</button> : <div className='device-card'>{content}</div>;
 }
-function Transfer({ transfer, t, language, cancel }: { transfer: TransferView; t: Text; language: Language; cancel: () => void }) {
+function Transfer({ transfer, t, language, cancel, resume, discard }: { transfer: TransferView; t: Text; language: Language; cancel: () => void; resume?: (() => void) | undefined; discard?: (() => void) | undefined }) {
   const p = transfer.progress;
   const done = transfer.state === 'complete';
   const failed = ['failed', 'interrupted', 'partial-failure', 'cancelled', 'declined'].includes(transfer.state);
@@ -43,10 +61,12 @@ function Transfer({ transfer, t, language, cancel }: { transfer: TransferView; t
     <div className='progress-heading'><strong dir='ltr'>{formatBytes(done ? p?.totalBytes ?? 0n : p?.bytesTransferred ?? 0n)} <span>/ {formatBytes(p?.totalBytes ?? 0n)}</span></strong><span>{completed}%</span></div>
     <div className='progress-track' role='progressbar' aria-valuemin={0} aria-valuemax={100} aria-valuenow={completed} aria-label={t.completed}><motion.div animate={{ width: `${completed}%` }} transition={{ duration: 0.25, ease: 'linear' }} /></div>
     <p className='percentages'>{language === 'ar' ? `${t.completed} ${completed}% · ${t.remaining} ${remaining}%` : `${completed}% ${t.completed} · ${remaining}% ${t.remaining}`}</p>
-    <div className='transfer-metrics'><div><span>{t.speed}</span><strong dir='ltr'>{((p?.speedBytesPerSec ?? 0) / 1_000_000).toFixed(2)} MB/s</strong></div><div><span>{t.eta}</span><strong dir='ltr'>{done ? '0s' : formatEta(p?.etaSeconds ?? null)}</strong></div></div>
-    {p && <div className='current-file'><FileIcon size={15} /><span dir='auto'>{p.currentFileName}</span><small>{t.file} {Math.min(p.currentFileIndex + 1, p.totalFiles)} {t.of} {p.totalFiles}</small></div>}
+    <div className='transfer-metrics'><div><span>{t.speed}</span><strong dir='ltr'>{formatSpeed(p?.speedBytesPerSec ?? 0, language)}</strong></div><div><span>{t.eta}</span><strong dir='ltr'>{formatEta(done ? 0 : p?.etaSeconds ?? null, language)}</strong></div></div>
+    {transfer.kind === 'text' && <p className='muted'>{t.textDrop}</p>}{p && transfer.kind !== 'text' && <div className='current-file'><FileIcon size={15} /><span dir='auto'>{p.currentFileName}</span><small>{t.file} {Math.min(p.currentFileIndex + 1, p.totalFiles)} {t.of} {p.totalFiles}</small></div>}
+    {transfer.detail && <p role='alert'>{transfer.detail}</p>}
+    {transfer.resumable && <div><p role='status'>{transfer.reconnecting ? (language === 'ar' ? `توقف عند ${completed}% — جاري محاولة الاستكمال...` : `Interrupted at ${completed}% — Reconnecting to resume...`) : ''}</p><button className='primary-button' onClick={resume} disabled={transfer.reconnecting}>{language === 'ar' ? `استكمال من ${completed}%` : `Resume from ${completed}%`}</button><button className='secondary-button' onClick={discard}>{language === 'ar' ? 'إلغاء وحذف' : 'Discard'}</button></div>}
     {done && <div className='verified'><ShieldCheck size={17} />{t.verified}</div>}
-    {done && transfer.direction === 'receive' && <><p className='muted text-sm'>{transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.downloadUrl && <a className='primary-button export-button' href={transfer.downloadUrl} download='Lantern.zip'>{t.download}</a>}</>}
+    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <><p className='muted text-sm'>{transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.downloadUrl && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}</>}
   </motion.section>;
 }
 function QrDisplay({ payload, label }: { payload: string; label: string }) {
@@ -62,6 +82,33 @@ function QrDisplay({ payload, label }: { payload: string; label: string }) {
   return svg ? <div className='qr-frame' role='img' aria-label={label} dangerouslySetInnerHTML={{ __html: svg }} /> : <div className='qr-frame qr-placeholder' aria-label={label}><LoaderCircle className='spin' /></div>;
 }
 
+export function safeHttpLink(text: string): string | undefined {
+  const value = text.trim();
+  if (!/^https?:\/\//iu.test(value) || Array.from(value).some((character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code <= 0x20 || code === 0x7f;
+  })) return undefined;
+  try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : undefined; } catch { return undefined; }
+}
+async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) { try { await navigator.clipboard.writeText(text); return; } catch { /* Older browsers can copy through a selection. */ } }
+  const input = document.createElement('textarea'); input.value = text; input.className = 'copy-buffer';
+  const parent = document.querySelector('dialog[open]') ?? document.body;
+  parent.append(input); input.select();
+  try { if (!document.execCommand('copy')) throw new Error('Copy unavailable'); } finally { input.remove(); }
+}
+function CopyButton({ value, t }: { value: string; t: Text }) {
+  const [status, setStatus] = useState('');
+  return <><button className='quiet-button' onClick={() => { void copyText(value).then(() => setStatus(t.copied)).catch(() => setStatus(t.copyFailed)); }}>{t.copy}</button><span className='copy-status' role='status'>{status}</span></>;
+}
+function TextCard({ text, t }: { text: string; t: Text }) {
+  const link = safeHttpLink(text);
+  return <div className='text-drop-card'><p dir='auto'>{text}</p><div className='history-actions'><CopyButton value={text} t={t} />{link && <a className='quiet-button text-link' href={link} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer'>{t.openLink}</a>}</div>{link && <a className='link-preview' href={link} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer' dir='ltr'>{link}</a>}<small className='muted'>{t.textSession}</small></div>;
+}
+function PhoneJoinSheet({ urls, t, onClose }: { urls: readonly string[]; t: Text; onClose: () => void }) {
+  const [selected, setSelected] = useState(urls[0] ?? '');
+  return <Sheet title={t.openPhone} onClose={onClose}><div className='pair-display'><p className='muted'>{t.phoneHint}</p>{selected && <QrDisplay payload={selected} label={t.openPhone} />}<label className='input-label' htmlFor='lan-address'>{t.lanAddress}</label><select id='lan-address' className='name-input' dir='ltr' value={selected} onChange={(event) => setSelected(event.target.value)}>{urls.map((url) => <option key={url} value={url}>{url}</option>)}</select><CopyButton value={selected} t={t} />{selected.startsWith('http:') && <p className='muted settings-empty'>{t.lanSecureHint}</p>}</div></Sheet>;
+}
 function cameraAvailable(): boolean {
   return typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia &&
     typeof (window as Window & { BarcodeDetector?: unknown }).BarcodeDetector === 'function';
@@ -142,6 +189,8 @@ function PairRequestSheet({ request, runtime, t, now }: { request: NonNullable<C
 }
 
 function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; runtime: ClientModel; t: Text; onClose: () => void }) {
+  const [sound, setSound] = useState(soundEffectsEnabled);
+  const language = t === words.ar ? 'ar' : 'en';
   const [serverUrl, setServerUrl] = useState(state.serverOverride ?? '');
   const transferBusy = !!state.active && !['complete', 'declined', 'cancelled', 'interrupted', 'partial-failure', 'failed'].includes(state.active.state);
   const [serverUrlStatus, setServerUrlStatus] = useState('');
@@ -166,18 +215,35 @@ function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; 
     {serverUrlStatus && <p className='pair-notice' role='status'>{serverUrlStatus}</p>}
     <h2 className='settings-subtitle'>{t.visibility}</h2>
     <label className='visibility-toggle'><span><strong>{t.visibility}</strong><small>{state.visibility === 'trusted' ? t.trustedOnly : t.everyone}</small></span><input type='checkbox' role='switch' aria-label={t.trustedOnly} checked={state.visibility === 'trusted'} onChange={(event) => runtime.setVisibility(event.target.checked ? 'trusted' : 'network')} /></label>
+    <h2 className='settings-subtitle'>{t.autoAcceptTrusted}</h2>
+    <label className='visibility-toggle'><span><strong>{t.autoAcceptTrusted}</strong><small>{t.autoAcceptHint}</small></span><input type='checkbox' role='switch' aria-label={t.autoAcceptTrusted} checked={state.autoAcceptTrusted ?? false} onChange={(event) => runtime.setAutoAcceptTrusted?.(event.target.checked)} /></label>
+    <DiagnosticsCard state={state} runtime={runtime} language={language} copy={copyText} />
+    <label className='visibility-toggle'><span><strong>{t.soundEffects}</strong><small>{t.soundHint}</small></span><input type='checkbox' role='switch' aria-label={t.soundEffects} checked={sound} onChange={(event) => { setSound(event.target.checked); saveSoundEffects(event.target.checked); }} /></label>
     <h2 className='settings-subtitle'>{t.trustedDevices}</h2>
     {!state.trustedPeers.length ? <p className='muted settings-empty'>{t.noTrustedDevices}</p> : <ul className='trusted-list'>{state.trustedPeers.map((item) => <li key={item.token}><span className='device-symbol'><DeviceIcon type={item.peer.type} size={20} /></span><span className='trusted-copy'><strong dir='auto'>{item.peer.name}</strong><small>{item.peer.os}</small></span><button className='quiet-button' onClick={() => runtime.forgetTrusted(item.token)}>{t.revoke}</button></li>)}</ul>}
+    <h2 className='settings-subtitle'>{language === 'ar' ? 'البيانات المنقولة محليًا' : 'Offline transfers'}</h2>
+    <p className='muted settings-empty' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
+    <button className='quiet-button' onClick={() => runtime.resetLanBytesSaved?.()}>{language === 'ar' ? 'إعادة تعيين العداد' : 'Reset data-saved counter'}</button>
+    <small className='settings-version' dir='ltr'>LanShare v1.0.0</small>
   </Sheet>;
 }
-function HistorySection({ history, runtime, t, language, adapter }: { history: readonly TransferHistoryEntry[]; runtime: ClientModel; t: Text; language: Language; adapter?: PlatformAdapter | undefined }) {
+function HistorySection({ history, runtime, t, language, adapter, android, busy, onForward }: { history: readonly TransferHistoryEntry[]; runtime: ClientModel; t: Text; language: Language; adapter?: PlatformAdapter | undefined; android: boolean; busy: boolean; onForward: (entry: TransferHistoryEntry) => Promise<void> }) {
+  const [filter, setFilter] = useState<HistoryFilter>('all');
+  const [query, setQuery] = useState('');
+  const [forwarding, setForwarding] = useState(false);
+  const [forwardError, setForwardError] = useState(false);
+  const filtered = filterHistory(history, filter, query);
   const statusText: Record<TransferHistoryEntry['status'], string> = { complete: t.statusComplete, cancelled: t.statusCancelled, declined: t.statusDeclined, interrupted: t.statusInterrupted, 'partial-failure': t.statusFailed, failed: t.statusFailed };
   return <section className='history-section'>
     <div className='section-heading'><h2>{t.recentTransfers}<span className='count-badge'>{history.length}</span></h2>{history.length > 0 && <button className='quiet-button' onClick={() => runtime.clearHistory()}>{t.clearHistory}</button>}</div>
-    {!history.length ? <p className='history-empty'>{t.noHistory}</p> : <div className='history-list'>{history.slice(0, 8).map((entry) => <article className='history-item' key={entry.id}>
+    {history.length > 0 && <div className='history-tools'><div className='history-filters' role='group' aria-label={language === 'ar' ? 'نوع النقل' : 'Transfer type'}>{(['all', 'files', 'text'] as const).map((value) => <button key={value} className='quiet-button' aria-pressed={filter === value} onClick={() => setFilter(value)}>{language === 'ar' ? { all: 'الكل', files: 'الملفات', text: 'النصوص' }[value] : { all: 'All', files: 'Files', text: 'Text' }[value]}</button>)}</div><input className='name-input history-search' type='search' dir='auto' aria-label={language === 'ar' ? 'البحث في السجل' : 'Search history'} placeholder={language === 'ar' ? 'اسم الملف أو الجهاز أو النص' : 'Filename, peer or text'} value={query} onChange={(event) => setQuery(event.target.value)} /></div>}
+    {forwardError && <p className='muted settings-empty' role='alert'>{language === 'ar' ? 'الملف غير متاح. ربما تم نقله أو حذفه؛ اختره مجددًا.' : 'File unavailable. It may have been moved or deleted; choose it again.'}</p>}
+    {!filtered.length ? <p className='history-empty'>{history.length ? (language === 'ar' ? 'لا توجد نتائج' : 'No matching transfers') : t.noHistory}</p> : <div className='history-list'>{filtered.map((entry) => <article className='history-item' key={entry.id}>
       <div className='history-top'><span className={'status-badge status-' + entry.status}>{statusText[entry.status]}</span><time dateTime={new Date(entry.timestamp).toISOString()}>{new Intl.DateTimeFormat(language === 'ar' ? 'ar' : 'en', { dateStyle: 'medium', timeStyle: 'short' }).format(entry.timestamp)}</time></div>
-      <strong className='history-name' dir='auto'>{entry.primaryName || entry.peerName}</strong>
+      <strong className='history-name' dir='auto'>{entry.kind === 'text' ? t.textDrop : entry.primaryName || entry.peerName}</strong>
       <p className='history-meta'><bdi>{entry.direction === 'send' ? t.sent : t.received}</bdi> · <bdi>{entry.peerName}</bdi> · {entry.fileCount} {t.transferCount} · {entry.folderCount} {t.folderCount} · <bdi dir='ltr'>{formatBytes(BigInt(entry.totalBytes))}</bdi></p>
+      {entry.kind === 'text' && entry.status === 'complete' && entry.text !== undefined && <TextCard text={entry.text} t={t} />}
+      {canForwardHistory(entry, android) && <div className='history-actions'><button className='quiet-button' disabled={busy || forwarding} onClick={() => { setForwardError(false); setForwarding(true); void onForward(entry).catch(() => setForwardError(true)).finally(() => setForwarding(false)); }}>{language === 'ar' ? 'إعادة إرسال' : 'Forward'}</button></div>}
       {entry.verified && <span className='verified history-verified'><ShieldCheck size={15} />{t.verifiedBadge}</span>}
       {entry.publishedUri && (adapter?.openFile || adapter?.showInFolder) && <div className='history-actions'>{adapter.openFile && <button className='quiet-button' onClick={() => void adapter.openFile?.(entry)}>{t.openFile}</button>}{adapter.showInFolder && <button className='quiet-button' onClick={() => void adapter.showInFolder?.(entry)}>{t.showInFolder}</button>}</div>}
     </article>)}</div>}
@@ -189,25 +255,82 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   const [theme, setTheme] = useState(() => readPreference('theme') || 'system');
   const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
   const [selection, setSelection] = useState<SourceTree | null>(null);
+  const selectionRef = useRef<SourceTree | null>(null);
+  const mounted = useRef(true);
+  const [selectedPeer, setSelectedPeer] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(state.profile.name);
   const [dragging, setDragging] = useState(false);
   const [localError, setLocalError] = useState(false);
+  const [textError, setTextError] = useState(false);
   const [accepting, setAccepting] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [pairing, setPairing] = useState(false);
   const [settings, setSettings] = useState(false);
+  const [textComposer, setTextComposer] = useState(false);
+  const [textDraft, setTextDraft] = useState('');
+  const [phoneJoin, setPhoneJoin] = useState(false);
+  const [lanUrls, setLanUrls] = useState<string[]>([]);
   const files = useRef<HTMLInputElement>(null);
   const folders = useRef<HTMLInputElement>(null);
-  const dragDepth = useRef(0);
   const backHandler = useRef<() => void>(() => {});
   const incomingHaptic = useRef('');
   const verifiedHaptics = useRef(new Set<string>());
+  const failedHaptics = useRef(new Set<string>());
   const t = words[language];
+  const textBytes = new TextEncoder().encode(textDraft).byteLength;
   const nativeAndroid = currentPlatform() === 'android' || !!androidBridge;
   const dark = theme === 'dark' || theme === 'system' && systemDark;
   const busy = !!state.active && !['complete', 'declined', 'cancelled', 'interrupted', 'partial-failure', 'failed'].includes(state.active.state);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; void selectionRef.current?.close().catch(() => undefined); }; }, []);
   useEffect(() => { runtime.start(); return () => runtime.stop(); }, [runtime]);
+  useEffect(() => busy && !nativeAndroid ? keepScreenAwake() : undefined, [busy, nativeAndroid]);
+  useEffect(() => {
+    if (nativeAndroid) return;
+    return watchDesktopInput({
+      busy,
+      files: (tree) => { stage(tree); setTextComposer(false); setLocalError(false); },
+      text: (value) => { setTextDraft(value); setTextComposer(true); setTextError(false); },
+      dragging: setDragging,
+      error: () => setLocalError(true),
+    });
+  }, [busy, nativeAndroid]);
+  useEffect(() => {
+    setLanUrls([]);
+    if (state.status !== 'online' || state.connectionRoute !== 'lan' || isNativeAndroid()) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    void fetch('/api/lan-info', { signal: controller.signal, cache: 'no-store', credentials: 'same-origin' }).then(async (response) => {
+      if (!response.ok) return;
+      const data: unknown = await response.json();
+      if (!data || typeof data !== 'object' || !('urls' in data) || !Array.isArray(data.urls)) return;
+      const urls = data.urls.slice(0, 16).flatMap((value: unknown) => {
+        if (typeof value !== 'string' || !safeHttpLink(value)) return [];
+        const url = new URL(value);
+        if (!/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/u.test(url.hostname)) return [];
+        // Use the UI listener (including development HTTPS), not the signaling port.
+        if (location.protocol === 'https:' || location.port === '5173') { url.protocol = location.protocol; url.port = location.port; }
+        url.pathname = '/'; url.search = ''; url.hash = '';
+        return [url.href];
+      });
+      if (!controller.signal.aborted) setLanUrls([...new Set(urls)]);
+    }).catch(() => undefined).finally(() => clearTimeout(timer));
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [state.status, state.serverUrl, state.connectionRoute]);
+  useEffect(() => {
+    let disposed = false;
+    const recover = () => {
+      if (disposed) return;
+      const current = runtime.getSnapshot();
+      const active = current.active && !['complete', 'declined', 'cancelled', 'interrupted', 'partial-failure', 'failed'].includes(current.active.state);
+      if (active || current.incoming || current.pairTicket || current.pairRequest || current.pairPending || current.discovering) return;
+      if (current.status !== 'online' || current.hostingOffline && current.devices.length === 0) runtime.rescanLan?.();
+    };
+    window.addEventListener('online', recover);
+    const listener = isNativeAndroid() ? LanternNativeUi.addListener('resume', recover) : undefined;
+    void listener?.catch(() => undefined);
+    return () => { disposed = true; window.removeEventListener('online', recover); void listener?.then((handle) => handle.remove()).catch(() => undefined); };
+  }, [runtime]);
   useEffect(() => { document.documentElement.lang = language; document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr'; savePreference('language', language); }, [language]);
   useEffect(() => { document.documentElement.dataset['theme'] = dark ? 'dark' : 'light'; }, [dark]);
   useEffect(() => { const media = window.matchMedia('(prefers-color-scheme: dark)'); const update = () => setSystemDark(media.matches); media.addEventListener('change', update); return () => media.removeEventListener('change', update); }, []);
@@ -216,11 +339,11 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   useEffect(() => {
     if (!androidBridge) return;
     return watchForSharedFiles(androidBridge, (tree) => {
-      setSelection((previous) => { if (previous) void previous.close(); return tree; });
+      stage(tree);
       setLocalError(false);
-    }, () => setLocalError(true));
+    }, (reason) => { if (reason === 'text') setTextError(true); else setLocalError(true); }, (text) => { setTextDraft(text); setTextComposer(true); setLocalError(false); setTextError(false); });
   }, [androidBridge]);
-  const backHandlerEnabled = !!(selection || renaming || settings || pairing || state.pairRequest || state.incoming || state.problem);
+  const backHandlerEnabled = !!(textComposer || phoneJoin || selection || renaming || settings || pairing || state.pairRequest || state.incoming || state.problem);
   useEffect(() => {
     if (!androidBridge) return;
     void androidBridge.ui.setBackHandlerEnabled({ enabled: backHandlerEnabled }).catch(() => undefined);
@@ -236,33 +359,57 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   }, [androidBridge]);
   useEffect(() => {
     const incomingId = state.incoming?.offer.transferId;
-    if (!androidBridge || !incomingId || incomingHaptic.current === incomingId) return;
+    if (!incomingId || incomingHaptic.current === incomingId) return;
     incomingHaptic.current = incomingId;
-    void androidBridge.ui.haptic().catch(() => undefined);
+    if (nativeAndroid) void (androidBridge?.ui ?? LanternNativeUi).haptic({ kind: 'offer' }).catch(() => undefined);
+    else void playChime('offer');
   }, [androidBridge, state.incoming]);
   useEffect(() => {
     const active = state.active;
-    if (!androidBridge || active?.state !== 'complete' || !active.verified || verifiedHaptics.current.has(active.id)) return;
+    if (active?.state !== 'complete' || !active.verified || verifiedHaptics.current.has(active.id)) return;
     verifiedHaptics.current.add(active.id);
-    void androidBridge.ui.haptic().catch(() => undefined);
+    if (nativeAndroid) void (androidBridge?.ui ?? LanternNativeUi).haptic({ kind: 'complete' }).catch(() => undefined);
+    else void playChime('complete');
   }, [androidBridge, state.active]);
+  useEffect(() => {
+    const active = state.active;
+    if (!nativeAndroid || !active || !['failed', 'cancelled', 'interrupted', 'partial-failure', 'declined'].includes(active.state) || failedHaptics.current.has(active.id)) return;
+    failedHaptics.current.add(active.id);
+    void (androidBridge?.ui ?? LanternNativeUi).haptic({ kind: 'error' }).catch(() => undefined);
+  }, [androidBridge, nativeAndroid, state.active]);
+  function stage(tree: SourceTree) {
+    if (!mounted.current) { void tree.close().catch(() => undefined); return; }
+    try { const next = appendStaged(selectionRef.current, tree); selectionRef.current = next; setSelection(next); setLocalError(false); }
+    catch { void tree.close().catch(() => undefined); setLocalError(true); }
+  }
   function pick(list: FileList | null) {
     if (!list?.length) return;
-    try { setSelection(selectFiles(list)); setLocalError(false); } catch { setLocalError(true); }
+    try { stage(selectFiles(list)); } catch { setLocalError(true); }
   }
   function chooseNative(kind: 'files' | 'folder') {
-    void pickNativeSources(kind, androidBridge?.storage).then((tree) => { if (tree) { setSelection(tree); setLocalError(false); } }).catch(() => setLocalError(true));
+    void pickNativeSources(kind, androidBridge?.storage).then((tree) => { if (tree) { stage(tree); } }).catch(() => setLocalError(true));
   }
-  function closeSelection() { const old = selection; setSelection(null); if (old) void old.close(); }
+  async function forward(entry: TransferHistoryEntry) {
+    if (busy) return;
+    const item = await forwardHistory(entry, nativeAndroid ? androidBridge?.storage ?? LanternStorage : undefined);
+    if (!mounted.current) { if (item.kind === 'file') await item.tree.close(); return; }
+    setSelectedPeer('');
+    if (item.kind === 'text') { closeSelection(); setTextDraft(item.text); setTextComposer(true); setTextError(false); }
+    else { stage(item.tree); setTextComposer(false); }
+    setLocalError(false);
+  }
+  function closeSelection() { const old = selectionRef.current; selectionRef.current = null; setSelection(null); if (old) void old.close().catch(() => undefined); }
   function target(device: Device) {
     if (!selection) return;
     const tree = selection;
-    setSelection(null);
+    selectionRef.current = null; setSelection(null);
     void androidBridge?.ui.haptic().catch(() => undefined);
     void runtime.send(tree, device);
   }
   backHandler.current = () => {
     if (state.incoming) runtime.decline();
+    else if (textComposer) setTextComposer(false);
+    else if (phoneJoin) setPhoneJoin(false);
     else if (settings) setSettings(false);
     else if (state.pairRequest) runtime.respondPair(state.pairRequest.requestId, false);
     else if (pairing) { runtime.cancelPair(); setPairing(false); }
@@ -270,30 +417,45 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     else if (renaming) setRenaming(false);
     else if (state.problem) runtime.dismiss();
   };
+  useEffect(() => {
+    const submit = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.key !== 'Enter' || busy || state.status !== 'online') return;
+      const peer = state.devices.find((device) => device.id === selectedPeer);
+      if (!peer || state.incoming || settings || pairing || state.pairRequest || phoneJoin) return;
+      if (textComposer && textDraft.trim() && textBytes <= MAX_TEXT_BYTES) { event.preventDefault(); setTextComposer(false); setTextDraft(''); void runtime.sendText?.(textDraft, peer); }
+      else if (selection) { event.preventDefault(); target(peer); }
+    };
+    document.addEventListener('keydown', submit);
+    return () => document.removeEventListener('keydown', submit);
+  });
+  const peerPicker = <select className='name-input' title='Ctrl / ⌘ + Enter' aria-label={t.choose} value={selectedPeer} onChange={(event) => setSelectedPeer(event.target.value)}><option value=''>{t.choose}</option>{state.devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select>;
   const incoming = state.incoming;
-  return <MotionConfig reducedMotion='user'><div className='app-shell' onDragEnter={(event) => { if (!event.dataTransfer.types.includes('Files')) return; event.preventDefault(); dragDepth.current++; setDragging(true); }} onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }} onDragLeave={(event) => { event.preventDefault(); if (--dragDepth.current <= 0) { dragDepth.current = 0; setDragging(false); } }} onDrop={(event) => { event.preventDefault(); dragDepth.current = 0; setDragging(false); if (busy) return; void droppedFiles(event.dataTransfer.items, event.dataTransfer.files).then((tree) => { setSelection(tree); setLocalError(false); }).catch(() => setLocalError(true)); }}>
-    <header className='site-header'><a className='wordmark' href='/' aria-label='Lantern'><span className='logo-mark'><Radio size={23} /></span>lantern<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
+  return <MotionConfig reducedMotion='user'><div className='app-shell'>
+    <header className='site-header'><a className='wordmark' href='/' aria-label='LanShare'><span className='logo-mark'><Radio size={23} /></span>LanShare<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
     <main>
-      <AnimatePresence>{(state.problem || localError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
-      <section className='hero'><span className='network-pill'><span className={state.status === 'online' ? 'live-dot' : 'status-dot'} />{state.discovering ? t.scanningLan : state.status === 'online' && state.connectionRoute ? state.hostingOffline ? t.hostingOffline : state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling : t[state.status]}</span><h1>{t.nearby}</h1><p className='hero-intro'>{t.intro}</p><p className='hero-description'>{t.description}</p>
+      <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
+      <section className='hero'><span className='network-pill'><span className={state.status === 'online' ? 'live-dot' : 'status-dot'} />{state.discovering ? t.scanningLan : state.status === 'online' && state.connectionRoute ? state.hostingOffline ? t.hostingOffline : state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling : t[state.status]}</span>{(state.status !== 'online' || state.hostingOffline) && <button className='quiet-button' disabled={state.discovering || busy} onClick={() => runtime.rescanLan?.()}>{state.discovering ? t.scanningLan : t.rescanLan}</button>}<h1>{t.nearby}</h1><p className='hero-intro'>{t.intro}</p><p className='hero-description'>{t.description}</p>
         <div className='radar' aria-hidden='true'><i /><i /><i /><div className='radar-orbit orbit-one'><Smartphone size={19} /></div><div className='radar-orbit orbit-two'><Laptop size={21} /></div><div className='radar-center'><Radio size={43} strokeWidth={1.2} /></div><span className='radar-spark' /></div>
-        <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()} disabled={busy}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()} disabled={busy}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'><button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
+        <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()} disabled={busy}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()} disabled={busy}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'><button className='secondary-button' disabled={busy} onClick={() => setTextComposer(true)}>{t.sendText}</button>{lanUrls.length > 0 && <button className='secondary-button' onClick={() => setPhoneJoin(true)}><Smartphone size={17} />{t.openPhone}</button>}<button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
         {isNativeAndroid() && state.status !== 'online' && <button className='secondary-button' disabled={busy || state.hostingOffline} onClick={() => runtime.hostOfflineRoom?.()}><Wifi size={17} />{t.hostOfflineRoom}</button>}
         <input ref={files} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.browse} data-testid='files-input' onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} /><input ref={folders} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.folders} onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} />
       </section>
-      {state.active && <Transfer transfer={state.active} t={t} language={language} cancel={() => runtime.cancel()} />}
+      {state.active && <Transfer transfer={state.active} t={t} language={language} cancel={() => runtime.cancel()} resume={() => { void runtime.resume?.(); }} discard={() => { void runtime.discard?.(); }} />}
       <section className='devices-section'><div className='section-heading'><h2>{t.devices}<span className='count-badge'>{state.devices.length}</span></h2><span className='scanning-indicator'><Wifi size={14} />{t[state.status]}</span></div>
         <AnimatePresence mode='popLayout'>{state.devices.length ? <motion.div className='device-grid' initial={{ opacity: 0 }} animate={{ opacity: 1 }}>{state.devices.map((device) => <motion.div key={device.id} layout initial={{ y: 8, opacity: 0 }} animate={{ y: 0, opacity: 1 }}><DeviceCard device={device} t={t} /></motion.div>)}</motion.div> : <motion.div className='empty-devices' initial={{ opacity: 0 }} animate={{ opacity: 1 }}><span className='empty-icon'><Radio size={24} strokeWidth={1.4} /></span><strong>{t.empty}</strong><p>{t.emptyHint}</p></motion.div>}</AnimatePresence>
         <div className='self-device'><DeviceIcon type={state.profile.type} size={20} /><div><span>{t.thisDevice}</span><strong dir='auto'>{state.profile.name}</strong></div><button className='icon-button ms-auto' aria-label={t.rename} onClick={() => { setDraft(state.profile.name); setRenaming(true); }}><Pencil size={16} /></button></div>
       </section>
-      <HistorySection history={state.history} runtime={runtime} t={t} language={language} adapter={platformAdapter} />
+      <p className='lan-savings' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
+      <HistorySection history={state.history} runtime={runtime} t={t} language={language} adapter={platformAdapter} android={nativeAndroid} busy={busy} onForward={forward} />
       <div className='trust-row'><span><ShieldCheck size={15} />{t.private}</span><span><Wifi size={15} />{t.direct}</span><span><Check size={15} />{t.encrypted}</span></div>
-    </main><footer><span className='footer-mark'>lantern.</span><span>{t.footer}</span><span className='footer-hint'>{t.hint}</span></footer>
-    {selection && !incoming && <Sheet title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p><div className='selection-summary'><FileIcon size={18} /><span>{selection.manifest.fileCount} {t.files}</span><strong dir='ltr'>{formatBytes(selection.manifest.totalBytes)}</strong></div><div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} onClick={() => target(device)} t={t} disabled={busy || state.status !== 'online'} />)}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</div></Sheet>}
-    {pairing && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}
+    </main><footer><span className='footer-mark'>LanShare.</span><span>{t.footer}</span><span className='footer-hint'>{t.hint}</span></footer>
+    {textComposer && !incoming && <Sheet title={t.sendText} onClose={() => setTextComposer(false)}><label className='input-label' htmlFor='text-drop'>{t.textHint}</label><textarea autoFocus id='text-drop' className='payload-input text-composer' dir='auto' value={textDraft} maxLength={MAX_TEXT_BYTES} onChange={(event) => setTextDraft(event.target.value)} aria-describedby='text-budget' /><p id='text-budget' className='muted text-budget' role='status'>{textBytes > MAX_TEXT_BYTES ? t.textLimit : `${textBytes.toLocaleString()} / 65,536 B`}</p><h2 className='settings-subtitle'>{t.choose}</h2>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} t={t} disabled={busy || state.status !== 'online' || !textDraft.trim() || textBytes > MAX_TEXT_BYTES} onClick={() => { const text = textDraft; setTextComposer(false); setTextDraft(''); void runtime.sendText?.(text, device); }} />)}{!state.devices.length && <p className='muted settings-empty'>{t.emptyHint}</p>}</div></Sheet>}
+    {phoneJoin && lanUrls.length > 0 && <PhoneJoinSheet urls={lanUrls} t={t} onClose={() => setPhoneJoin(false)} />}
+    {selection && !textComposer && !incoming && <Sheet title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p><StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} /><div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} onClick={() => target(device)} t={t} disabled={busy || state.status !== 'online'} />)}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</div></Sheet>}
+    {pairing && !state.pairRequest && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}
     {state.pairRequest && <PairRequestSheet request={state.pairRequest} runtime={runtime} t={t} now={now} />}
     {settings && <SettingsSheet state={state} runtime={runtime} t={t} onClose={() => setSettings(false)} />}
-    {incoming && <Sheet title={t.incoming} onClose={() => runtime.decline()}><div className='incoming-sender'><span className='device-symbol'><DeviceIcon type={incoming.peer.type} /></span><div><h2 dir='auto'>{incoming.peer.name}</h2><span className='os-badge'>{incoming.peer.os}</span></div></div><div className='selection-summary'><span>{incoming.offer.manifest.fileCount} {t.files} · {incoming.offer.manifest.entries.filter((entry) => entry.kind === 'directory').length} {t.foldersLabel}</span><strong dir='ltr'>{formatBytes(incoming.offer.manifest.totalBytes)}</strong></div><ul className='file-preview'>{incoming.offer.manifest.entries.map((entry) => <li key={entry.path}>{entry.kind === 'directory' ? <Folder size={16} /> : <FileIcon size={16} />}<bdi>{entry.path}</bdi>{entry.kind === 'file' && <small dir='ltr'>{formatBytes(BigInt(entry.size))}</small>}</li>)}</ul><p className='consent-note'>{t.consentHint}</p><p className='expiry'>{t.expires} {Math.max(0, Math.ceil((incoming.expiresAt - now) / 1000))}s</p><div className='consent-actions'><button autoFocus className='secondary-button' onClick={() => runtime.decline()}>{t.decline}</button><button className='primary-button' disabled={accepting || now >= incoming.expiresAt} onClick={() => { setAccepting(true); void runtime.accept().finally(() => setAccepting(false)); }}>{accepting ? t.storage : t.accept}</button></div></Sheet>}
+    {incoming && <Sheet title={t.incoming} onClose={() => runtime.decline()}><div className='incoming-sender'><span className='device-symbol'><DeviceIcon type={incoming.peer.type} /></span><div><h2 dir='auto'>{incoming.peer.name}</h2><span className='os-badge'>{incoming.peer.os}</span></div></div><div className='selection-summary'>{isTextManifest(incoming.offer.manifest) && <strong>{t.textDrop}</strong>}<span>{incoming.offer.manifest.fileCount} {t.files} · {incoming.offer.manifest.entries.filter((entry) => entry.kind === 'directory').length} {t.foldersLabel}</span><strong dir='ltr'>{formatBytes(incoming.offer.manifest.totalBytes)}</strong></div><ul className='file-preview'>{incoming.offer.manifest.entries.map((entry) => <li key={entry.path}>{entry.kind === 'directory' ? <Folder size={16} /> : <FileIcon size={16} />}<bdi>{entry.path}</bdi>{entry.kind === 'file' && <small dir='ltr'>{formatBytes(BigInt(entry.size))}</small>}</li>)}</ul><p className='consent-note'>{t.consentHint}</p><p className='expiry'>{t.expires} {Math.max(0, Math.ceil((incoming.expiresAt - now) / 1000))}s</p><div className='consent-actions'><button autoFocus className='secondary-button' onClick={() => runtime.decline()}>{t.decline}</button><button className='primary-button' disabled={accepting || now >= incoming.expiresAt} onClick={() => { setAccepting(true); void runtime.accept().finally(() => setAccepting(false)); }}>{accepting ? t.storage : t.accept}</button></div></Sheet>}
     {renaming && !selection && !incoming && <Sheet title={t.rename} onClose={() => setRenaming(false)}><form onSubmit={(event) => { event.preventDefault(); runtime.rename(draft); setRenaming(false); }}><label className='input-label' htmlFor='device-name'>{t.thisDevice}</label><input autoFocus id='device-name' className='name-input' value={draft} maxLength={48} required onChange={(event) => setDraft(event.target.value)} /><button className='primary-button w-full' type='submit'>{t.save}</button></form></Sheet>}
     <AnimatePresence>{dragging && <motion.div className='drop-overlay' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><div><ArrowUpRight size={48} /><h2>{t.dropTitle}</h2><p>{t.dropHint}</p></div></motion.div>}</AnimatePresence>
   </div></MotionConfig>;

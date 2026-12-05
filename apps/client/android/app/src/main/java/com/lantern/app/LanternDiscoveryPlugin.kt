@@ -6,6 +6,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
@@ -13,7 +14,15 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
 import java.util.ArrayDeque
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
 
 @CapacitorPlugin(name = "LanternDiscovery")
 class LanternDiscoveryPlugin : Plugin() {
@@ -26,12 +35,16 @@ class LanternDiscoveryPlugin : Plugin() {
         val urls = linkedSetOf<String>()
         val queue = ArrayDeque<NsdServiceInfo>()
         val seen = mutableSetOf<String>()
+        val probeFound = AtomicBoolean(false)
+        val probeSockets = ConcurrentHashMap.newKeySet<Socket>()
+        val probeTasks = mutableListOf<Future<*>>()
+        val probes = Executors.newFixedThreadPool(16)
         var listener: NsdManager.DiscoveryListener? = null
         var resolver: NsdManager.ResolveListener? = null
         var modern: NsdManager.ServiceInfoCallback? = null
         var timeout: Runnable? = null
         var lock: WifiManager.MulticastLock? = null
-        var done = false
+        @Volatile var done = false
         var resolving = false
     }
 
@@ -42,14 +55,14 @@ class LanternDiscoveryPlugin : Plugin() {
             val scan = Scan(call)
             active = scan
             scan.timeout = Runnable { finish(scan) }
-            scan.timeout?.let { handler.postDelayed(it, (call.getInt("timeoutMs") ?: 1800).coerceIn(250, 1800).toLong()) }
+            scan.timeout?.let { handler.postDelayed(it, (call.getInt("timeoutMs") ?: 3000).coerceIn(250, 3000).toLong()) }
             try {
                 val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
-                scan.lock = wifi?.createMulticastLock("LanternDiscovery")?.apply { setReferenceCounted(false); acquire() }
+                scan.lock = wifi?.createMulticastLock("LanShareDiscovery")?.apply { setReferenceCounted(false); acquire() }
                 val listener = object : NsdManager.DiscoveryListener {
                     override fun onDiscoveryStarted(type: String) = Unit
                     override fun onDiscoveryStopped(type: String) = Unit
-                    override fun onStartDiscoveryFailed(type: String, error: Int) { handler.post { finish(scan) } }
+                    override fun onStartDiscoveryFailed(type: String, error: Int) = Unit
                     override fun onStopDiscoveryFailed(type: String, error: Int) = Unit
                     override fun onServiceLost(service: NsdServiceInfo) = Unit
                     override fun onServiceFound(service: NsdServiceInfo) {
@@ -63,7 +76,8 @@ class LanternDiscoveryPlugin : Plugin() {
                 }
                 scan.listener = listener
                 nsd?.discoverServices("_lantern._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
-            } catch (_: Exception) { finish(scan) }
+            } catch (_: Exception) { /* The TCP scan works without NSD. */ }
+            try { startSubnetProbe(scan) } catch (_: Exception) { finish(scan) }
         }
     }
 
@@ -102,29 +116,101 @@ class LanternDiscoveryPlugin : Plugin() {
         val host = address?.hostAddress ?: return
         val path = service.attributes["path"]?.toString(Charsets.UTF_8) ?: "/ws"
         if (path != "/ws" || service.port !in 1..65535) return
-        val url = "ws://" + host + ":" + service.port + "/ws"
+        val url = "ws://$host:${service.port}/ws"
         if (url in scan.excluded) return
         if (scan.urls.add(url)) notifyListeners("serverDiscovered", JSObject().put("url", url).put("name", service.serviceName))
         finish(scan)
+    }
+
+    private fun activeWifiAddress(): String? = runCatching {
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+        val candidates = Collections.list(interfaces)
+            .filter { network ->
+                val name = network.name.orEmpty()
+                network.isUp && !network.isLoopback &&
+                    listOf("rmnet", "ccmni", "pdp", "tun", "ppp", "lo").none { name.startsWith(it, true) } &&
+                    listOf("wlan", "swlan", "ap", "softap", "wifi", "p2p").any { name.startsWith(it, true) }
+            }
+            .flatMap { network -> Collections.list(network.inetAddresses).filterIsInstance<Inet4Address>().mapNotNull { address ->
+                address.hostAddress?.takeIf { address.isSiteLocalAddress && !address.isLoopbackAddress && !address.isLinkLocalAddress }
+            } }
+        candidates.firstOrNull()
+    }.getOrNull()
+
+    private fun startSubnetProbe(scan: Scan) {
+        val address = activeWifiAddress() ?: return
+        val octets = address.split('.').mapNotNull { it.toIntOrNull() }
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return
+        if (!(octets[0] == 10 || octets[0] == 172 && octets[1] in 16..31 || octets[0] == 192 && octets[1] == 168)) return
+        val prefix = "${octets[0]}.${octets[1]}.${octets[2]}"
+        for (host in 1..254) {
+            val ip = "$prefix.$host"
+            val url = "ws://$ip:8787/ws"
+            if (ip == address || url in scan.excluded) continue
+            scan.probeTasks.add(scan.probes.submit {
+                if (scan.done || scan.probeFound.get()) return@submit
+                if (verifyLanShareHost(scan, ip) && scan.probeFound.compareAndSet(false, true)) {
+                    handler.post {
+                        if (active === scan && !scan.done) {
+                            scan.urls.add(url)
+                            notifyListeners("serverDiscovered", JSObject().put("url", url).put("name", "LanShare host"))
+                            finish(scan)
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun verifyLanShareHost(scan: Scan, ip: String): Boolean {
+        if (scan.done || scan.probeFound.get()) return false
+        if (probeRequest(scan, ip, "GET /healthz HTTP/1.1\r\nHost: $ip:8787\r\nConnection: close\r\n\r\n").startsWith("HTTP/1.1 200")) return true
+        if (scan.done || scan.probeFound.get()) return false
+        val keyBytes = ByteArray(16)
+        java.security.SecureRandom().nextBytes(keyBytes)
+        val key = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+        val request = "GET /ws HTTP/1.1\r\nHost: $ip:8787\r\nOrigin: http://localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n\r\n"
+        return probeRequest(scan, ip, request).startsWith("HTTP/1.1 101")
+    }
+
+    private fun probeRequest(scan: Scan, ip: String, request: String): String {
+        val socket = Socket()
+        scan.probeSockets.add(socket)
+        return try {
+            if (scan.done || scan.probeFound.get()) return ""
+            socket.connect(InetSocketAddress(ip, 8787), 250)
+            socket.soTimeout = 300
+            socket.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
+            socket.getOutputStream().flush()
+            socket.getInputStream().bufferedReader(Charsets.US_ASCII).use { it.readLine().orEmpty() }
+        } catch (_: Exception) { "" }
+        finally { scan.probeSockets.remove(socket); runCatching { socket.close() } }
     }
 
     private fun finish(scan: Scan) {
         if (scan.done) return
         scan.done = true
         if (active === scan) active = null
-        scan.timeout?.let(handler::removeCallbacks)
-        scan.listener?.let { runCatching { nsd?.stopServiceDiscovery(it) } }
-        if (Build.VERSION.SDK_INT >= 34) scan.modern?.let { runCatching { nsd?.unregisterServiceInfoCallback(it) } }
-        scan.modern = null
-        scan.resolver = null
-        scan.queue.clear()
-        scan.lock?.let { runCatching { if (it.isHeld) it.release() } }
-        scan.lock = null
+        try {
+            scan.timeout?.let(handler::removeCallbacks)
+            scan.listener?.let { runCatching { nsd?.stopServiceDiscovery(it) } }
+            if (Build.VERSION.SDK_INT >= 34) scan.modern?.let { runCatching { nsd?.unregisterServiceInfoCallback(it) } }
+            scan.modern = null
+            scan.resolver = null
+            scan.queue.clear()
+            scan.probeTasks.forEach { it.cancel(true) }
+            scan.probeSockets.forEach { socket -> runCatching { socket.close() } }
+            scan.probeSockets.clear()
+        } finally {
+            scan.probes.shutdownNow()
+            scan.lock?.let { runCatching { if (it.isHeld) it.release() } }
+            scan.lock = null
+        }
         val urls = JSArray()
         scan.urls.forEach(urls::put)
         scan.call.resolve(JSObject().put("urls", urls))
     }
 
-    override fun handleOnPause() { handler.post { active?.let(::finish) }; super.handleOnPause() }
-    override fun handleOnDestroy() { handler.post { active?.let(::finish) }; super.handleOnDestroy() }
+    override fun handleOnPause() { active?.let(::finish); super.handleOnPause() }
+    override fun handleOnDestroy() { try { active?.let(::finish) } finally { super.handleOnDestroy() } }
 }

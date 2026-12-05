@@ -26,6 +26,7 @@ class LanternTransferServicePlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
+        LanternNativeUiPlugin.clearTransferActive()
         if (LanternTransferService.cancelAction === cancelListener) LanternTransferService.cancelAction = null
         super.handleOnDestroy()
     }
@@ -61,10 +62,22 @@ class LanternTransferServicePlugin : Plugin() {
     }
 
     @PluginMethod
-    fun stop(call: PluginCall) {
-        context.stopService(Intent(context, LanternTransferService::class.java).setAction(LanternTransferService.ACTION_STOP))
-        LanternNativeUiPlugin.setTransferActive(activity, false)
+    fun complete(call: PluginCall) {
+        val count = call.getInt("fileCount") ?: 0
+        val name = call.getString("name")?.take(180) ?: ""
+        val intent = Intent(context, LanternTransferService::class.java).setAction(LanternTransferService.ACTION_COMPLETE)
+            .putExtra("fileCount", count).putExtra("name", name)
+        runCatching { context.startService(intent) }
         call.resolve()
+    }
+
+    @PluginMethod
+    fun stop(call: PluginCall) {
+        try {
+            context.stopService(Intent(context, LanternTransferService::class.java).setAction(LanternTransferService.ACTION_STOP))
+            call.resolve()
+        } catch (error: Exception) { call.reject("Could not stop transfer service", error) }
+        finally { LanternNativeUiPlugin.clearTransferActive() }
     }
 
     @com.getcapacitor.annotation.PermissionCallback

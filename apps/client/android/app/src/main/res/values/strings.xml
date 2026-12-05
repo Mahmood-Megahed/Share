@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Lantern</string>
-    <string name="title_activity_main">Lantern</string>
+    <string name="app_name">LanShare</string>
+    <string name="title_activity_main">LanShare</string>
     <string name="package_name">com.lantern.app</string>
     <string name="custom_url_scheme">com.lantern.app</string>
 </resources>

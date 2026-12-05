@@ -238,7 +238,7 @@ describe('reviewed reliability regressions', () => {
     }
     newcomer.socket.acknowledge();
     expect(newcomer.socket.callbacks).toHaveLength(0);
-    expect(visible).toEqual(new Map(devices.map((device) => [device.id, device])));
+    expect(visible).toEqual(new Map(devices.map((device) => [device.id, { ...device, trusted: false }])));
     expect(newcomer.socket.wireBytes.every((bytes) => bytes <= MAX_MESSAGE_BYTES)).toBe(true);
     expect(newcomer.socket.closeCode).toBeUndefined();
     expect(hub.size).toBe(81);

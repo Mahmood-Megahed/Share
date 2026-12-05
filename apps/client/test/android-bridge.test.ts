@@ -16,6 +16,11 @@ afterEach(() => {
 
 function storageBridge(overrides: Partial<AndroidStoragePlugin> = {}): AndroidStoragePlugin {
   return {
+    getAvailableStorageBytes: vi.fn(async () => ({ bytes: '1000000000' })),
+    checkpointDestination: vi.fn(async () => ({ offset: '0' })),
+    readDestination: vi.fn(async () => ({ data: '' })),
+    reopenDestination: vi.fn(async () => ({ handle: 'sink-1', path: 'file' })),
+    verifyDestination: vi.fn(async () => ({ verified: true })),
     pickFiles: vi.fn(async () => ({ cancelled: false, entries: [] })),
     pickFolder: vi.fn(async () => ({ cancelled: false, entries: [] })),
     readChunk: vi.fn(async ({ length }) => ({ data: btoa('\x01'.repeat(length)) })),
@@ -70,7 +75,7 @@ describe('Android platform bridge', () => {
     const listener = { remove: vi.fn(async () => {}) };
     const plugin: AndroidTransferServicePlugin = {
       requestNotificationPermission: vi.fn(async () => {}), start: vi.fn(async () => {}),
-      progress: vi.fn(async () => {}), stop: vi.fn(async () => {}),
+      complete: vi.fn(async () => {}), progress: vi.fn(async () => {}), stop: vi.fn(async () => {}),
       addListener: vi.fn(async (_event, callback) => { cancel = callback; return listener; }),
     };
     const onCancel = vi.fn();
@@ -90,7 +95,7 @@ describe('Android platform bridge', () => {
 
   it('validates and persists trusted signaling endpoints', () => {
     expect(validateServerUrl(' wss://lan.example/ws ')).toBe('wss://lan.example/ws');
-    expect(() => validateServerUrl('ws://192.168.1.20/ws')).toThrow();
+    expect(validateServerUrl('ws://192.168.1.20/ws')).toBe('ws://192.168.1.20/ws');
     expect(() => validateServerUrl('wss://lan.example/other')).toThrow();
     expect(saveServerUrl('wss://lan.example/ws')).toBe('wss://lan.example/ws');
     expect(localStorage.getItem('lantern.serverUrl')).toBe('wss://lan.example/ws');

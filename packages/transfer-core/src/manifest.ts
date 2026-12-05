@@ -23,7 +23,7 @@ export function normalizeRelativePath(value: string): string {
   const components = path.split('/');
   if (components.length > 32) invalid('Path depth exceeds limit');
   for (const component of components) {
-    if (!component || component === '.' || component === '..' || /[. ]$/.test(component) || utf8.encode(component).byteLength > 255) invalid('Unsafe path component');
+    if (!component || component === '.' || component === '..' || /[. ]$/.test(component) || component.length > 180 || utf8.encode(component).byteLength > 255) invalid('Unsafe path component');
     const stem = component.split('.')[0] ?? '';
     if (/^(CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$/iu.test(stem)) invalid('Reserved path component');
   }

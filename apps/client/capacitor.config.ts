@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.lantern.app',
-  appName: 'Lantern',
+  appName: 'LanShare',
   webDir: 'dist',
   server: { androidScheme: 'http' },
 };

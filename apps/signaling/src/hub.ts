@@ -67,6 +67,14 @@ export class SignalingHub {
   private send(peer: Peer, message: ServerMessage, onSent?: () => void): boolean {
     if (!this.peers.has(peer.id) || peer.socket.readyState !== WebSocket.OPEN) return false;
     if (message.type === 'device.left' && !peer.visibleIds.has(message.deviceId)) return true;
+    const annotate = (device: Device): Device => {
+      const other = this.peers.get(device.id);
+      const trusted = !!other && peer.links.has(other.id) && other.links.has(peer.id) && [...peer.trustHashes].some((hash) => other.trustHashes.has(hash));
+      return { ...device, trusted };
+    };
+    if (message.type === 'presence') message = { ...message, devices: message.devices.map(annotate) };
+    else if (message.type === 'device.upsert') message = { ...message, device: annotate(message.device) };
+    else if (message.type === 'pair.linked') message = { ...message, peer: annotate(message.peer) };
     const text = JSON.stringify(message);
     const bytes = Buffer.byteLength(text);
     if (bytes > MAX_MESSAGE_BYTES) { this.evict(peer, 1011, 'Server message exceeds protocol limit'); return false; }
@@ -160,7 +168,7 @@ export class SignalingHub {
     const snapshot: Device[] = [];
     let bytes = Buffer.byteLength(JSON.stringify({ version: 1, type: 'presence', devices: snapshot }));
     for (const device of devices) {
-      const size = Buffer.byteLength(JSON.stringify(device)) + (snapshot.length === 0 ? 0 : 1);
+      const size = Buffer.byteLength(JSON.stringify(device)) + 20 + (snapshot.length === 0 ? 0 : 1);
       if (bytes + size > MAX_MESSAGE_BYTES) break;
       snapshot.push(device); bytes += size;
     }

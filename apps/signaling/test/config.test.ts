@@ -9,7 +9,7 @@ describe('configuration', () => {
   it('loads isolated test defaults and accepts an ephemeral port', () => {
     const config = loadConfig({ NODE_ENV: 'test', PORT: '0' });
     expect(config.nodeEnv).toBe('test');
-    expect(config.host).toBe('127.0.0.1');
+    expect(config.host).toBe('0.0.0.0');
     expect(config.port).toBe(0);
     expect(config.allowedOrigins.has('http://localhost:5173')).toBe(true);
     expect(config.allowMissingOrigin).toBe(false);
@@ -32,9 +32,9 @@ describe('configuration', () => {
     expect(config.publicWsUrl).toBe('wss://signal.example/ws');
     expect(config.discoveryMode).toBe('lan');
     expect(config.allowMissingOrigin).toBe(false);
-    expect(() => loadConfig({ ...production, PUBLIC_WS_URL: 'ws://signal.example/ws' })).toThrow(/Production requires/u);
+    expect(() => loadConfig({ ...production, PUBLIC_WS_URL: 'ws://signal.example/ws' })).toThrow(/require WSS/u);
     expect(() => loadConfig({ ...production, ALLOWED_ORIGINS: 'http://app.example' })).toThrow(/HTTPS origins/u);
-    expect(() => loadConfig({ NODE_ENV: 'production' })).toThrow();
+    expect(loadConfig({ NODE_ENV: 'production' }).publicWsUrl).toBe('ws://localhost:8787/ws');
   });
 
   it('honors explicitly configured production LAN discovery and missing-Origin policy', () => {

@@ -49,6 +49,13 @@ export function discoveryRoom(address: string, discoveryKey: string | undefined,
   if (discoveryKey !== undefined) return `key:${createHash('sha256').update(discoveryKey).digest('hex')}`;
   if (config.discoveryMode === 'paired') return undefined;
   const parsed = ipaddr.process(address);
+  const octets = parsed.kind() === 'ipv4' ? parsed.toByteArray() : [];
+  const privateIpv4 = octets.length === 4 && (
+    octets[0] === 10 ||
+    octets[0] === 192 && octets[1] === 168 ||
+    octets[0] === 172 && octets[1] !== undefined && octets[1] >= 16 && octets[1] <= 31
+  );
+  if (parsed.range() === 'loopback' || privateIpv4) return 'lan:local';
   if (!isLocalAddress(address)) return parsed.range() === 'unicast' ? `public:${parsed.toString()}` : undefined;
   const prefix = parsed.kind() === 'ipv4' ? config.ipv4Prefix : config.ipv6Prefix;
   const bytes = parsed.toByteArray().map((byte, index) => {

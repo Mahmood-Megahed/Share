@@ -3,7 +3,6 @@ package com.lantern.app
 import android.app.Activity
 import android.os.Build
 import android.view.HapticFeedbackConstants
-import android.view.View
 import android.view.WindowManager
 import androidx.appcompat.app.AlertDialog
 import com.getcapacitor.JSObject
@@ -18,11 +17,28 @@ class LanternNativeUiPlugin : Plugin() {
         instance = this
     }
 
+    override fun handleOnResume() {
+        super.handleOnResume()
+        notifyListeners("resume", JSObject())
+    }
+
     override fun handleOnDestroy() {
         if (instance === this) instance = null
         backHandlerEnabled = false
+        transferActive = false
         activity.runOnUiThread { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         super.handleOnDestroy()
+    }
+
+    @PluginMethod
+    fun getDeviceName(call: PluginCall) {
+        val words = listOfNotNull(Build.MANUFACTURER, Build.MODEL).joinToString(" ")
+            .filterNot { Character.isISOControl(it) || Character.getType(it) == Character.FORMAT.toInt() }
+            .trim().split(Regex("\\s+"))
+        val seen = mutableSetOf<String>()
+        val name = words.filter { it.isNotBlank() && seen.add(it.lowercase(java.util.Locale.ROOT)) }
+            .joinToString(" ").take(48).trim().ifBlank { "Android device" }
+        call.resolve(JSObject().put("name", name))
     }
 
     @PluginMethod
@@ -34,10 +50,29 @@ class LanternNativeUiPlugin : Plugin() {
     @PluginMethod
     fun haptic(call: PluginCall) {
         activity.runOnUiThread {
-            val feedback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY
+            val kind = call.getString("kind") ?: "tap"
+            val feedback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                when (kind) {
+                    "offer" -> HapticFeedbackConstants.GESTURE_START
+                    "complete" -> HapticFeedbackConstants.CONFIRM
+                    "error" -> HapticFeedbackConstants.REJECT
+                    else -> HapticFeedbackConstants.CLOCK_TICK
+                }
+            } else {
+                when (kind) {
+                    "offer" -> HapticFeedbackConstants.LONG_PRESS
+                    "complete" -> HapticFeedbackConstants.CONTEXT_CLICK
+                    "error" -> HapticFeedbackConstants.KEYBOARD_TAP
+                    else -> HapticFeedbackConstants.CLOCK_TICK
+                }
+            }
             activity.window.decorView.performHapticFeedback(feedback)
         }
         call.resolve()
+    }
+
+    private fun clearKeepScreenOn() {
+        activity.runOnUiThread { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
     companion object {
@@ -55,7 +90,7 @@ class LanternNativeUiPlugin : Plugin() {
                     transferPromptVisible = true
                     AlertDialog.Builder(activity)
                         .setTitle("Transfer in progress")
-                        .setMessage("Keep Lantern open until the transfer finishes, or continue in the background.")
+                        .setMessage("Keep LanShare open until the transfer finishes, or continue in the background.")
                         .setNegativeButton("Stay") { dialog, _ -> dialog.dismiss() }
                         .setPositiveButton("Continue in background") { dialog, _ -> dialog.dismiss(); activity.moveTaskToBack(true) }
                         .setOnDismissListener { transferPromptVisible = false }
@@ -65,6 +100,12 @@ class LanternNativeUiPlugin : Plugin() {
                 activity.moveTaskToBack(true)
             }
             return true
+        }
+
+        @JvmStatic
+        fun clearTransferActive() {
+            transferActive = false
+            instance?.let { plugin -> runCatching { plugin.clearKeepScreenOn() } }
         }
 
         @JvmStatic

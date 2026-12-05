@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { decodeFrame, FrameType } from '../src/framing.js';
+import type { ResumeJournal, TransferRecord } from '../src/types.js';
 import { TransferEngine } from '../src/engine.js';
 import { buildManifest } from '../src/manifest.js';
 import { createSha256 } from '../src/hash.js';
@@ -240,3 +242,80 @@ async function viWaitFor(predicate: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 }
+
+
+describe('durable exact-offset recovery', () => {
+  function journal(onSave?: (record: TransferRecord) => void): ResumeJournal & { records: Map<string, TransferRecord> } {
+    const records = new Map<string, TransferRecord>();
+    return { records, async load(id) { return structuredClone(records.get(id)); }, async save(record) { records.set(record.transferId, structuredClone(record)); onSave?.(record); }, async remove(id) { records.delete(id); } };
+  }
+  function durable(size: number) {
+    const bytes = new Uint8Array(size); let length = 0; let deleted = false; let preserved = false;
+    const destination: WritableDestination = {
+      capabilities: { ...capabilities, resume: true, durableCheckpoint: true },
+      async createDirectory() {},
+      async openFile() {
+        return { id: 'durable-file', async write(offset, chunk) { expect(Number(offset)).toBe(length); bytes.set(chunk, length); length += chunk.length; },
+          async read(offset, count) { return bytes.slice(Number(offset), Number(offset) + count); },
+          async truncate(offset) { length = Number(offset); }, async checkpoint() { return BigInt(length); },
+          async commit(expected) { const hash = createSha256(); hash.update(bytes.subarray(0, length)); expect(hash.digestHex()).toBe(expected.sha256); hash.destroy(); return { path: 'file.bin', ...expected }; },
+          async abort({ preserveCheckpoint }) { preserved = preserveCheckpoint; if (!preserveCheckpoint) { length = 0; deleted = true; } },
+        };
+      },
+    };
+    return { destination, bytes, length: () => length, deleted: () => deleted, preserved: () => preserved };
+  }
+
+  it('retains a dropped prefix, seeks to its exact offset, and sends only remaining bytes with full integrity', async () => {
+    const size = 512 * 1024;
+    const source = syntheticSource(BigInt(size)).source;
+    const close = vi.spyOn(source, 'close');
+    const manifest = buildManifest([{ kind: 'file', fileIndex: 0, path: 'file.bin', size: String(size), mime: '' }]);
+    const storage = durable(size);
+    const [firstSend, firstReceive] = pairedTransports();
+    let dropped = false;
+    const senderJournal = journal();
+    const receiverJournal = journal((record) => {
+      if (!dropped && record.files.some((file) => file.status === 'partial' && file.offset > 0n)) {
+        dropped = true; firstSend.close(); firstReceive.close();
+      }
+    });
+    const sender = new TransferEngine({ transport: firstSend, journal: senderJournal, peerIdentity: 'receiver', timeoutMs: 1000 });
+    const receiver = new TransferEngine({ transport: firstReceive, journal: receiverJournal, peerIdentity: 'sender', destination: storage.destination, onIncoming: () => true, timeoutMs: 1000 });
+    const id = '2d84d19d-e217-4b28-bcc5-b87e28179390';
+    await expect(sender.send(manifest, new Map([[0, source]]), { transferId: id })).rejects.toThrow();
+    await vi.waitFor(() => expect(storage.preserved()).toBe(true));
+    expect(storage.deleted()).toBe(false);
+    expect(close).not.toHaveBeenCalled();
+    const checkpoint = await receiverJournal.load(id);
+    const offset = checkpoint?.files[0]?.offset ?? 0n;
+    expect(offset).toBeGreaterThan(0n); expect(offset).toBeLessThan(BigInt(size));
+    expect(offset).toBe(BigInt(storage.length()));
+    await sender.close(); await receiver.close();
+    const [nextSend, nextReceive] = pairedTransports(24 * 1024 + 48);
+    const offsets: bigint[] = []; let payloadBytes = 0;
+    const originalSend = nextSend.data.send.bind(nextSend.data);
+    nextSend.data.send = (buffer) => { const frame = decodeFrame(new Uint8Array(buffer), 'data'); if (frame.type === FrameType.CHUNK) { offsets.push(frame.offset); payloadBytes += frame.payload.length; } originalSend(buffer); };
+    const resumedSender = new TransferEngine({ transport: nextSend, journal: senderJournal, peerIdentity: 'receiver', timeoutMs: 1000 });
+    const resumedReceiver = new TransferEngine({ transport: nextReceive, journal: receiverJournal, peerIdentity: 'sender', destination: storage.destination, onIncoming: (offer) => offer.resume, timeoutMs: 1000 });
+    const result = await resumedSender.send(manifest, new Map([[0, source]]), { transferId: id, resume: true });
+    expect(offsets[0]).toBe(offset);
+    expect(payloadBytes).toBe(size - Number(offset));
+    expect(result.receipts[0]?.sha256).toBe(expectedHash(BigInt(size)));
+    await resumedSender.close(); await resumedReceiver.close();
+  });
+
+  it('explicit cancel deletes staging and removes the checkpoint immediately', async () => {
+    const size = 512 * 1024; const storage = durable(size);
+    const [a, b] = pairedTransports(); const saved = journal();
+    let cancellation: Promise<void> | undefined;
+    const receiverJournal = journal((record) => { if (!cancellation && record.files.some((file) => file.offset > 0n)) cancellation = Promise.resolve().then(() => receiver.cancel()); });
+    const sender = new TransferEngine({ transport: a, journal: saved, timeoutMs: 1000 });
+    const receiver = new TransferEngine({ transport: b, journal: receiverJournal, destination: storage.destination, onIncoming: () => true, timeoutMs: 1000 });
+    const manifest = buildManifest([{ kind: 'file', fileIndex: 0, path: 'file.bin', size: String(size), mime: '' }]);
+    await expect(sender.send(manifest, new Map([[0, syntheticSource(BigInt(size)).source]]))).rejects.toThrow();
+    await cancellation;
+    expect(storage.deleted()).toBe(true); expect(receiverJournal.records.size).toBe(0);
+    await sender.close(); await receiver.close();
+  });
+});

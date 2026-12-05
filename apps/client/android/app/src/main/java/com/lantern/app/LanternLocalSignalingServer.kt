@@ -3,12 +3,17 @@ package com.lantern.app
 import android.util.Base64
 import org.java_websocket.WebSocket
 import org.java_websocket.WebSocketImpl
+import org.java_websocket.drafts.Draft
+import org.java_websocket.drafts.Draft_6455
+import org.java_websocket.exceptions.InvalidDataException
 import org.java_websocket.handshake.ClientHandshake
+import org.java_websocket.handshake.ServerHandshakeBuilder
 import org.java_websocket.server.WebSocketServer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.URI
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.UUID
@@ -16,11 +21,13 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress("0.0.0.0", port), 1) {
+class LanternLocalSignalingServer(port: Int) : WebSocketServer(
+    InetSocketAddress("0.0.0.0", port), 1, listOf(Draft_6455(emptyList(), 65536)),
+) {
     private class Peer(val socket: WebSocket) {
         val id = UUID.randomUUID().toString()
         var device: JSONObject? = null
-        var room = "lan"
+        var room = "lan:local"
         var visibility = "network"
         var tokens = setOf<String>()
         val links = mutableSetOf<String>()
@@ -50,6 +57,14 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress
     @Volatile private var stopping = false
 
     init { setReuseAddr(true); setConnectionLostTimeout(0) }
+    @Throws(InvalidDataException::class)
+    override fun onWebsocketHandshakeReceivedAsServer(conn: WebSocket?, draft: Draft?, request: ClientHandshake?): ServerHandshakeBuilder {
+        if (stopping || conn == null || draft == null || request == null || request.resourceDescriptor != "/ws" ||
+            !allowedOrigin(request.getFieldValue("Origin")) || !localAddress(conn.remoteSocketAddress?.address?.hostAddress.orEmpty())) {
+            throw InvalidDataException(1008, "Local /ws signaling only")
+        }
+        return super.onWebsocketHandshakeReceivedAsServer(conn, draft, request)
+    }
     fun awaitReady(timeout: Long, unit: TimeUnit) = ready.await(timeout, unit)
     override fun onStart() {
         ready.countDown()
@@ -57,7 +72,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress
     }
     @Synchronized override fun onOpen(conn: WebSocket?, handshake: ClientHandshake?) {
         conn?.let { socket ->
-            if (stopping || handshake?.resourceDescriptor != "/ws" || peers.size >= 64 || !localAddress(socket.remoteSocketAddress?.address?.hostAddress.orEmpty())) {
+            if (stopping || handshake?.resourceDescriptor != "/ws" || peers.size >= 24 || !allowedOrigin(handshake?.getFieldValue("Origin")) || !localAddress(socket.remoteSocketAddress?.address?.hostAddress.orEmpty())) {
                 socket.close(1008, "Local /ws signaling only")
             } else peers[socket] = Peer(socket)
         }
@@ -74,7 +89,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress
         val now = System.currentTimeMillis()
         if (now - peer.rateAt >= 1000) { peer.rateAt = now; peer.messages = 0 }
         if (++peer.messages > 80) { evict(peer, "Rate limited"); return }
-        if (text.toByteArray(Charsets.UTF_8).size > 16384) { peer.socket.close(1009, "Message too large"); remove(peer); return }
+        if (text.length > 16384 || text.toByteArray(Charsets.UTF_8).size > 16384) { peer.socket.close(1009, "Message too large"); remove(peer); return }
         val json = runCatching { JSONObject(text) }.getOrNull()
         if (json == null || !validMessage(json)) {
             fail(peer, "INVALID_MESSAGE", "Expected a bounded version 1 signaling message")
@@ -100,7 +115,23 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress
     private fun find(id: String) = peers.values.firstOrNull { it.id == id }
     private fun send(peer: Peer, json: JSONObject) {
         if (!peer.socket.isOpen || !peers.containsKey(peer.socket)) return
-        val text = json.toString()
+        val outgoing = JSONObject(json.toString())
+        fun annotate(raw: JSONObject): JSONObject {
+            val copy = JSONObject(raw.toString())
+            val other = find(copy.optString("id"))
+            val trusted = other?.let { candidate ->
+                peer.links.contains(candidate.id) && candidate.links.contains(peer.id) && peer.tokens.any(candidate.tokens::contains)
+            } ?: false
+            return copy.put("trusted", trusted)
+        }
+        when (outgoing.optString("type")) {
+            "presence" -> outgoing.optJSONArray("devices")?.let { devices ->
+                for (index in 0 until devices.length()) devices.optJSONObject(index)?.let { devices.put(index, annotate(it)) }
+            }
+            "device.upsert" -> outgoing.optJSONObject("device")?.let { outgoing.put("device", annotate(it)) }
+            "pair.linked" -> outgoing.optJSONObject("peer")?.let { outgoing.put("peer", annotate(it)) }
+        }
+        val text = outgoing.toString()
         if (text.toByteArray(Charsets.UTF_8).size > 16384 || ((peer.socket as? WebSocketImpl)?.outQueue?.sumOf { it.remaining().toLong() } ?: 0L) > 262144L) {
             evict(peer, "Slow consumer or oversized message"); return
         }
@@ -126,7 +157,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress
         if (peer.device != null) { fail(peer, "ALREADY_REGISTERED", "This connection is already registered"); return }
         val profile = json.getJSONObject("device")
         peer.device = JSONObject().put("id", peer.id).put("name", profile.getString("name").trim()).put("type", profile.getString("type")).put("os", profile.getString("os").trim())
-        peer.room = json.optString("discoveryKey", "lan")
+        peer.room = json.optString("discoveryKey", "lan:local")
         peer.visibility = json.optString("visibility", "network")
         peer.tokens = tokens(json)
         peer.lastSeen = System.currentTimeMillis()
@@ -156,12 +187,19 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress
         }
     }
     private fun token(): String { val bytes = ByteArray(32); random.nextBytes(bytes); return Base64.encodeToString(bytes, Base64.NO_WRAP or Base64.NO_PADDING or Base64.URL_SAFE) }
-    private fun allowed(attempts: ArrayDeque<Long>, limit: Int): Boolean {
-        val now = System.currentTimeMillis()
+    private fun pruneAttempts(attempts: ArrayDeque<Long>, now: Long = System.currentTimeMillis()) {
         while (attempts.isNotEmpty() && now - attempts.first() >= 60000) attempts.removeFirst()
-        if (attempts.size >= limit) return false
-        attempts.addLast(now); return true
     }
+    private fun allowed(attempts: ArrayDeque<Long>, limit: Int): Boolean {
+        pruneAttempts(attempts)
+        if (attempts.size >= limit) return false
+        attempts.addLast(System.currentTimeMillis()); return true
+    }
+    private fun joinAllowed(peer: Peer): Boolean {
+        pruneAttempts(peer.joins)
+        return peer.joins.size < 5
+    }
+    private fun failedJoin(peer: Peer) { peer.joins.addLast(System.currentTimeMillis()) }
     private fun createPair(peer: Peer) {
         if (!allowed(peer.creates, 3)) { fail(peer, "RATE_LIMITED", "Pair creation limit reached"); return }
         cancelPairs(peer.id, "pair.cancelled")
@@ -176,12 +214,12 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress
     }
     private fun pendingFor(id: String) = pending.values.any { it.ticket.owner == id || it.joiner == id }
     private fun joinPair(peer: Peer, json: JSONObject) {
-        if (!allowed(peer.joins, 5)) { fail(peer, "RATE_LIMITED", "Pairing attempt limit reached"); return }
+        if (!joinAllowed(peer)) { fail(peer, "RATE_LIMITED", "Pairing attempt limit reached"); return }
         val ticket = if (json.has("code")) tickets[json.getString("code")] else tickets.values.firstOrNull { it.token == json.getString("token") }
         val owner = ticket?.let { find(it.owner) }
-        if (ticket == null || owner?.device == null || owner === peer || ticket.expiresAt <= System.currentTimeMillis()) { fail(peer, "PAIR_UNAVAILABLE", "Pairing is unavailable; check the code"); return }
-        if (pendingFor(peer.id) || pendingFor(owner.id)) { fail(peer, "PAIR_PENDING", "A pairing confirmation is already pending"); return }
-        if (peer.links.size >= 32 || owner.links.size >= 32) { fail(peer, "CAPACITY", "Device pairing limit reached"); return }
+        if (ticket == null || owner?.device == null || owner === peer || ticket.expiresAt <= System.currentTimeMillis()) { failedJoin(peer); fail(peer, "PAIR_UNAVAILABLE", "Pairing is unavailable; check the code"); return }
+        if (pendingFor(peer.id) || pendingFor(owner.id)) { failedJoin(peer); fail(peer, "PAIR_PENDING", "A pairing confirmation is already pending"); return }
+        if (peer.links.size >= 32 || owner.links.size >= 32) { failedJoin(peer); fail(peer, "CAPACITY", "Device pairing limit reached"); return }
         val request = Pending(UUID.randomUUID().toString(), ticket, peer.id, minOf(ticket.expiresAt, System.currentTimeMillis() + 15000))
         pending[request.id] = request
         send(peer, envelope("pair.pending").put("requestId", request.id).put("expiresAt", request.expiresAt))
@@ -305,9 +343,25 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(InetSocketAddress
             else -> false
         }
     }
+    private fun privateIpv4(host: String): Boolean {
+        if (!host.matches(Regex("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}"))) return false
+        val parts = host.split('.').map { it.toIntOrNull() ?: return false }
+        if (parts.any { it !in 0..255 }) return false
+        return parts[0] == 10 || parts[0] == 172 && parts[1] in 16..31 || parts[0] == 192 && parts[1] == 168
+    }
+    private fun allowedOrigin(value: String?): Boolean {
+        if (value in setOf("http://localhost", "https://localhost", "capacitor://localhost")) return true
+        if (value == null || value.length > 256) return false
+        return runCatching {
+            val uri = URI(value)
+            val host = uri.host ?: return@runCatching false
+            uri.scheme == "http" && privateIpv4(host) && uri.port in 1..65535 &&
+                value == "http://$host:${uri.port}"
+        }.getOrDefault(false)
+    }
     private fun localAddress(address: String): Boolean {
         if (!address.matches(Regex("[0-9a-fA-F:.%]+"))) return false
-        return runCatching { InetAddress.getByName(address).let { it.isSiteLocalAddress || it.isLinkLocalAddress || it.isLoopbackAddress || address.lowercase().startsWith("fc") || address.lowercase().startsWith("fd") } }.getOrDefault(false)
+        return runCatching { InetAddress.getByName(address).let { it.isSiteLocalAddress || it.isLinkLocalAddress || it.isLoopbackAddress || address.contains(':') && (address.lowercase().startsWith("fc") || address.lowercase().startsWith("fd")) } }.getOrDefault(false)
     }
     private fun validHostCandidate(candidate: String): Boolean {
         if (candidate.length > 1024 || candidate.any { it == '\r' || it == '\n' || it == '\u0000' }) return false

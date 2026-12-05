@@ -1,8 +1,13 @@
 @echo off
 setlocal
 cd /d "%~dp0.."
+powershell.exe -NoProfile -Command "try { $r=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8787/healthz' -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } } catch {}; exit 1"
+if not errorlevel 1 (
+  start "" "http://localhost:8787"
+  exit /b 0
+)
 where node >nul 2>nul
-if errorlevel 1 ( echo Install Node.js 24 before starting Lantern. & pause & exit /b 1 )
+if errorlevel 1 ( echo Install Node.js 24 before starting LanShare. & pause & exit /b 1 )
 if not exist "apps\client\dist\index.html" goto build
 if not exist "apps\signaling\dist\index.js" goto build
 goto launch
@@ -21,6 +26,6 @@ call npm start
 if errorlevel 1 goto failed
 exit /b 0
 :failed
-echo Lantern could not start. Check the message above.
+echo LanShare could not start. Check the message above.
 pause
 exit /b 1

@@ -10,6 +10,7 @@ export interface SharedFileMetadata {
 export interface SharedFileBatch {
   id: string;
   files: SharedFileMetadata[];
+  text?: string;
 }
 
 export interface AndroidSharePlugin {
@@ -19,9 +20,10 @@ export interface AndroidSharePlugin {
 }
 
 export interface AndroidNativeUiPlugin {
+  getDeviceName?(): Promise<{ name: string }>;
   setBackHandlerEnabled(options: { enabled: boolean }): Promise<void>;
-  haptic(): Promise<void>;
-  addListener(eventName: 'backButton', listener: () => void): Promise<PluginListenerHandle>;
+  haptic(options?: { kind: 'offer' | 'complete' | 'error' | 'tap' }): Promise<void>;
+  addListener(eventName: 'backButton' | 'resume', listener: () => void): Promise<PluginListenerHandle>;
 }
 
 export const LanternShare = registerPlugin<AndroidSharePlugin>('LanternShare');

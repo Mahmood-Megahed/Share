@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage } from 'node:http';
-import { hostname } from 'node:os';
+import { hostname, networkInterfaces } from 'node:os';
+import { extname } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { Bonjour } from 'bonjour-service';
 import { WebSocketServer } from 'ws';
@@ -21,14 +22,32 @@ export function createSignalingServer(config: Config) {
   const http = createServer({ maxHeaderSize: 8192, requestTimeout: 10000, headersTimeout: 5000 }, (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('X-Frame-Options', 'DENY');
+    response.setHeader('Referrer-Policy', 'no-referrer');
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
-    if (staticAvailable && request.url !== '/healthz' && request.url !== '/readyz' && request.url !== '/ws' && ['GET', 'HEAD'].includes(request.method ?? '')) {
+    const staticRequest = (request.headers.accept ?? '').includes('text/html') || extname(request.url?.split('?')[0] ?? '') !== '';
+    if (staticAvailable && staticRequest && request.url !== '/healthz' && request.url !== '/readyz' && request.url !== '/ws' && request.url?.split('?')[0] !== '/api/lan-info' && ['GET', 'HEAD'].includes(request.method ?? '')) {
       void serveClient(request, response); return;
     }
     const address = request.socket.remoteAddress ?? 'unknown';
     if (!httpLimits.take(address)) { response.writeHead(429, { 'Retry-After': '60' }); response.end('{"error":"rate_limited"}'); return; }
     if (!['GET', 'HEAD'].includes(request.method ?? '')) {
       response.writeHead(405, { Allow: 'GET, HEAD', Connection: 'close' }); response.end('{"error":"method_not_allowed"}'); return;
+    }
+    if (request.url?.split('?')[0] === '/api/lan-info') {
+      const privateV4 = (value: string): boolean => /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/u.test(value);
+      const remote = (request.socket.remoteAddress ?? '').replace(/^::ffff:/u, '');
+      const endpoint = new URL(config.publicWsUrl);
+      const local = config.discoveryMode === 'lan' && (privateV4(remote) || ['127.0.0.1', '::1'].includes(remote)) &&
+        (privateV4(endpoint.hostname) || ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname));
+      const bound = http.address();
+      const addresses = Object.values(networkInterfaces()).flatMap((entries) => entries ?? []);
+      const urls = local && bound && typeof bound !== 'string' ? [...new Set(addresses
+        .filter((entry) => !entry.internal && entry.family === 'IPv4' && privateV4(entry.address) &&
+          (['0.0.0.0', '::'].includes(bound.address) || entry.address === bound.address))
+        .map((entry) => `http://${entry.address}:${bound.port}`))] : [];
+      response.writeHead(200);
+      response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ urls })); return;
     }
     if (request.url !== '/healthz' && request.url !== '/readyz') { response.writeHead(404); response.end('{"error":"not_found"}'); return; }
     response.writeHead(stopping ? 503 : 200);
@@ -51,7 +70,7 @@ export function createSignalingServer(config: Config) {
     const deadline = setTimeout(() => socket.destroy(), 250);
     deadline.unref();
     socket.once('close', () => clearTimeout(deadline));
-    socket.end(`HTTP/1.1 ${status} ${labels[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+    socket.end(`HTTP/1.1 ${status} ${labels[status]}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
   }
 
   http.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -91,7 +110,7 @@ export function createSignalingServer(config: Config) {
         const failed = (error: Error): void => { if (config.logLevel !== 'silent') process.stderr.write(JSON.stringify({ level: 'error', event: 'mdns_unavailable', message: error.message }) + '\\n'); };
         try {
           bonjour = new Bonjour({}, failed);
-          const service = bonjour.publish({ name: `Lantern on ${hostname()}`, type: 'lantern', protocol: 'tcp', port: address.port, txt: { path: '/ws', name: hostname() } });
+          const service = bonjour.publish({ name: `LanShare on ${hostname()}`, type: 'lantern', protocol: 'tcp', port: address.port, txt: { path: '/ws', name: hostname() } });
           service.on('error', failed);
         } catch (error) { failed(error instanceof Error ? error : new Error('mDNS unavailable')); bonjour?.destroy(); bonjour = undefined; }
       }

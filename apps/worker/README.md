@@ -1,4 +1,4 @@
-# Lantern on Cloudflare Workers
+# LanShare on Cloudflare Workers
 
 This workspace serves the built React app and the version 1 signaling protocol from one HTTPS origin. It uses Workers Static Assets and one SQLite-backed Durable Object named `lantern-hub`, compatible with the Workers Free plan. No paid Workers plan or external database is required.
 
@@ -38,7 +38,7 @@ Without `ALLOWED_ORIGINS`, WebSockets allow only the request's own HTTP(S) origi
 
 ```jsonc
 "vars": {
-  "ALLOWED_ORIGINS": "https://lantern.example.com,https://localhost,http://localhost"
+  "ALLOWED_ORIGINS": "https://lanshare.example.com,https://localhost,http://localhost"
 }
 ```
 

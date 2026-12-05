@@ -9,6 +9,11 @@ export interface NativeSourceEntry {
 }
 
 export interface AndroidStoragePlugin {
+  getAvailableStorageBytes(): Promise<{ bytes: string }>;
+  checkpointDestination(options: { handle: string }): Promise<{ offset: string }>;
+  readDestination(options: { handle: string; offset: string; length: number }): Promise<{ data: string }>;
+  reopenDestination(options: { handle: string; offset: string }): Promise<{ handle: string; path: string }>;
+  verifyDestination(options: { handle: string; size: string; sha256: string }): Promise<{ verified: boolean }>;
   pickFiles(): Promise<{ cancelled: boolean; entries: NativeSourceEntry[] }>;
   pickFolder(): Promise<{ cancelled: boolean; entries: NativeSourceEntry[] }>;
   readChunk(options: { handle: string; offset: string; length: number }): Promise<{ data: string }>;
@@ -27,6 +32,7 @@ export interface AndroidTransferServicePlugin {
   requestNotificationPermission(): Promise<void>;
   start(): Promise<void>;
   progress(options: { transferred: string; total: string; speedBytesPerSec: number }): Promise<void>;
+  complete(options: { fileCount: number; name: string }): Promise<void>;
   stop(): Promise<void>;
   addListener(eventName: 'cancel', listener: () => void): Promise<PluginListenerHandle>;
 }

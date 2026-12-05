@@ -1,3 +1,4 @@
+import { networkInterfaces } from 'node:os';
 import { loadConfig } from './config.js';
 import { createSignalingServer } from './server.js';
 
@@ -24,6 +25,13 @@ async function main(): Promise<void> {
   try {
     const address = await server.listen();
     log('info', 'listening', { host: address.host, port: address.port, discovery: config.discoveryMode });
+    if (config.discoveryMode === 'lan') {
+      process.stdout.write(`Local URL: http://localhost:${address.port}\n`);
+      const lanAddresses = new Set(Object.values(networkInterfaces()).flatMap((entries) => entries ?? [])
+        .filter((entry) => !entry.internal && entry.family === 'IPv4' && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(entry.address))
+        .map((entry) => entry.address));
+      for (const ip of lanAddresses) process.stdout.write(`LAN URL: http://${ip}:${address.port}\n`);
+    }
   } catch (error) {
     await server.close();
     log('error', 'startup_failed', { message: error instanceof Error ? error.message : 'Unknown error' });

@@ -1,7 +1,7 @@
 import type { TransferChannel } from './types.js';
 
 export const HEADER_BYTES = 48;
-export const MAX_FRAME_BYTES = 262_144;
+export const MAX_FRAME_BYTES = 65_536;
 export const FALLBACK_FRAME_BYTES = 65_536;
 
 export function maxFrameSize(sctpMax: number | undefined, peerMax?: number): number {
@@ -84,6 +84,7 @@ export async function waitForCapacity(channel: TransferChannel, frameBytes: numb
       channel.removeEventListener('error', onError);
       options.signal?.removeEventListener('abort', onAbort);
       clearTimeout(timer);
+      clearInterval(poll);
     };
     const finish = (error?: Error) => {
       if (settled) return;
@@ -101,7 +102,8 @@ export async function waitForCapacity(channel: TransferChannel, frameBytes: numb
     const onError = () => finish(new Error('Data channel errored while waiting for capacity'));
     const onAbort = () => finish(abortError(options.signal?.reason));
     const timer = setTimeout(() => finish(new Error('Timed out waiting for data channel capacity')), timeout);
-    channel.bufferedAmountLowThreshold = low;
+    const poll = setInterval(check, 50);
+    channel.bufferedAmountLowThreshold = Math.min(low, high - frameBytes);
     channel.addEventListener('bufferedamountlow', onLow);
     channel.addEventListener('close', onClose);
     channel.addEventListener('error', onError);

@@ -17,7 +17,7 @@ interface Env {
 
 function json(request: Request, status: number, value: object, headers: HeadersInit = {}): Response {
   return new Response(request.method === 'HEAD' ? null : JSON.stringify(value), {
-    status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers },
+    status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', ...headers },
   });
 }
 
@@ -41,7 +41,14 @@ export default {
       if (url.pathname === '/readyz') return env.SIGNALING_HUB.get(env.SIGNALING_HUB.idFromName('lantern-hub')).fetch(request);
       return json(request, 200, { status: 'ok', version: 1 });
     }
-    if (url.pathname !== '/ws') return env.ASSETS.fetch(request);
+    if (url.pathname !== '/ws') {
+      const asset = await env.ASSETS.fetch(request);
+      const response = new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers: asset.headers });
+      response.headers.set('X-Content-Type-Options', 'nosniff');
+      response.headers.set('X-Frame-Options', 'DENY');
+      response.headers.set('Referrer-Policy', 'no-referrer');
+      return response;
+    }
     if (url.search) return json(request, 404, { error: 'not_found' });
     if (request.method !== 'GET') return json(request, 405, { error: 'method_not_allowed' }, { Allow: 'GET' });
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return json(request, 426, { error: 'websocket_required' }, { Upgrade: 'websocket' });
@@ -258,6 +265,14 @@ export class LanternSignalingHub extends DurableObject<Env> {
   private send(peer: Peer, message: ServerMessage, onSent?: () => void): boolean {
     if (!this.peers.has(peer.id) || peer.socket.readyState !== WebSocket.OPEN) return false;
     if (message.type === 'device.left' && !peer.visibleIds.has(message.deviceId)) return true;
+    const annotate = (device: Device): Device => {
+      const other = this.peers.get(device.id);
+      const trusted = !!other && peer.links.has(other.id) && other.links.has(peer.id) && [...peer.trustHashes].some((hash) => other.trustHashes.has(hash));
+      return { ...device, trusted };
+    };
+    if (message.type === 'presence') message = { ...message, devices: message.devices.map(annotate) };
+    else if (message.type === 'device.upsert') message = { ...message, device: annotate(message.device) };
+    else if (message.type === 'pair.linked') message = { ...message, peer: annotate(message.peer) };
     const text = JSON.stringify(message);
     if (Buffer.byteLength(text) > MAX_MESSAGE_BYTES) { this.evict(peer, 1011, 'Server message exceeds protocol limit'); return false; }
     if (message.type === 'presence') peer.visibleIds = new Set(message.devices.map((device) => device.id));
@@ -340,7 +355,7 @@ export class LanternSignalingHub extends DurableObject<Env> {
     const snapshot: Device[] = [];
     let bytes = Buffer.byteLength(JSON.stringify({ version: 1, type: 'presence', devices: snapshot }));
     for (const device of devices) {
-      const size = Buffer.byteLength(JSON.stringify(device)) + (snapshot.length === 0 ? 0 : 1);
+      const size = Buffer.byteLength(JSON.stringify(device)) + 20 + (snapshot.length === 0 ? 0 : 1);
       if (bytes + size > MAX_MESSAGE_BYTES) break;
       snapshot.push(device); bytes += size;
     }

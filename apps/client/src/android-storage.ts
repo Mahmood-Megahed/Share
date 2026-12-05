@@ -1,4 +1,5 @@
-import { normalizeRelativePath, type CommitReceipt, type FileEntry, type IncomingTransfer, type ReadableSource, type SinkCapabilities, type SinkOpenContext, type WritableDestination, type WritableSink, createSourceTree, type SourceTree, type SourceTreeEntry } from '@lantern/transfer-core';
+import { checkAvailableStorage } from './transfer-presentation';
+import { normalizeRelativePath, type CommitReceipt, type FileResumeRecord, type FileEntry, type IncomingTransfer, type ReadableSource, type SinkCapabilities, type SinkOpenContext, type WritableDestination, type WritableSink, createSourceTree, type SourceTree, type SourceTreeEntry } from '@lantern/transfer-core';
 import { LanternStorage, type AndroidStoragePlugin, type NativeSourceEntry } from './android-plugins';
 
 const MAX_CHUNK_BYTES = 262_144;
@@ -91,15 +92,18 @@ class AndroidWritableSink implements WritableSink {
     throwIfAborted(signal);
     if (this.state !== 'open' || offset !== this.accepted || bytes.byteLength === 0 || bytes.byteLength > MAX_CHUNK_BYTES || offset + BigInt(bytes.byteLength) > this.size) throw new Error('Invalid native destination write');
     this.accepted += BigInt(bytes.byteLength);
-    try {
-      await this.plugin.writeChunk({ handle: this.id, offset: offset.toString(), data: toBase64(bytes) });
-      throwIfAborted(signal);
-    } catch (error) {
-      await this.abort({ preserveCheckpoint: false });
-      throw error;
-    }
+    await this.plugin.writeChunk({ handle: this.id, offset: offset.toString(), data: toBase64(bytes) });
+    throwIfAborted(signal);
   }
 
+  async read(offset: bigint, length: number, signal?: AbortSignal): Promise<Uint8Array> {
+    throwIfAborted(signal);
+    return fromBase64((await this.plugin.readDestination({ handle: this.id, offset: offset.toString(), length })).data);
+  }
+  async checkpoint(): Promise<bigint> { return BigInt((await this.plugin.checkpointDestination({ handle: this.id })).offset); }
+  async truncate(offset: bigint): Promise<void> {
+    await this.plugin.reopenDestination({ handle: this.id, offset: offset.toString() }); this.accepted = offset;
+  }
   async commit(expected: { size: bigint; sha256: string }, signal?: AbortSignal): Promise<CommitReceipt> {
     throwIfAborted(signal);
     if (this.state !== 'open' || expected.size !== this.size || this.accepted !== this.size || !/^[0-9a-f]{64}$/u.test(expected.sha256)) throw new Error('Invalid native commit identity');
@@ -121,8 +125,9 @@ class AndroidWritableSink implements WritableSink {
     return this.operation;
   }
 
-  async abort(_options: { preserveCheckpoint: boolean }): Promise<void> {
+  async abort(options: { preserveCheckpoint: boolean }): Promise<void> {
     if (this.state === 'committed' || this.state === 'aborted') return;
+    if (options.preserveCheckpoint) { await this.checkpoint(); return; }
     this.state = 'aborted';
     await this.operation?.catch(() => undefined);
     await this.plugin.abortDestination({ handle: this.id });
@@ -131,15 +136,21 @@ class AndroidWritableSink implements WritableSink {
 
 export class AndroidStorageAdapter implements WritableDestination {
   readonly capabilities: Readonly<SinkCapabilities> = Object.freeze({
-    streamToDisk: true, commitReceipt: true, preserveDirectories: true, resume: false, durableCheckpoint: false,
+    streamToDisk: true, commitReceipt: true, preserveDirectories: true, resume: true, durableCheckpoint: true,
   });
   get destination(): WritableDestination { return this; }
   historyFile: { uri: string; mime: string } | undefined;
 
   constructor(private readonly plugin: AndroidStoragePlugin = LanternStorage) {}
 
-  async prepare(offer: IncomingTransfer): Promise<void> {
+  async prepare(offer: IncomingTransfer, _automatic = false): Promise<void> {
     throwIfAborted(offer.signal);
+    const { bytes } = await this.plugin.getAvailableStorageBytes();
+    checkAvailableStorage(offer.manifest.totalBytes * 2n, BigInt(bytes));
+    throwIfAborted(offer.signal);
+  }
+  async verifyCommitted(record: FileResumeRecord): Promise<boolean> {
+    return (await this.plugin.verifyDestination({ handle: record.sinkId, size: record.size.toString(), sha256: record.sha256 ?? '' })).verified;
   }
 
   async createDirectory(path: string, signal?: AbortSignal): Promise<void> {
@@ -150,11 +161,11 @@ export class AndroidStorageAdapter implements WritableDestination {
 
   async openFile(entry: FileEntry, context: SinkOpenContext, signal?: AbortSignal): Promise<WritableSink> {
     throwIfAborted(signal);
-    if (context.startOffset !== 0n || context.resume) throw new Error('Android destination does not support resume');
     const path = normalizeRelativePath(entry.path);
-    const target = await this.plugin.createDestination({ path, size: entry.size, mime: entry.mime });
+    const target = context.resume ? await this.plugin.reopenDestination({ handle: context.resume.sinkId, offset: context.startOffset.toString() }) : await this.plugin.createDestination({ path, size: entry.size, mime: entry.mime });
     if (!target.handle || !target.path) throw new Error('Native destination handle is missing');
     const sink = new AndroidWritableSink(target, BigInt(entry.size), entry.mime, this.plugin, path, (file) => { this.historyFile ??= file; });
+    if (context.resume) await sink.truncate(context.startOffset);
     if (signal?.aborted) {
       await sink.abort({ preserveCheckpoint: false });
       throwIfAborted(signal);

@@ -10,6 +10,16 @@ describe('client signaling utilities', () => {
     }
   });
 
+  it('permits insecure WebSockets only for loopback and RFC1918 IPv4 endpoints', () => {
+    for (const host of ['localhost', '127.0.0.1', '[::1]', '10.0.0.8', '172.16.4.2', '172.31.255.254', '192.168.1.9']) {
+      expect(validateEndpoint(`ws://${host}:8787/ws`)).toContain(`ws://${host}:8787/ws`);
+    }
+    for (const endpoint of ['ws://signal.example/ws', 'ws://8.8.8.8/ws', 'ws://172.32.0.1/ws', 'ws://192.169.1.1/ws', 'ws://10.999.0.1/ws']) {
+      expect(() => validateEndpoint(endpoint)).toThrow();
+    }
+    expect(validateEndpoint('wss://signal.example/ws')).toBe('wss://signal.example/ws');
+  });
+
   it('keeps in-memory trust tokens scoped to the exact signaling endpoint', async () => {
     const store = new MemoryTrustedPeerStore();
     const token = 'a'.repeat(43);

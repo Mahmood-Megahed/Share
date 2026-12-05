@@ -35,6 +35,11 @@ export class AndroidTransferServiceAdapter {
     });
   }
 
+  async complete(fileCount: number, name: string): Promise<void> {
+    if (this.active) await this.plugin.complete({ fileCount, name });
+    if (this.listener) await this.listener.remove();
+    this.listener = undefined; this.cancelTransfer = undefined; this.active = false;
+  }
   async stop(): Promise<void> {
     if (this.listener) await this.listener.remove();
     this.listener = undefined;

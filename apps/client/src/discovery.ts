@@ -13,10 +13,10 @@ export async function discoverLan(signal: AbortSignal, excludeUrls: string[] = [
   const fallback = new Promise<{ urls: string[] }>((resolve) => {
     abort = () => { void LanternDiscovery.cancel().catch(() => undefined); resolve({ urls: [] }); };
     signal.addEventListener('abort', abort, { once: true });
-    timer = setTimeout(abort, 1900);
+    timer = setTimeout(abort, 3100);
   });
   try {
-    const result = await Promise.race([LanternDiscovery.scan({ timeoutMs: 1800, excludeUrls }), fallback]);
+    const result = await Promise.race([LanternDiscovery.scan({ timeoutMs: 3000, excludeUrls }), fallback]);
     if (signal.aborted) return undefined;
     for (const value of result.urls) {
       try { const url = validateServerUrl(value); if (connectionRoute(url) === 'lan') return url; } catch { /* Ignore unusable advertisements. */ }

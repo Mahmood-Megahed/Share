@@ -2,6 +2,7 @@ package com.lantern.app
 
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -80,7 +81,7 @@ class LanternLocalHostPlugin : Plugin() {
         }
         registration = listener
         val service = NsdServiceInfo().apply {
-            serviceName = "Lantern Android"
+            serviceName = "LanShare Android"
             serviceType = "_lantern._tcp."
             setPort(port)
             setAttribute("path", "/ws")
@@ -96,8 +97,12 @@ class LanternLocalHostPlugin : Plugin() {
     private fun lanAddress(): String? = runCatching {
         val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
         Collections.list(interfaces)
-            .filter { it.isUp && !it.isLoopback }
-            .sortedBy { if (it.name.startsWith("wlan") || it.name.startsWith("ap")) 0 else 1 }
+            .filter { network ->
+                val name = network.name.orEmpty()
+                network.isUp && !network.isLoopback &&
+                    listOf("rmnet", "ccmni", "pdp", "tun", "ppp", "lo").none { name.startsWith(it, true) } &&
+                    listOf("wlan", "swlan", "ap", "softap", "wifi", "p2p").any { name.startsWith(it, true) }
+            }
             .flatMap { Collections.list(it.inetAddresses) }
             .filterIsInstance<Inet4Address>()
             .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress && it.isSiteLocalAddress }
@@ -106,6 +111,7 @@ class LanternLocalHostPlugin : Plugin() {
 
     private fun status(): JSObject {
         val result = JSObject().put("running", server != null)
+        result.put("addresses", JSArray(listOfNotNull(lanAddress())))
         server?.let {
             result.put("url", "ws://127.0.0.1:${it.port}/ws")
             result.put("port", it.port)

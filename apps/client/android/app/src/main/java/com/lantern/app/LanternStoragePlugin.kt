@@ -1,11 +1,13 @@
 package com.lantern.app
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.os.StatFs
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -22,6 +24,8 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.File
+import java.io.RandomAccessFile
+import org.json.JSONObject
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -90,14 +94,17 @@ class LanternStoragePlugin : Plugin() {
         val digest: MessageDigest = MessageDigest.getInstance("SHA-256")
         var written = 0L
         var closed = false
+        var committed = false
     }
 
     override fun handleOnDestroy() {
-        sources.values.forEach { runCatching { it.close() } }
-        destinations.values.forEach { runCatching { deleteDestination(it) } }
-        sources.clear()
-        destinations.clear()
-        io.shutdownNow()
+        io.execute {
+            sources.values.forEach { runCatching { it.close() } }
+            destinations.values.forEach { runCatching { deleteDestination(it) } }
+            sources.clear()
+            destinations.clear()
+        }
+        io.shutdown()
         super.handleOnDestroy()
     }
 
@@ -236,6 +243,8 @@ class LanternStoragePlugin : Plugin() {
                 for (index in 0 until uris.length()) {
                     val uri = Uri.parse(uris.optString(index))
                     if (uri.scheme != "content" && uri.scheme != "file") throw IllegalArgumentException("Unsupported shared file URI")
+                    context.contentResolver.openInputStream(uri)?.use { it.read() }
+                        ?: throw IllegalStateException("Shared file is no longer readable")
                     val item = metadata(uri)
                     if (item.size < 0 || item.size > MAX_FILE_SIZE) throw IllegalArgumentException("Shared file has an unsupported size")
                     val handle = UUID.randomUUID().toString()
@@ -264,7 +273,7 @@ class LanternStoragePlugin : Plugin() {
         val mime = call.getString("mime")?.take(128)?.ifBlank { "application/octet-stream" } ?: "application/octet-stream"
         if (openFileViewer(uri, mime)) call.resolve()
         else {
-            Toast.makeText(context, "No app can open this file", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "No app can open this file / لا يوجد تطبيق لفتح هذا الملف", Toast.LENGTH_SHORT).show()
             call.resolve(JSObject().put("opened", false))
         }
     }
@@ -273,16 +282,16 @@ class LanternStoragePlugin : Plugin() {
     fun showInDownloads(call: PluginCall) {
         val fileUri = parseReadableUri(call.getString("uri")) ?: return call.reject("Invalid file URI")
         try {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra(
                 DocumentsContract.EXTRA_INITIAL_URI,
-                DocumentsContract.buildTreeDocumentUri("com.android.externalstorage.documents", "primary:Download/Lantern"),
+                DocumentsContract.buildTreeDocumentUri("com.android.externalstorage.documents", "primary:Download/LanShare"),
             )
             startActivityForResult(call, intent, "downloadsPicker")
         } catch (_: Exception) {
             val mime = context.contentResolver.getType(fileUri) ?: "application/octet-stream"
             if (openFileViewer(fileUri, mime)) call.resolve(JSObject().put("opened", true))
             else {
-                Toast.makeText(context, "No file viewer is available", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "No file viewer is available / لا يوجد تطبيق لعرض الملفات", Toast.LENGTH_SHORT).show()
                 call.resolve(JSObject().put("opened", false))
             }
         }
@@ -301,24 +310,77 @@ class LanternStoragePlugin : Plugin() {
             activity.startActivity(Intent.createChooser(view, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
             true
         }
-    } catch (_: Exception) { false }
+    } catch (_: ActivityNotFoundException) { false } catch (_: SecurityException) { false }
 
     private fun parseReadableUri(value: String?): Uri? = value?.let(Uri::parse)
         ?.takeIf { it.scheme == "content" || it.scheme == "file" }
 
+    override fun load() {
+        io.execute { runCatching { pruneStaging() } }
+    }
+
+    private fun stagingRoot(): File {
+        val root = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, ".lanshare-staging")
+        if (!root.mkdirs() && !root.isDirectory) throw IllegalStateException("Could not open staging directory")
+        return root
+    }
+
+    private fun stagingFile(handle: String, extension: String): File {
+        if (!handle.matches(Regex("[0-9a-f-]{36}"))) throw IllegalArgumentException("Invalid staging handle")
+        return File(stagingRoot(), "$handle.$extension")
+    }
+
+    private fun stagingMetadata(handle: String): JSONObject {
+        val metadata = JSONObject(stagingFile(handle, "json").readText())
+        if (metadata.getLong("expiresAt") <= System.currentTimeMillis()) throw IllegalStateException("Checkpoint expired")
+        return metadata
+    }
+
+    private fun saveStaging(handle: String, metadata: JSONObject) {
+        val target = stagingFile(handle, "json")
+        val temporary = stagingFile(handle, "new")
+        FileOutputStream(temporary).use { output -> output.write(metadata.toString().toByteArray(Charsets.UTF_8)); output.fd.sync() }
+        if (!temporary.renameTo(target)) throw IllegalStateException("Could not save checkpoint metadata")
+    }
+
+    private fun pruneStaging() {
+        val now = System.currentTimeMillis()
+        stagingRoot().listFiles()?.filter { it.extension == "json" }?.forEach { file ->
+            val expired = runCatching { JSONObject(file.readText()).getLong("expiresAt") <= now }.getOrDefault(true)
+            if (expired) {
+                stagingFile(file.nameWithoutExtension, "part").delete()
+                file.delete()
+            }
+        }
+    }
+
     @PluginMethod
-    fun createDestination(call: PluginCall) {
-        val requested = call.getString("path") ?: return call.reject("Missing destination path")
-        val size = call.getString("size")?.toLongOrNull() ?: return call.reject("Invalid destination size")
-        val mime = call.getString("mime")?.take(128) ?: "application/octet-stream"
-        if (size < 0 || size > MAX_FILE_SIZE || !safeRelativePath(requested)) return call.reject("Invalid destination metadata")
+    fun getAvailableStorageBytes(call: PluginCall) {
         io.execute {
             try {
-                val created = createPending(requested, size, mime)
+                pruneStaging()
+                val directory = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Environment.getExternalStorageDirectory()
+                    else context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+                call.resolve(JSObject().put("bytes", StatFs(directory.absolutePath).availableBytes.toString()))
+            } catch (error: Exception) { call.reject("Could not query free storage", error) }
+        }
+    }
+
+    @PluginMethod
+    fun createDestination(call: PluginCall) {
+        val path = call.getString("path") ?: return call.reject("Missing destination path")
+        val size = call.getString("size")?.toLongOrNull() ?: return call.reject("Invalid destination size")
+        val mime = call.getString("mime")?.take(128) ?: "application/octet-stream"
+        if (size < 0 || size > MAX_FILE_SIZE || !safeRelativePath(path)) return call.reject("Invalid destination metadata")
+        io.execute {
+            try {
                 val handle = UUID.randomUUID().toString()
-                destinations[handle] = created
-                call.resolve(JSObject().put("handle", handle).put("path", created.path))
-            } catch (error: Exception) { call.reject("Could not prepare Downloads destination", error) }
+                val metadata = JSONObject().put("path", path).put("size", size).put("mime", mime)
+                    .put("expiresAt", System.currentTimeMillis() + 20 * 60 * 1000L)
+                RandomAccessFile(stagingFile(handle, "part"), "rw").use { it.fd.sync() }
+                saveStaging(handle, metadata)
+                call.resolve(JSObject().put("handle", handle).put("path", path))
+            } catch (error: Exception) { call.reject("Could not prepare staging destination", error) }
         }
     }
 
@@ -329,20 +391,80 @@ class LanternStoragePlugin : Plugin() {
         val encoded = call.getString("data") ?: return call.reject("Missing destination chunk")
         io.execute {
             try {
+                val metadata = stagingMetadata(handle)
                 val bytes = Base64.decode(encoded, Base64.NO_WRAP)
-                if (bytes.isEmpty() || bytes.size > MAX_CHUNK_BYTES) throw IllegalArgumentException("Destination chunk exceeds limit")
-                val target = destinations[handle] ?: throw IllegalStateException("Destination handle expired")
-                synchronized(target) {
-                    if (target.closed || offset != target.written || target.written + bytes.size > target.expectedSize) throw IllegalArgumentException("Invalid destination write range")
-                    target.output.write(bytes)
-                    target.digest.update(bytes)
-                    target.written += bytes.size
+                if (bytes.isEmpty() || bytes.size > MAX_CHUNK_BYTES || offset < 0 || offset + bytes.size > metadata.getLong("size")) throw IllegalArgumentException("Invalid destination write range")
+                RandomAccessFile(stagingFile(handle, "part"), "rw").use { file ->
+                    if (file.length() != offset) throw IllegalArgumentException("Nonsequential destination write")
+                    file.seek(offset); file.write(bytes); file.fd.sync()
                 }
                 call.resolve()
-            } catch (error: Exception) {
-                destinations.remove(handle)?.let { runCatching { deleteDestination(it) } }
-                call.reject("Could not write destination chunk", error)
-            }
+            } catch (error: Exception) { call.reject("Could not write destination chunk", error) }
+        }
+    }
+
+    @PluginMethod
+    fun checkpointDestination(call: PluginCall) {
+        val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
+        io.execute {
+            try {
+                val metadata = stagingMetadata(handle).put("expiresAt", System.currentTimeMillis() + 20 * 60 * 1000L)
+                saveStaging(handle, metadata)
+                call.resolve(JSObject().put("offset", stagingFile(handle, "part").length().toString()))
+            } catch (error: Exception) { call.reject("Could not checkpoint destination", error) }
+        }
+    }
+
+    @PluginMethod
+    fun readDestination(call: PluginCall) {
+        val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
+        val offset = call.getString("offset")?.toLongOrNull() ?: return call.reject("Invalid destination offset")
+        val length = call.getInt("length") ?: return call.reject("Missing read length")
+        if (offset < 0 || length < 1 || length > MAX_CHUNK_BYTES) return call.reject("Invalid destination read")
+        io.execute {
+            try {
+                stagingMetadata(handle)
+                val bytes = ByteArray(length)
+                RandomAccessFile(stagingFile(handle, "part"), "r").use { file -> file.seek(offset); file.readFully(bytes) }
+                call.resolve(JSObject().put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)))
+            } catch (error: Exception) { call.reject("Could not read checkpoint prefix", error) }
+        }
+    }
+
+    @PluginMethod
+    fun reopenDestination(call: PluginCall) {
+        val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
+        val offset = call.getString("offset")?.toLongOrNull() ?: return call.reject("Invalid destination offset")
+        io.execute {
+            try {
+                val metadata = stagingMetadata(handle)
+                RandomAccessFile(stagingFile(handle, "part"), "rw").use { file ->
+                    if (offset < 0 || offset > file.length() || offset > metadata.getLong("size")) throw IllegalArgumentException("Invalid checkpoint offset")
+                    file.setLength(offset); file.fd.sync()
+                }
+                call.resolve(JSObject().put("handle", handle).put("path", metadata.getString("path")))
+            } catch (error: Exception) { call.reject("Could not reopen checkpoint", error) }
+        }
+    }
+
+    private fun hashInput(input: InputStream): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(65536)
+        while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
+        return digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+    }
+
+    @PluginMethod
+    fun verifyDestination(call: PluginCall) {
+        val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
+        io.execute {
+            try {
+                val metadata = stagingMetadata(handle)
+                val uri = Uri.parse(metadata.getString("publishedUri"))
+                val verified = context.contentResolver.openInputStream(uri)?.use { hashInput(it) == call.getString("sha256") } == true &&
+                    metadata.getLong("size").toString() == call.getString("size")
+                call.resolve(JSObject().put("verified", verified))
+            } catch (_: Exception) { call.resolve(JSObject().put("verified", false)) }
         }
     }
 
@@ -352,34 +474,31 @@ class LanternStoragePlugin : Plugin() {
         val size = call.getString("size")?.toLongOrNull() ?: return call.reject("Invalid commit size")
         val expectedHash = call.getString("sha256") ?: return call.reject("Missing commit hash")
         io.execute {
-            val target = destinations[handle]
+            var pending: DestinationHandle? = null
             try {
-                if (target == null) throw IllegalStateException("Destination handle expired")
-                synchronized(target) {
-                    if (target.closed || size != target.expectedSize || target.written != size) throw IllegalArgumentException("Destination size mismatch")
-                    val actualHash = target.digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-                    if (!expectedHash.matches(Regex("[0-9a-f]{64}")) || actualHash != expectedHash) throw SecurityException("SHA-256 verification failed")
-                    target.output.flush()
-                    target.output.close()
-                    target.closed = true
-                    if (target.uri != null) {
-                        val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                        if (context.contentResolver.update(target.uri, values, null, null) != 1) throw IllegalStateException("MediaStore could not publish the verified file")
-                    } else {
-                        val temporary = target.temporaryFile ?: throw IllegalStateException("Pending file is missing")
-                        val finalFile = target.file ?: throw IllegalStateException("Final file is missing")
-                        if (!temporary.renameTo(finalFile)) throw IllegalStateException("Could not publish verified file")
-                    }
+                val metadata = stagingMetadata(handle)
+                val staged = stagingFile(handle, "part")
+                if (size != metadata.getLong("size") || staged.length() != size || staged.inputStream().use { hashInput(it) } != expectedHash) throw SecurityException("SHA-256 verification failed")
+                val target = createPending(metadata.getString("path"), size, metadata.getString("mime"))
+                pending = target
+                staged.inputStream().use { input -> input.copyTo(target.output, 65536) }
+                target.output.flush(); target.output.close(); target.closed = true
+                if (target.uri != null) {
+                    val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    if (context.contentResolver.update(target.uri, values, null, null) != 1) throw IllegalStateException("Could not publish verified file")
+                } else {
+                    val temporary = target.temporaryFile ?: throw IllegalStateException("Pending file missing")
+                    val finalFile = target.file ?: throw IllegalStateException("Final file missing")
+                    if (!temporary.renameTo(finalFile)) throw IllegalStateException("Could not publish verified file")
                 }
-                destinations.remove(handle, target)
-                val path = target.path
+                target.committed = true
                 val uri = target.uri ?: target.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) }
-                call.resolve(JSObject().put("path", path).put("uri", uri?.toString()).put("size", size.toString()).put("sha256", expectedHash))
+                metadata.put("publishedUri", uri?.toString()).put("expiresAt", System.currentTimeMillis() + 20 * 60 * 1000L)
+                saveStaging(handle, metadata)
+                staged.delete()
+                call.resolve(JSObject().put("path", target.path).put("uri", uri?.toString()).put("size", size.toString()).put("sha256", expectedHash))
             } catch (error: Exception) {
-                if (target != null) {
-                    destinations.remove(handle, target)
-                    runCatching { deleteDestination(target) }
-                }
+                pending?.let { runCatching { deleteDestination(it) } }
                 call.reject("Could not commit verified destination", error)
             }
         }
@@ -387,13 +506,20 @@ class LanternStoragePlugin : Plugin() {
 
     @PluginMethod
     fun abortDestination(call: PluginCall) {
-        val handle = call.getString("handle")
-        if (handle != null) destinations.remove(handle)?.let { runCatching { deleteDestination(it) } }
-        call.resolve()
+        val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
+        io.execute {
+            try {
+                for (extension in listOf("part", "json", "new")) {
+                    val file = stagingFile(handle, extension)
+                    if (file.exists() && !file.delete()) throw IllegalStateException("Could not delete staging file")
+                }
+                call.resolve()
+            } catch (error: Exception) { call.reject("Could not remove pending destination", error) }
+        }
     }
 
     private fun createPending(path: String, size: Long, mime: String): DestinationHandle {
-        val normalized = path.split('/').joinToString("/") { safeSegment(it) }
+        val normalized = sanitizedPath(path)
         val parts = normalized.split('/')
         val requestedName = parts.last()
         val parent = parts.dropLast(1).joinToString("/")
@@ -401,7 +527,7 @@ class LanternStoragePlugin : Plugin() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
                 val relative = buildString {
-                    append(Environment.DIRECTORY_DOWNLOADS).append("/Lantern/")
+                    append(Environment.DIRECTORY_DOWNLOADS).append("/LanShare/")
                     if (parent.isNotEmpty()) append(parent).append('/')
                 }
                 val uniqueName = uniqueMediaStoreName(collection, relative, requestedName)
@@ -414,7 +540,7 @@ class LanternStoragePlugin : Plugin() {
                 val uri = context.contentResolver.insert(collection, values) ?: throw IllegalStateException("MediaStore refused the pending download")
                 try {
                     val output = context.contentResolver.openOutputStream(uri, "w") ?: throw IllegalStateException("Could not open pending download")
-                    val finalPath = "Downloads/Lantern/" + (if (parent.isEmpty()) "" else "$parent/") + uniqueName
+                    val finalPath = "Downloads/LanShare/" + (if (parent.isEmpty()) "" else "$parent/") + uniqueName
                     return DestinationHandle(uri, null, null, output, size, finalPath)
                 } catch (error: Exception) {
                     context.contentResolver.delete(uri, null, null)
@@ -422,15 +548,18 @@ class LanternStoragePlugin : Plugin() {
                 }
             }
 
-            val root = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "Lantern")
+            val root = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "LanShare")
             val directory = if (parent.isEmpty()) root else File(root, parent)
             if (!directory.mkdirs() && !directory.isDirectory) throw IllegalStateException("Could not create app-scoped download directory")
             val uniqueName = uniqueFileName(directory, requestedName)
             val finalFile = File(directory, uniqueName)
             val temporary = File(directory, ".${UUID.randomUUID()}.pending")
-            val output = FileOutputStream(temporary)
+            val output = try { FileOutputStream(temporary) } catch (error: Exception) {
+                temporary.delete()
+                throw error
+            }
             val relative = if (parent.isEmpty()) uniqueName else "$parent/$uniqueName"
-            return DestinationHandle(null, finalFile, temporary, output, size, "App files/Downloads/Lantern/$relative")
+            return DestinationHandle(null, finalFile, temporary, output, size, "App files/Downloads/LanShare/$relative")
         }
     }
 
@@ -453,7 +582,7 @@ class LanternStoragePlugin : Plugin() {
     private fun uniqueFileName(directory: File, requested: String): String {
         var candidate = requested
         var index = 1
-        while (File(directory, candidate).exists()) {
+        while (File(directory, candidate).exists() || destinations.values.any { it.file == File(directory, candidate) }) {
             candidate = duplicateName(requested, index++)
             if (index > MAX_COLLISIONS) throw IllegalStateException("Could not reserve a unique destination name")
         }
@@ -462,20 +591,23 @@ class LanternStoragePlugin : Plugin() {
 
     private fun duplicateName(name: String, index: Int): String {
         val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
-        return name.substring(0, dot) + " ($index)" + name.substring(dot)
+        val extension = name.substring(dot).take(40)
+        val suffix = " ($index)"
+        var stem = name.substring(0, dot).take(180 - suffix.length - extension.length)
+        while ((stem + suffix + extension).toByteArray(Charsets.UTF_8).size > 180) stem = stem.dropLast(1)
+        return stem + suffix + extension
     }
 
     private fun deleteDestination(target: DestinationHandle) {
         synchronized(target) {
+            if (target.committed) return
             if (!target.closed) {
                 runCatching { target.output.close() }
                 target.closed = true
             }
             target.uri?.let { context.contentResolver.delete(it, null, null) }
-            target.temporaryFile?.delete()
-            if (target.file?.exists() == true && target.path.contains(".pending").not()) {
-                // Only pending files are removed; a published file is removed from the handle map at commit.
-                target.file.delete()
+            target.temporaryFile?.let { file ->
+                if (file.exists() && !file.delete()) throw IllegalStateException("Could not delete pending file")
             }
         }
     }
@@ -504,11 +636,23 @@ class LanternStoragePlugin : Plugin() {
     }
 
     private fun safeSegment(value: String): String {
-        val cleaned = value.trim().map { char -> if (char == '/' || char == '\\' || char.code < 32 || char.code == 127) '_' else char }.joinToString("")
-        return cleaned.take(240).ifEmpty { "file" }.let { if (it == "." || it == "..") "_" else it }
+        val cleaned = value.filterNot { Character.isISOControl(it) }.map { char ->
+            if (char in "/\\<>:\"|?*" || char.code in 0x202a..0x202e || char.code in 0x2066..0x2069) '_' else char
+        }.joinToString("").trim().trimEnd('.', ' ')
+        val reserved = cleaned.substringBefore('.').uppercase(Locale.ROOT).matches(Regex("CON|PRN|AUX|NUL|CLOCK\\$|CONIN\\$|CONOUT\\$|COM[1-9¹²³]|LPT[1-9¹²³]"))
+        val base = cleaned.ifEmpty { "file" }.let { if (reserved || it == "." || it == "..") "_$it" else it }
+        if (base == value && base.length <= 180 && base.toByteArray(Charsets.UTF_8).size <= 180) return base
+        val suffix = "-" + MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
+        var bounded = base.take(180 - suffix.length)
+        while (bounded.toByteArray(Charsets.UTF_8).size > 180 - suffix.length) bounded = bounded.dropLast(1)
+        return bounded + suffix
     }
 
-    private fun safeRelativePath(value: String): Boolean = value.isNotBlank() && value.split('/').all { it.isNotBlank() && it != "." && it != ".." && it.length <= 240 && it.none { char -> char == '\\' || char.code < 32 } }
+    private fun sanitizedPath(value: String): String = value.replace('\\', '/').replace(Regex("^[A-Za-z]:"), "")
+        .split('/').filter { it.isNotBlank() && it != "." && it != ".." }.joinToString("/") { safeSegment(it) }
+
+    private fun safeRelativePath(value: String): Boolean = value.isNotBlank() && value.length <= 4096 &&
+        value.split('/').size <= MAX_DEPTH && sanitizedPath(value).isNotBlank()
 
     companion object {
         private const val MAX_CHUNK_BYTES = 262_144

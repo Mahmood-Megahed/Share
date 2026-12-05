@@ -34,6 +34,11 @@ function nativeBridge(pending: SharedFileBatch[] = []) {
   let onBack: (() => void) | undefined;
   const listener = { remove: vi.fn(async () => {}) };
   const storage: AndroidStoragePlugin = {
+    getAvailableStorageBytes: vi.fn(async () => ({ bytes: '1000000000' })),
+    checkpointDestination: vi.fn(async () => ({ offset: '0' })),
+    readDestination: vi.fn(async () => ({ data: '' })),
+    reopenDestination: vi.fn(async () => ({ handle: 'sink-1', path: 'file' })),
+    verifyDestination: vi.fn(async () => ({ verified: true })),
     pickFiles: vi.fn(async () => ({ cancelled: true, entries: [] })),
     pickFolder: vi.fn(async () => ({ cancelled: true, entries: [] })),
     registerSharedFiles: vi.fn(async () => ({ entries: [{ kind: 'file' as const, handle: 'source-1', path: 'photo.jpg', size: '5', mime: 'image/jpeg' }] })),
@@ -68,7 +73,7 @@ describe('Android native client flows', () => {
     const model = runtime();
     render(<App runtime={model} androidBridge={native.bridge} />);
     expect(await screen.findByRole('dialog', { name: 'Send to a device' })).toBeTruthy();
-    expect(screen.getByText('5 B')).toBeTruthy();
+    expect(screen.getAllByText('5 B')).toHaveLength(2);
     expect(native.storage.pickFiles).not.toHaveBeenCalled();
     expect(native.storage.registerSharedFiles).toHaveBeenCalledWith({ uris: ['content://provider/photo.jpg'] });
     expect(native.share.acknowledgeSharedFileBatch).toHaveBeenCalledWith({ id: 'share-1' });

@@ -52,6 +52,7 @@ export const DeviceProfileSchema = z.strictObject({
 
 export const DeviceSchema = DeviceProfileSchema.extend({
   id: UuidSchema,
+  trusted: z.boolean().optional(),
 });
 
 export const IceCandidateSchema = z.strictObject({

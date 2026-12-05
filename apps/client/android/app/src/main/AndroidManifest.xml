@@ -35,6 +35,7 @@
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
 
@@ -42,6 +43,17 @@
             android:name=".LanternTransferService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name=".LanShareQuickTileService"
+            android:label="LanShare"
+            android:icon="@drawable/ic_qs_lanshare"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <provider
             android:name="androidx.core.content.FileProvider"

@@ -81,15 +81,20 @@ describe('discovery address isolation', () => {
     expect(discoveryRoom('224.0.0.1', undefined, config())).toBeUndefined();
   });
 
-  it('groups local addresses only within the configured subnet', () => {
+  it('places loopback and RFC1918 clients in the shared LAN discovery room', () => {
+    const lan = config({ DISCOVERY_MODE: 'lan' });
+    for (const address of ['127.0.0.1', '::1', '192.168.10.4', '10.20.30.40']) {
+      expect(discoveryRoom(address, undefined, lan)).toBe('lan:local');
+    }
+  });
+
+  it('shares RFC1918 IPv4 discovery while keeping local IPv6 scoped by prefix', () => {
     const defaults = config();
-    const first = discoveryRoom('192.168.1.20', undefined, defaults);
-    expect(first).toBeDefined();
-    expect(discoveryRoom('192.168.1.200', undefined, defaults)).toBe(first);
-    expect(discoveryRoom('192.168.2.20', undefined, defaults)).not.toBe(first);
-    expect(discoveryRoom('::ffff:192.168.1.20', undefined, defaults)).toBe(first);
-    const subnet = config({ DISCOVERY_IPV4_PREFIX: '25' });
-    expect(discoveryRoom('192.168.1.127', undefined, subnet)).not.toBe(discoveryRoom('192.168.1.128', undefined, subnet));
+    expect(discoveryRoom('192.168.1.20', undefined, defaults)).toBe('lan:local');
+    expect(discoveryRoom('192.168.2.20', undefined, defaults)).toBe('lan:local');
+    expect(discoveryRoom('::ffff:192.168.1.20', undefined, defaults)).toBe('lan:local');
+    expect(discoveryRoom('192.168.1.127', undefined, config({ DISCOVERY_IPV4_PREFIX: '25' }))).toBe('lan:local');
+    expect(discoveryRoom('192.168.1.128', undefined, config({ DISCOVERY_IPV4_PREFIX: '25' }))).toBe('lan:local');
     expect(discoveryRoom('fd00:1::1', undefined, defaults)).toBe(discoveryRoom('fd00:1::2', undefined, defaults));
     expect(discoveryRoom('fd00:2::1', undefined, defaults)).not.toBe(discoveryRoom('fd00:1::1', undefined, defaults));
   });

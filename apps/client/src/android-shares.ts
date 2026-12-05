@@ -1,5 +1,6 @@
 import type { AndroidStoragePlugin } from './android-plugins';
 import type { AndroidNativeUiPlugin, AndroidSharePlugin, SharedFileBatch } from './android-native-plugins';
+import { MAX_TEXT_BYTES } from '@lantern/transfer-core';
 import { createNativeSourceTree } from './android-storage';
 
 export interface AndroidClientBridge {
@@ -11,7 +12,8 @@ export interface AndroidClientBridge {
 export function watchForSharedFiles(
   bridge: AndroidClientBridge,
   onSelection: (tree: Awaited<ReturnType<typeof createNativeSourceTree>>) => void,
-  onError: () => void,
+  onError: (reason?: 'text') => void,
+  onText?: (text: string) => void,
 ): () => void {
   const seen = new Set<string>();
   let stopped = false;
@@ -24,6 +26,12 @@ export function watchForSharedFiles(
     pending = pending.then(async () => {
       if (stopped) return;
       try {
+        if (typeof batch.text === 'string') {
+          if (!onText || !batch.text.trim() || new TextEncoder().encode(batch.text).byteLength > MAX_TEXT_BYTES) throw new Error('Invalid shared text');
+          await bridge.share.acknowledgeSharedFileBatch({ id: batch.id });
+          if (!stopped) onText(batch.text);
+          return;
+        }
         const result = await bridge.storage.registerSharedFiles({ uris: batch.files.map((file) => file.uri) });
         const tree = await createNativeSourceTree(result.entries, bridge.storage);
         if (stopped) await tree.close();
@@ -33,7 +41,10 @@ export function watchForSharedFiles(
           else await tree.close();
         }
       } catch {
-        if (!stopped) onError();
+        if (typeof batch.text === 'string') {
+          await bridge.share.acknowledgeSharedFileBatch({ id: batch.id }).catch(() => undefined);
+          if (!stopped) onError('text');
+        } else if (!stopped) onError();
       }
     });
   };
