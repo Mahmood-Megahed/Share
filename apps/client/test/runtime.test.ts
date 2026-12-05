@@ -332,6 +332,12 @@ describe('LAN TCP resume deadlines', () => {
 });
 
 describe('client runtime pairing and trusted auto-accept', () => {
+  it('persists sent text snippets after the sender completes', async () => {
+    const { value } = online(); connectPeer.mockResolvedValue(connected());
+    await value.sendText('sent snippet', device);
+    await vi.waitFor(() => expect(value.getSnapshot().history[0]?.status).toBe('complete'));
+    expect(runtime().getSnapshot().history[0]).toMatchObject({ direction: 'send', kind: 'text', text: 'sent snippet', verified: true });
+  });
   it('clears pairing waiting state immediately on server error', () => {
     const value = runtime();
     value.joinPairCode('0427');
@@ -350,10 +356,12 @@ describe('client runtime pairing and trusted auto-accept', () => {
     expect(value.getSnapshot().pairMessage).toBe('pairUnavailable');
   });
 
-  it('auto-accepts only when enabled and the peer is verified trusted', () => {
-    expect(shouldAutoAcceptTrusted(true, true)).toBe(true);
-    expect(shouldAutoAcceptTrusted(false, true)).toBe(false);
-    expect(shouldAutoAcceptTrusted(undefined, true)).toBe(false);
-    expect(shouldAutoAcceptTrusted(true, false)).toBe(false);
+  it('auto-accepts only saved stable LAN identities when enabled', () => {
+    const saved = [{ deviceId: device.id, name: device.name, type: device.type, os: device.os }];
+    expect(shouldAutoAcceptTrusted(true, device.id, saved, 'lan', 'lan')).toBe(true);
+    expect(shouldAutoAcceptTrusted(false, device.id, saved, 'lan', 'lan')).toBe(false);
+    expect(shouldAutoAcceptTrusted(undefined, device.id, saved, 'lan', 'lan')).toBe(false);
+    expect(shouldAutoAcceptTrusted(true, device.id, [], 'lan', 'lan')).toBe(false);
+    expect(shouldAutoAcceptTrusted(true, device.id, saved, 'cloud', 'lan')).toBe(false);
   });
 });

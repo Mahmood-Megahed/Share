@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { Language } from './preferences';
+import { APP_VERSION } from './updates';
 import { desktopBridge, type DesktopDiagnostics as Diagnostics } from './desktop-bridge';
 import type { ClientSnapshot } from './runtime';
 
@@ -23,13 +25,26 @@ export function DesktopDiagnostics() {
     return () => { mounted = false; };
   }, [desktop, refresh]);
   if (!desktop) return null;
-  return <details className='diagnostics-card'><summary>Desktop Diagnostics / تشخيص سطح المكتب</summary><p dir='ltr'>LanShare v{diagnostics?.version ?? '1.2.1'} · TCP {diagnostics?.port ?? 8787}</p>{diagnostics && !diagnostics.addresses.length && <p>No active LAN IPv4 address / لا يوجد عنوان IPv4 للشبكة المحلية</p>}<ul>{diagnostics?.addresses.map((entry) => <li key={entry.address}><span dir='ltr'>{entry.url}</span> · {entry.reachable ? 'Reachable locally / متاح محلياً' : 'Not reachable locally / غير متاح محلياً'}</li>)}</ul><p>Reachability from other devices is not verified by this local check. / لا يؤكد هذا الفحص المحلي إمكانية الاتصال من الأجهزة الأخرى.</p><p>Copy the command, review it, then run it in PowerShell as Administrator to allow inbound TCP 8787 on Private networks from the local subnet. / انسخ الأمر وراجعه ثم شغّله في PowerShell كمسؤول للسماح بالمنفذ 8787 على الشبكات الخاصة من الشبكة المحلية.</p><div className='diagnostic-actions'><button className='quiet-button' onClick={() => { setStatus(''); setRefresh((value) => value + 1); }}>Check LAN / فحص الشبكة</button><button className='quiet-button' onClick={() => { void desktop.copyFirewallFixCommand().then(() => setStatus('Command copied / تم نسخ الأمر')).catch(() => setStatus('Copy failed / تعذر النسخ')); }}>Copy Firewall Fix Command / نسخ أمر فتح الجدار الناري</button></div><p role='status'>{status}</p></details>;
+  return <details className='diagnostics-card'><summary>Desktop Diagnostics / تشخيص سطح المكتب</summary><p dir='ltr'>LanShare v{diagnostics?.version ?? APP_VERSION} · TCP {diagnostics?.port ?? 8787}</p>{diagnostics && !diagnostics.addresses.length && <p>No active LAN IPv4 address / لا يوجد عنوان IPv4 للشبكة المحلية</p>}<ul>{diagnostics?.addresses.map((entry) => <li key={entry.address}><span dir='ltr'>{entry.url}</span> · {entry.reachable ? 'Reachable locally / متاح محلياً' : 'Not reachable locally / غير متاح محلياً'}</li>)}</ul><p>Reachability from other devices is not verified by this local check. / لا يؤكد هذا الفحص المحلي إمكانية الاتصال من الأجهزة الأخرى.</p><p>Copy the command, review it, then run it in PowerShell as Administrator to allow inbound TCP 8787 on Private networks from the local subnet. / انسخ الأمر وراجعه ثم شغّله في PowerShell كمسؤول للسماح بالمنفذ 8787 على الشبكات الخاصة من الشبكة المحلية.</p><div className='diagnostic-actions'><button className='quiet-button' onClick={() => { setStatus(''); setRefresh((value) => value + 1); }}>Check LAN / فحص الشبكة</button><button className='quiet-button' onClick={() => { void desktop.copyFirewallFixCommand().then(() => setStatus('Command copied / تم نسخ الأمر')).catch(() => setStatus('Copy failed / تعذر النسخ')); }}>Copy Firewall Fix Command / نسخ أمر فتح الجدار الناري</button></div><p role='status'>{status}</p></details>;
 }
 export function DesktopSavedFile({ path }: { path: string }) {
   const [error, setError] = useState(false);
   const desktop = desktopBridge();
   if (!desktop) return null;
   return <><span className='received-file-name' dir='auto'>{path}</span><button className='primary-button' onClick={() => { setError(false); void desktop.showInFolder(path).catch(() => setError(true)); }}>Open Folder / فتح المجلد</button>{error && <p role='alert'>Could not open folder / تعذر فتح المجلد</p>}</>;
+}
+export function AutoAcceptedNotice({ state, language }: { state: ClientSnapshot; language: Language }) {
+  const shown = useRef(new Set<string>());
+  const [message, setMessage] = useState('');
+  const active = state.active;
+  useEffect(() => {
+    if (!active?.autoAccepted || active.direction !== 'receive' || active.state !== 'complete' || !active.verified || shown.current.has(active.id)) return;
+    shown.current.add(active.id);
+    const body = language === 'ar' ? `اكتمل الاستلام من ${active.peer.name}` : `Received from ${active.peer.name}`;
+    setMessage(body); void desktopBridge()?.notifyIncoming(body.slice(0, 300)).catch(() => undefined);
+  }, [active, language]);
+  useEffect(() => { if (!message) return; const timer = setTimeout(() => setMessage(''), 6000); return () => clearTimeout(timer); }, [message]);
+  return message ? <div className='completion-toast' role='status'>{message}</div> : null;
 }
 export function DesktopLifecycle({ state }: { state: ClientSnapshot }) {
   const desktop = desktopBridge();

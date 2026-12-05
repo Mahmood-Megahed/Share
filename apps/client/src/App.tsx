@@ -1,4 +1,6 @@
-import { DesktopLifecycle, DesktopSavedFile, DesktopSettings, DesktopDiagnostics } from './desktop-ui';
+import { DesktopLifecycle, DesktopSavedFile, DesktopSettings, DesktopDiagnostics, AutoAcceptedNotice } from './desktop-ui';
+import { TrustedDeviceSettings } from './trusted-device-settings';
+import { APP_VERSION, UpdateSettings } from './updates';
 import { createGuestDrop, type DropSession } from './guest-drop';
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
@@ -279,11 +281,12 @@ function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; 
     <DiagnosticsCard state={state} runtime={runtime} language={language} copy={copyText} />
     <label className='visibility-toggle'><span><strong>{t.soundEffects}</strong><small>{t.soundHint}</small></span><input type='checkbox' role='switch' aria-label={t.soundEffects} checked={sound} onChange={(event) => { setSound(event.target.checked); saveSoundEffects(event.target.checked); }} /></label>
     <h2 className='settings-subtitle'>{t.trustedDevices}</h2>
-    {!state.trustedPeers.length ? <p className='muted settings-empty'>{t.noTrustedDevices}</p> : <ul className='trusted-list'>{state.trustedPeers.map((item) => <li key={item.token}><span className='device-symbol'><DeviceIcon type={item.peer.type} size={20} /></span><span className='trusted-copy'><strong dir='auto'>{item.peer.name}</strong><small>{item.peer.os}</small></span><button className='quiet-button' onClick={() => runtime.forgetTrusted(item.token)}>{t.revoke}</button></li>)}</ul>}
+    <TrustedDeviceSettings state={state} runtime={runtime} language={language} />
+    {state.trustedPeers.length > 0 && <><h3 className='settings-subtitle'>{language === 'ar' ? 'أسرار الربط المحفوظة' : 'Saved pairings'}</h3><ul className='trusted-list'>{state.trustedPeers.map((item) => <li key={item.token}><span className='device-symbol'><DeviceIcon type={item.peer.type} size={20} /></span><span className='trusted-copy'><strong dir='auto'>{item.peer.name}</strong><small>{item.peer.os}</small></span><button className='quiet-button' onClick={() => runtime.forgetTrusted(item.token)}>{t.revoke}</button></li>)}</ul></>}
     <h2 className='settings-subtitle'>{language === 'ar' ? 'البيانات المنقولة محليًا' : 'Offline transfers'}</h2>
     <p className='muted settings-empty' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
     <button className='quiet-button' onClick={() => runtime.resetLanBytesSaved?.()}>{language === 'ar' ? 'إعادة تعيين العداد' : 'Reset data-saved counter'}</button>
-    <DesktopSettings /><DesktopDiagnostics /><small className='settings-version' dir='ltr'>LanShare v1.2.1</small>
+    <UpdateSettings language={language} /><DesktopSettings /><DesktopDiagnostics /><small className='settings-version' dir='ltr'>LanShare v{APP_VERSION}</small>
   </Sheet>;
 }
 function HistorySection({ history, runtime, t, language, adapter, android, busy, onForward }: { history: readonly TransferHistoryEntry[]; runtime: ClientModel; t: Text; language: Language; adapter?: PlatformAdapter | undefined; android: boolean; busy: boolean; onForward: (entry: TransferHistoryEntry) => Promise<void> }) {
@@ -301,7 +304,11 @@ function HistorySection({ history, runtime, t, language, adapter, android, busy,
       <div className='history-top'><span className={'status-badge status-' + entry.status}>{statusText[entry.status]}</span><time dateTime={new Date(entry.timestamp).toISOString()}>{new Intl.DateTimeFormat(language === 'ar' ? 'ar' : 'en', { dateStyle: 'medium', timeStyle: 'short' }).format(entry.timestamp)}</time></div>
       <strong className='history-name' dir='auto'>{entry.kind === 'text' ? t.textDrop : entry.primaryName || entry.peerName}</strong>
       <p className='history-meta'><bdi>{entry.direction === 'send' ? t.sent : t.received}</bdi> · <bdi>{entry.peerName}</bdi> · {entry.fileCount} {t.transferCount} · {entry.folderCount} {t.folderCount} · <bdi dir='ltr'>{formatBytes(BigInt(entry.totalBytes))}</bdi></p>
-      {entry.kind === 'text' && entry.status === 'complete' && entry.text !== undefined && <TextCard text={entry.text} t={t} />}
+      <p className='history-meta'><bdi dir='ltr'>{entry.transport ?? '—'}</bdi> · {formatSpeed(entry.averageSpeed ?? Number.NaN, language)}</p>
+      {!!entry.files?.length && <ul className='file-preview'>{entry.files.map((file, index) => <li key={`${index}:${file.path}`}><bdi>{file.path}</bdi><small dir='ltr'>{formatBytes(BigInt(file.size))}</small></li>)}</ul>}
+      {entry.savedPaths?.map((path) => <div className='history-actions' key={path}>{path.startsWith('content://') ? <span className='muted' dir='ltr'>{path}</span> : <DesktopSavedFile path={path} />}</div>)}
+      {entry.kind === 'text' && entry.direction === 'send' && entry.text !== undefined && <div className='text-drop-card'><p dir='auto'>{entry.text}</p></div>}
+      {entry.kind === 'text' && entry.direction === 'receive' && entry.status === 'complete' && entry.text !== undefined && <TextCard text={entry.text} t={t} />}
       {canForwardHistory(entry, android) && <div className='history-actions'><button className='quiet-button' disabled={busy || forwarding} onClick={() => { setForwardError(false); setForwarding(true); void onForward(entry).catch(() => setForwardError(true)).finally(() => setForwarding(false)); }}>{language === 'ar' ? 'إعادة إرسال' : 'Forward'}</button></div>}
       {entry.verified && <span className='verified history-verified'><ShieldCheck size={15} />{t.verifiedBadge}</span>}
       {entry.publishedUri && (adapter?.openFile || adapter?.showInFolder) && <div className='history-actions'>{adapter.openFile && <button className='quiet-button' onClick={() => void adapter.openFile?.(entry)}>{t.openFile}</button>}{adapter.showInFolder && <button className='quiet-button' onClick={() => void adapter.showInFolder?.(entry)}>{t.showInFolder}</button>}</div>}
@@ -515,7 +522,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   }}>{language === 'ar' ? `إرسال إلى ${selectedPeers.length} أجهزة` : `Send to ${selectedPeers.length} devices`}</button></div>}</>;
   const peerPicker = <select className='name-input' title='Ctrl / ⌘ + Enter' aria-label={t.choose} value={selectedPeer} onChange={(event) => setSelectedPeer(event.target.value)}><option value=''>{t.choose}</option>{state.devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select>;
   const incoming = state.incoming;
-  return <><DesktopLifecycle state={state} /><MotionConfig reducedMotion='user'><div className='app-shell'>
+  return <><DesktopLifecycle state={state} /><AutoAcceptedNotice state={state} language={language} /><MotionConfig reducedMotion='user'><div className='app-shell'>
     <header className='site-header'><a className='wordmark' href='/' aria-label='LanShare'><span className='logo-mark'><Radio size={23} /></span>LanShare<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
     <main>
       <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>

@@ -1,3 +1,5 @@
+import { readTrustedDevices, saveTrustedDevices, shouldAutoAcceptTrusted, type TrustedDevice } from './trusted-devices';
+export { shouldAutoAcceptTrusted } from './trusted-devices';
 import { sendLanHttp, receiveLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from './lan-stream';
 import type { ReceivedFile } from './storage';
 import { PeerPresence } from './peer-presence';
@@ -21,11 +23,11 @@ export const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostSta
 
 export type ProblemKey = keyof typeof words.en;
 export type HistoryStatus = 'complete' | 'cancelled' | 'declined' | 'interrupted' | 'partial-failure' | 'failed';
-export interface TransferSummary { kind?: 'text'; text?: string; fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
-export interface TransferView extends TransferSummary { acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
+export interface TransferSummary { files?: { path: string; size: string }[]; kind?: 'text'; text?: string; fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
+export interface TransferView extends TransferSummary { startedAt?: number; finishedAt?: number; autoAccepted?: boolean; savedPaths?: string[]; acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
 export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt: number; }
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
-export interface TransferHistoryEntry extends TransferSummary { id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
+export interface TransferHistoryEntry extends TransferSummary { transport?: 'LAN HTTP' | 'P2P' | 'LAN TCP'; averageSpeed?: number; savedPaths?: string[]; id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
 export interface ClientSnapshot {
   preferLocalTcp?: boolean; lanRelayAvailable?: boolean; lastTransportError?: string | null;
   queue?: readonly QueuedTransfer[];
@@ -34,6 +36,7 @@ export interface ClientSnapshot {
   pairRequest: { requestId: string; from: Device; expiresAt: number } | null;
   pairPending: { requestId: string; expiresAt: number } | null;
   pairMessage: 'pairPending' | 'pairExpired' | 'pairCancelled' | 'pairRejected' | 'pairSuccess' | 'invalidCode' | 'invalidQr' | 'pairUnavailable' | null;
+  trustedDevices?: readonly TrustedDevice[];
   lanBytesSaved?: string; autoAcceptTrusted?: boolean; visibility: 'network' | 'trusted'; trustedPeers: readonly TrustedPeer[]; history: readonly TransferHistoryEntry[];
 }
 export interface ClientModel {
@@ -43,6 +46,7 @@ export interface ClientModel {
   sendText?(text: string, peer: Device): Promise<void>; setAutoAcceptTrusted?(value: boolean): void;
   send(tree: SourceTree, peer: Device): Promise<void>; accept(acceptedFileIndices?: number[]): Promise<void>; decline(): void; cancel(): void; rename(name: string): void; dismiss(): void;
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
+  setDeviceTrusted?(deviceId: string, trusted: boolean): void;
   setPreferLocalTcp?(value: boolean): void;
   setConnectionMode?(value: ConnectionMode): void; rescanLan?(): void; hostOfflineRoom?(): void;
   setVisibility(value: 'network' | 'trusted'): void; setServerUrl(value: string): boolean; forgetTrusted(token: string): void; clearHistory(): void;
@@ -52,7 +56,7 @@ export interface PlatformAdapter {
   showInFolder?(entry: TransferHistoryEntry): void | Promise<void>;
 }
 const terminal = new Set<HistoryStatus>(['complete', 'declined', 'cancelled', 'interrupted', 'partial-failure', 'failed']);
-const HISTORY_LIMIT = 40;
+const HISTORY_LIMIT = 50;
 function profile(): DeviceProfile {
   const ua = navigator.userAgent;
   const os = /Android/u.test(ua) ? 'Android' : /iPhone|iPad/u.test(ua) ? 'iOS' : /Windows/u.test(ua) ? 'Windows' : /Mac/u.test(ua) ? 'macOS' : /Linux/u.test(ua) ? 'Linux' : 'Browser';
@@ -74,8 +78,12 @@ function readJson<T>(key: string, fallback: T): T {
 function readHistory(): TransferHistoryEntry[] {
   const entries = readJson<unknown>('history', []);
   return Array.isArray(entries) ? entries.filter((entry): entry is TransferHistoryEntry =>
-    !!entry && typeof entry.id === 'string' && typeof entry.peerName === 'string' && typeof entry.timestamp === 'number' &&
-    ['send', 'receive'].includes(entry.direction) && terminal.has(entry.status) && typeof entry.totalBytes === 'string'
+    !!entry && typeof entry.id === 'string' && typeof entry.peerName === 'string' && Number.isFinite(entry.timestamp) && Math.abs(entry.timestamp) <= 8.64e15 &&
+    ['send', 'receive'].includes(entry.direction) && terminal.has(entry.status) && typeof entry.totalBytes === 'string' && /^\d{1,30}$/u.test(entry.totalBytes) &&
+    typeof entry.primaryName === 'string' && Number.isSafeInteger(entry.fileCount) && entry.fileCount >= 0 && Number.isSafeInteger(entry.folderCount) && entry.folderCount >= 0 &&
+    (entry.text === undefined || typeof entry.text === 'string') &&
+    (entry.files === undefined || Array.isArray(entry.files) && entry.files.every((file: { path?: unknown; size?: unknown }) => file && typeof file.path === 'string' && typeof file.size === 'string' && /^\d{1,30}$/u.test(file.size))) &&
+    (entry.savedPaths === undefined || Array.isArray(entry.savedPaths) && entry.savedPaths.every((path: unknown) => typeof path === 'string'))
   ).slice(0, HISTORY_LIMIT) : [];
 }
 function readTrustedPeers(): TrustedPeer[] {
@@ -87,16 +95,19 @@ function readTrustedPeers(): TrustedPeer[] {
 }
 export function historyEntryFromTransfer(transfer: TransferView, timestamp = Date.now()): TransferHistoryEntry {
   const status: HistoryStatus = terminal.has(transfer.state as HistoryStatus) ? transfer.state as HistoryStatus : 'failed';
+  const finishedAt = transfer.finishedAt ?? timestamp;
+  const elapsed = transfer.startedAt === undefined ? 0 : (finishedAt - transfer.startedAt) / 1000;
+  const bytes = status === 'complete' ? Number(transfer.totalBytes) : Number(transfer.progress?.bytesTransferred ?? 0n);
   return {
+    transport: transfer.transportKind === 'lan-http' ? 'LAN HTTP' : transfer.transportKind === 'lan-tcp' ? 'LAN TCP' : 'P2P',
+    averageSpeed: elapsed > 0 && Number.isFinite(bytes / elapsed) ? bytes / elapsed : 0,
+    files: transfer.files ?? [], savedPaths: transfer.savedPaths ?? transfer.httpDownloads?.flatMap((file) => file.savedPath ? [file.savedPath] : []) ?? (transfer.publishedUri ? [transfer.publishedUri] : []),
     id: transfer.id, direction: transfer.direction, peerName: transfer.peer.name, primaryName: transfer.primaryName,
     fileCount: transfer.fileCount, folderCount: transfer.folderCount, totalBytes: transfer.totalBytes, status,
-    verified: status === 'complete' && transfer.verified, timestamp,
+    verified: status === 'complete' && transfer.verified, timestamp: finishedAt,
     ...(transfer.kind === 'text' ? { kind: 'text' as const, ...(status === 'complete' && transfer.text !== undefined ? { text: transfer.text } : {}) } : {}),
     ...(transfer.publishedUri ? { publishedUri: transfer.publishedUri, mimeType: transfer.mimeType } : {})
   };
-}
-export function shouldAutoAcceptTrusted(enabled: boolean | undefined, verified: boolean): boolean {
-  return enabled === true && verified;
 }
 
 export class ClientRuntime implements ClientModel {
@@ -104,7 +115,7 @@ export class ClientRuntime implements ClientModel {
     devices: [], status: 'stopped', profile: profile(), serverUrl: '', connectionMode: readConnectionMode(), connectionRoute: null, serverOverride: readServerOverride(), discovering: false, active: null, incoming: null, problem: null,
     pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null,
     lanBytesSaved: readLanSavings().lanBytesSaved,
-    autoAcceptTrusted: readPreference('autoAcceptTrusted') === 'true',
+    trustedDevices: readTrustedDevices(), autoAcceptTrusted: readPreference('autoAcceptTrusted') !== 'false',
     preferLocalTcp: readPreference('preferLocalTcp') === 'true', lanRelayAvailable: false, lastTransportError: null,
     visibility: readPreference('visibility') === 'trusted' ? 'trusted' : 'network', trustedPeers: readTrustedPeers(), history: readHistory()
   };
@@ -130,6 +141,7 @@ export class ClientRuntime implements ClientModel {
   private generation = 0;
   private readonly deviceId = stableDeviceId();
   private sourceTree: SourceTree | undefined;
+  private readonly textSources = new WeakMap<Manifest, string>();
   private resumeDeadline = 0;
   private resumeTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -153,6 +165,8 @@ export class ClientRuntime implements ClientModel {
     const current = this.snapshot.active;
     if (!current) return;
     const next = { ...current, ...update };
+    if (next.state === 'transferring' && next.startedAt === undefined) next.startedAt = Date.now();
+    if (terminal.has(next.state as HistoryStatus) && (next.finishedAt === undefined || !terminal.has(current.state as HistoryStatus))) next.finishedAt = Date.now();
     this.patch({ active: next });
     if (terminal.has(next.state as HistoryStatus) && !next.resumable) queueMicrotask(() => this.queue.kick());
     if (terminal.has(next.state as HistoryStatus) && (!this.historyRecorded.has(next.id) || next.verified)) this.recordHistory(next);
@@ -165,7 +179,7 @@ export class ClientRuntime implements ClientModel {
     const history = [entry, ...this.snapshot.history.filter((item) => item.id !== entry.id)].slice(0, HISTORY_LIMIT);
     // The transport validates LAN-only host ICE candidates, including with cloud signaling.
     this.patch({ history, lanBytesSaved: recordCompletedLanTransfer(transfer) });
-    savePreference('history', JSON.stringify(history.map(({ text: _text, ...entry }) => entry)));
+    savePreference('history', JSON.stringify(history));
   }
   private busy(): boolean { return !!this.snapshot.active && !terminal.has(this.snapshot.active.state as HistoryStatus); }
 
@@ -386,6 +400,17 @@ export class ClientRuntime implements ClientModel {
       this.clearPairSafetyTimer();
   }
   setPreferLocalTcp(value: boolean): void { savePreference('preferLocalTcp', String(value)); this.patch({ preferLocalTcp: value }); }
+  setDeviceTrusted(deviceId: string, trusted: boolean): void {
+    const device = this.snapshot.devices.find((peer) => peer.id === deviceId);
+    if (trusted && !device) return;
+    const devices = (this.snapshot.trustedDevices ?? []).filter((peer) => peer.deviceId !== deviceId);
+    if (trusted && device) devices.unshift({ deviceId, name: device.name, type: device.type, os: device.os });
+    const trustedDevices = devices.slice(0, 100);
+    saveTrustedDevices(trustedDevices); this.patch({ trustedDevices });
+  }
+  private autoAccepts(device: Device): boolean {
+    return this.snapshot.devices.some((peer) => peer.id === device.id) && shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, device.id, this.snapshot.trustedDevices ?? [], this.snapshot.connectionMode, this.snapshot.connectionRoute);
+  }
   setAutoAcceptTrusted(value: boolean): void { savePreference('autoAcceptTrusted', String(value)); this.patch({ autoAcceptTrusted: value }); }
   setVisibility(value: 'network' | 'trusted'): void {
     savePreference('visibility', value);
@@ -468,7 +493,13 @@ export class ClientRuntime implements ClientModel {
       this.patch({ active: { ...this.summary(manifest), id: message.transferId, peer: device, direction: 'receive', state: 'awaiting-consent', transportKind: 'lan-http', progress: null, verified: false }, problem: null });
       const offer: IncomingTransfer = { transferId: message.transferId, manifest, peerIdentity: device.id, resume: false, signal: controller.signal };
       await receiveLanHttp(client, message, manifest, endpoint, controller.signal, async () => {
-        if (shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, device.trusted === true)) { await this.beginNativeService(); return manifest.entries.filter((entry) => entry.kind === 'file').map((file) => file.fileIndex); }
+        if (this.autoAccepts(device)) {
+          await this.beginNativeService();
+          if (!controller.signal.aborted && generation === this.generation && this.autoAccepts(device)) {
+            this.active({ autoAccepted: true });
+            return manifest.entries.filter((entry) => entry.kind === 'file').map((file) => file.fileIndex);
+          }
+        }
         return new Promise<false | number[]>((resolve) => {
           const finish = (accepted: boolean | { acceptedFileIndices: number[] }) => {
             clearTimeout(timer); controller.signal.removeEventListener('abort', cancel);
@@ -497,6 +528,7 @@ export class ClientRuntime implements ClientModel {
     return {
       fileCount: acceptedFileIndices ? files.length : manifest?.fileCount ?? 0, folderCount: entries.filter((entry) => entry.kind === 'directory' && (!acceptedFileIndices || files.some((file) => file.path.startsWith(`${entry.path}/`)))).length,
       ...(manifest && isTextManifest(manifest) ? { kind: 'text' as const } : {}),
+      files: files.flatMap((file) => file.kind === 'file' ? [{ path: file.path, size: file.size }] : []),
       primaryName: (acceptedFileIndices ? files[0] : entries[0])?.path ?? '', totalBytes: (acceptedFileIndices ? files.reduce((sum, entry) => sum + (entry.kind === 'file' ? BigInt(entry.size) : 0n), 0n) : manifest?.totalBytes ?? 0n).toString()
     };
   }
@@ -545,7 +577,7 @@ export class ClientRuntime implements ClientModel {
       },
       engine: {
       journal: this.journal, destination: storage.destination, consentTimeoutMs: 60_000, timeoutMs: 30_000, progressIntervalMs: 150,
-      onIncoming: (incoming) => {
+      onIncoming: async (incoming) => {
         if ((initiator && this.snapshot.active?.direction !== 'receive') || token !== this.generation) return false;
         receiveManifest = incoming.manifest;
         textMode = isTextManifest(incoming.manifest);
@@ -556,12 +588,15 @@ export class ClientRuntime implements ClientModel {
           if (!record || record.peerIdentity !== device.id || record.manifest.hash !== incoming.manifest.hash) return false;
           await storage.prepare(incoming, true, record.acceptedFileIndices); await this.beginNativeService(); return true;
         });
-        const verified = this.snapshot.devices.find((peer) => peer.id === device.id)?.trusted === true;
-        if (shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, verified)) {
-          return storage.prepare(incoming, true).then(async () => {
-            await this.beginNativeService();
-            return !incoming.signal.aborted && token === this.generation && this.snapshot.autoAcceptTrusted === true && this.snapshot.devices.find((peer) => peer.id === device.id)?.trusted === true;
-          }).catch((error: unknown) => { if (token === this.generation) { if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else this.patch({ problem: 'unsupported' }); } return false; });
+        if (this.autoAccepts(device)) {
+          try {
+            await storage.prepare(incoming, true); await this.beginNativeService();
+            if (incoming.signal.aborted || token !== this.generation) return false;
+            if (this.autoAccepts(device)) { this.active({ autoAccepted: true }); return true; }
+          } catch (error: unknown) {
+            if (token === this.generation) { if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else this.patch({ problem: 'unsupported' }); }
+            return false;
+          }
         }
         return new Promise<boolean | { acceptedFileIndices: number[] }>((resolve) => {
           const finish = (accepted: boolean | { acceptedFileIndices: number[] }) => { clearTimeout(timer); incoming.signal.removeEventListener('abort', aborted); if (this.consent === finish) { this.consent = undefined; this.patch({ incoming: null }); } resolve(accepted); };
@@ -628,11 +663,11 @@ export class ClientRuntime implements ClientModel {
     return peer;
   }
   async sendText(text: string, device: Device): Promise<void> {
-    try { await this.send(createTextTree(text), device); }
+    try { const tree = createTextTree(text); this.textSources.set(tree.manifest, text); await this.send(tree, device); }
     catch { this.patch({ problem: 'textLimit' }); }
   }
   sendMany(tree: SourceTree, peers: readonly Device[]): void { this.queue.enqueue(tree, peers); }
-  sendTextMany(text: string, peers: readonly Device[]): void { try { this.sendMany(createTextTree(text), peers); } catch { this.patch({ problem: 'textLimit' }); } }
+  sendTextMany(text: string, peers: readonly Device[]): void { try { const tree = createTextTree(text); this.textSources.set(tree.manifest, text); this.sendMany(tree, peers); } catch { this.patch({ problem: 'textLimit' }); } }
   removeQueued(id: string): void { this.queue.remove(id); }
   clearQueue(): void { this.queue.clear(); }
   async send(tree: SourceTree, device: Device): Promise<void> { this.sendMany(tree, [device]); }
@@ -640,7 +675,8 @@ export class ClientRuntime implements ClientModel {
     if (this.busy() || this.snapshot.active?.resumable || this.snapshot.status !== 'online') { await tree.close(); this.patch({ problem: 'busy' }); return; }
     await this.cleanupBarrier;
     this.journal.setRole('send');
-    const summary = this.summary(tree.manifest);
+    const text = this.textSources.get(tree.manifest);
+    const summary = { ...this.summary(tree.manifest), ...(text !== undefined ? { text } : {}) };
     const id = randomTransferId();
     this.release();
     await this.cleanupBarrier;

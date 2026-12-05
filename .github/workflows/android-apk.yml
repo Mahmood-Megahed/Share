@@ -84,6 +84,7 @@ jobs:
           [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || { echo "Invalid versionName" >&2; exit 1; }
           APK_NAME="LanShare-v${VERSION_NAME}-release.apk"
           cp apps/client/android/app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          sha256sum "$APK_NAME" | tee "$APK_NAME.sha256" SHA256SUMS.txt
           echo "apk_path=$APK_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload release APK
@@ -91,7 +92,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lanshare-release-apk
-          path: ${{ steps.release.outputs.apk_path }}
+          path: |
+            ${{ steps.release.outputs.apk_path }}
+            ${{ steps.release.outputs.apk_path }}.sha256
+            SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Assemble debug APK
@@ -99,12 +103,20 @@ jobs:
         working-directory: apps/client/android
         run: chmod +x gradlew && ./gradlew assembleDebug --no-daemon
 
+      - name: Generate debug SHA-256 checksum
+        if: steps.signing.outputs.has_signing != 'true'
+        working-directory: apps/client/android/app/build/outputs/apk/debug
+        run: sha256sum app-debug.apk | tee app-debug.apk.sha256 SHA256SUMS.txt
+
       - name: Upload debug APK
         if: steps.signing.outputs.has_signing != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: lanshare-debug-apk
-          path: apps/client/android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            apps/client/android/app/build/outputs/apk/debug/app-debug.apk
+            apps/client/android/app/build/outputs/apk/debug/app-debug.apk.sha256
+            apps/client/android/app/build/outputs/apk/debug/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Delete release keystore

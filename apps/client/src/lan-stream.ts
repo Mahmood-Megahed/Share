@@ -210,6 +210,7 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
           signal.throwIfAborted();
           if (receipt.sha256 !== complete.sha256 || receipt.size !== file.size) throw new Error('Native download verification failed');
           published = { uri: receipt.uri, mime: file.mime };
+          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.uri });
         } finally { signal.removeEventListener('abort', cancel); }
       } else downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256 });
       client.confirmLanStream(offer.from, offer.sessionId, offer.transferId, file.fileIndex, complete.sha256);

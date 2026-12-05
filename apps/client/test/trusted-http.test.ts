@@ -1,0 +1,33 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildManifest } from '@lantern/transfer-core';
+import type * as LanStream from '../src/lan-stream';
+import { receiveLanHttp, type LanStreamOffer } from '../src/lan-stream';
+import { ClientRuntime, type ClientSnapshot } from '../src/runtime';
+
+vi.mock('../src/lan-stream', async (original) => ({ ...await original<typeof LanStream>(), receiveLanHttp: vi.fn() }));
+const peer = { id: '12345678-1234-4123-8123-123456789012', name: 'Laptop', type: 'laptop' as const, os: 'Windows', trusted: true };
+const manifest = buildManifest([{ kind: 'file', fileIndex: 0, path: 'file.txt', size: '5', mime: 'text/plain' }]);
+const offer: LanStreamOffer = { version: 1, type: 'lan-stream.offer', from: peer.id, sessionId: '22345678-1234-4123-8123-123456789012', transferId: '32345678-1234-4123-8123-123456789012', token: 'a'.repeat(32), urls: [`http://127.0.0.1:8787/api/lan-stream/${'a'.repeat(32)}`], entries: [...manifest.entries], manifestHash: manifest.hash };
+const runtimes: ClientRuntime[] = [];
+beforeEach(() => { localStorage.clear(); vi.mocked(receiveLanHttp).mockReset(); });
+afterEach(() => { for (const runtime of runtimes.splice(0)) runtime.stop(); vi.restoreAllMocks(); });
+describe('HTTP auto-accept uses the saved LAN identity policy', () => {
+  it.each(['saved', 'unknown', 'cloud-mode', 'cloud-route', 'revoked', 'revoked-during-prepare'] as const)('handles %s without bypassing consent', async (scenario) => {
+    const runtime = new ClientRuntime(); runtimes.push(runtime);
+    Object.assign(runtime, { client: { stop: () => {}, closeSession: () => {} }, endpoint: 'ws://127.0.0.1:8787/ws', snapshot: { ...runtime.getSnapshot(), devices: [peer], connectionMode: scenario === 'cloud-mode' ? 'cloud' : 'auto', connectionRoute: scenario === 'cloud-route' ? 'cloud' : 'lan' } satisfies ClientSnapshot });
+    runtime.setAutoAcceptTrusted(true);
+    if (scenario !== 'unknown') runtime.setDeviceTrusted(peer.id, true);
+    if (scenario === 'revoked') runtime.setDeviceTrusted(peer.id, false);
+    if (scenario === 'revoked-during-prepare') Object.assign(runtime, { beginNativeService: async () => { runtime.setDeviceTrusted(peer.id, false); } });
+    let answer: false | number[] | undefined;
+    vi.mocked(receiveLanHttp).mockImplementation(async (_client, _offer, _manifest, _endpoint, _signal, consent) => { answer = await consent(); });
+    const receiving = (runtime as unknown as { receiveHttp(offer: LanStreamOffer): Promise<void> }).receiveHttp(offer);
+    if (scenario === 'saved') {
+      await receiving; expect(answer).toEqual([0]); expect(runtime.getSnapshot().active?.autoAccepted).toBe(true);
+    } else {
+      await vi.waitFor(() => expect(runtime.getSnapshot().incoming?.peer.id).toBe(peer.id));
+      runtime.decline(); await receiving; expect(answer).toBe(false); expect(runtime.getSnapshot().active?.autoAccepted).not.toBe(true);
+    }
+  });
+});

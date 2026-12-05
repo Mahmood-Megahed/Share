@@ -40,9 +40,22 @@ jobs:
         working-directory: apps/desktop
         run: node verify-package.mjs
 
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem apps/desktop/release/LanShare-v*-win-x64.exe | ForEach-Object {
+            $line = "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+            [System.IO.File]::WriteAllText("$($_.FullName).sha256", "$line`n", [System.Text.UTF8Encoding]::new($false))
+            $line
+          }
+          $lines | Set-Content apps/desktop/release/SHA256SUMS.txt -Encoding utf8NoBOM
+
       - name: Upload Windows EXE
         uses: actions/upload-artifact@v4
         with:
           name: lanshare-windows-exe
-          path: apps/desktop/release/LanShare-v*-win-x64.exe
+          path: |
+            apps/desktop/release/LanShare-v*-win-x64.exe
+            apps/desktop/release/LanShare-v*-win-x64.exe.sha256
+            apps/desktop/release/SHA256SUMS.txt
           if-no-files-found: error

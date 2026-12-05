@@ -27,8 +27,8 @@ export const words = {
     preferLocalTcp: 'Prefer Local TCP on LAN (Skip WebRTC wait)', preferLocalTcpHint: 'Off by default. Use local TCP when the LAN server supports it. Applies to the next connection.', activeTransport: 'Active transport', lanTcpCapability: 'LAN TCP server support', lastTransportError: 'Last transport error', webRtcUnavailable: 'Unavailable — local TCP may still work on LAN',
     stagedItems: 'items staged', removeItem: 'Remove', addMore: 'Add More', clearStaged: 'Clear', diagnostics: 'Connection Diagnostics', localIPs: 'Local LAN IPs', available: 'Available', unavailable: 'Unavailable', copyDiagnostics: 'Copy Diagnostics', copyLanUrl: 'Copy LAN URL', networkHints: 'Open LanShare on both devices on the same Wi-Fi. On Windows, use a Private network and allow TCP 8787 through Windows Firewall. Check router client isolation.', soundEffects: 'Sound effects', soundHint: 'Soft chimes for incoming offers and completed transfers.',
 
-    sendText: 'Send Text', textDrop: 'Text / link', textHint: 'Paste a text snippet or a link. Sent directly over the encrypted connection.', textLimit: 'Enter text up to 64 KiB (65,536 UTF-8 bytes).', copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select and copy the text.', openLink: 'Open link', textSession: 'Text is kept only while this page is open.',
-    autoAcceptTrusted: 'Auto-accept from trusted devices', autoAcceptHint: 'Off by default. Only devices verified with a saved pairing secret can skip approval. Browser files are saved to browser-managed storage.',
+    sendText: 'Send Text', textDrop: 'Text / link', textHint: 'Paste a text snippet or a link. Sent directly over the encrypted connection.', textLimit: 'Enter text up to 64 KiB (65,536 UTF-8 bytes).', copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select and copy the text.', openLink: 'Open link', textSession: 'Text is saved locally in the last 50 history items. Clear history to remove it.',
+    autoAcceptTrusted: 'Auto-accept from trusted devices', autoAcceptHint: 'Saved device IDs on local LAN only; never in Cloud mode. Unknown devices always need approval. Browser files use browser-managed storage.',
     openPhone: 'Open on Phone', phoneHint: 'Scan with your phone camera on the same Wi-Fi to open this room.', lanSecureHint: 'Phone browsers need HTTPS for transfers. Serve this page over trusted HTTPS to transfer files or text.', lanAddress: 'LAN address',
 
     nearby: 'Nearby, instantly.', intro: 'A little closer. A lot faster.', description: 'Send files of any size directly to your nearby devices. No accounts. No cloud. Just yours.',
@@ -60,7 +60,7 @@ export const words = {
     settings: 'Settings & privacy', visibility: 'Discovery visibility', everyone: 'Everyone on this Wi-Fi', trustedOnly: 'Trusted Devices Only',
     serverUrl: 'Signaling server URL', serverUrlHint: 'Optional override. Use ws:// for a local IP or wss:// for cloud. Leave empty for automatic discovery.', saveServerUrl: 'Save server URL', serverUrlSaved: 'Server URL saved. Reconnecting…', invalidServerUrl: 'Enter a valid ws(s) URL ending in /ws.',
     trustedDevices: 'Trusted devices', noTrustedDevices: 'No trusted devices yet. Paired devices are remembered here.',
-    revoke: 'Remove trust', trust: 'Remember device', recentTransfers: 'Recent transfers', clearHistory: 'Clear history',
+    revoke: 'Remove trust', trust: 'Remember device', recentTransfers: 'History', clearHistory: 'Clear history',
     sent: 'Sent', received: 'Received', transferStatus: 'Status', timestamp: 'Time', totalSize: 'Total size', primaryName: 'Name',
     verifiedBadge: 'SHA-256 verified', statusComplete: 'Completed', statusCancelled: 'Cancelled', statusFailed: 'Failed', statusDeclined: 'Declined', statusInterrupted: 'Interrupted',
     noHistory: 'Completed and interrupted transfers will appear here.', openFile: 'Open file', showInFolder: 'Show in folder',
@@ -70,8 +70,8 @@ export const words = {
     preferLocalTcp: 'تفضيل النقل المحلي المباشر (أكثر استقرارًا)', preferLocalTcpHint: 'معطّل افتراضياً. استخدم TCP المحلي إذا دعمه خادم الشبكة. يُطبّق على الاتصال التالي.', activeTransport: 'وسيلة النقل النشطة', lanTcpCapability: 'دعم الخادم للنقل المحلي TCP', lastTransportError: 'آخر خطأ في النقل', webRtcUnavailable: 'غير متاح — قد يعمل TCP المحلي على الشبكة المحلية',
     stagedItems: 'عناصر جاهزة', removeItem: 'إزالة', addMore: 'إضافة المزيد', clearStaged: 'مسح', diagnostics: 'فحص الاتصال', localIPs: 'عناوين الشبكة المحلية', available: 'متاح', unavailable: 'غير متاح', copyDiagnostics: 'نسخ التشخيص', copyLanUrl: 'نسخ عنوان الشبكة', networkHints: 'افتح LanShare على الجهازين على شبكة Wi-Fi نفسها. في Windows اختر شبكة خاصة واسمح بمنفذ TCP 8787 في جدار الحماية. تحقق من تعطيل عزل الأجهزة في الموجّه.', soundEffects: 'المؤثرات الصوتية', soundHint: 'نغمات خفيفة عند وصول طلب واكتمال النقل.',
 
-    sendText: 'إرسال نص', textDrop: 'نص / رابط', textHint: 'الصق نصاً أو رابطاً. يُرسل مباشرة عبر الاتصال المشفّر.', textLimit: 'أدخل نصاً حتى ٦٤ كيلوبايت (٦٥٥٣٦ بايت UTF-8).', copy: 'نسخ', copied: 'تم النسخ', copyFailed: 'تعذّر النسخ. حدّد النص وانسخه يدوياً.', openLink: 'فتح الرابط', textSession: 'يُحتفظ بالنص فقط ما دامت هذه الصفحة مفتوحة.',
-    autoAcceptTrusted: 'القبول التلقائي من الأجهزة الموثوقة', autoAcceptHint: 'معطّل افتراضياً. تتخطى الموافقة فقط الأجهزة المتحقق منها بسرّ ربط محفوظ. تُحفظ ملفات المتصفح في التخزين الذي يديره المتصفح.',
+    sendText: 'إرسال نص', textDrop: 'نص / رابط', textHint: 'الصق نصاً أو رابطاً. يُرسل مباشرة عبر الاتصال المشفّر.', textLimit: 'أدخل نصاً حتى ٦٤ كيلوبايت (٦٥٥٣٦ بايت UTF-8).', copy: 'نسخ', copied: 'تم النسخ', copyFailed: 'تعذّر النسخ. حدّد النص وانسخه يدوياً.', openLink: 'فتح الرابط', textSession: 'يُحفظ النص محليًا ضمن آخر ٥٠ عنصرًا. امسح السجل لإزالته.',
+    autoAcceptTrusted: 'القبول التلقائي من الأجهزة الموثوقة', autoAcceptHint: 'لمعرّفات الأجهزة المحفوظة على الشبكة المحلية فقط، وليس في الوضع السحابي أبدًا. الأجهزة غير المعروفة تتطلب الموافقة دائمًا.',
     openPhone: 'فتح على الهاتف', phoneHint: 'امسح الرمز بكاميرا هاتفك على شبكة Wi-Fi نفسها لفتح هذه الغرفة.', lanSecureHint: 'تتطلب متصفحات الهواتف HTTPS للنقل. شغّل هذه الصفحة عبر HTTPS موثوق لنقل الملفات أو النصوص.', lanAddress: 'عنوان الشبكة المحلية',
 
     nearby: 'قريب منك، في لحظة.', intro: 'مسافة أقل. سرعة أكبر.', description: 'أرسل ملفاتك بأي حجم مباشرة إلى أجهزتك القريبة. بلا حسابات. بلا سحابة. لك وحدك.',
@@ -103,7 +103,7 @@ export const words = {
     settings: 'الإعدادات والخصوصية', visibility: 'إمكانية الظهور', everyone: 'الكل على نفس الشبكة', trustedOnly: 'الأجهزة الموثوقة فقط',
     serverUrl: 'عنوان خادم الإشارة', serverUrlHint: 'عنوان اختياري. استخدم ws:// لعنوان محلي أو wss:// للسحابة. اتركه فارغاً للاكتشاف التلقائي.', saveServerUrl: 'حفظ عنوان الخادم', serverUrlSaved: 'تم حفظ العنوان. جارٍ إعادة الاتصال…', invalidServerUrl: 'أدخل عنوان ws(s) صالحاً ينتهي بـ /ws.',
     trustedDevices: 'الأجهزة الموثوقة', noTrustedDevices: 'لا توجد أجهزة موثوقة بعد. ستظهر الأجهزة المرتبطة هنا.',
-    revoke: 'إلغاء الثقة', trust: 'تذكّر الجهاز', recentTransfers: 'عمليات النقل الأخيرة', clearHistory: 'مسح السجل',
+    revoke: 'إلغاء الثقة', trust: 'تذكّر الجهاز', recentTransfers: 'السجل', clearHistory: 'مسح السجل',
     sent: 'تم الإرسال', received: 'تم الاستلام', transferStatus: 'الحالة', timestamp: 'الوقت', totalSize: 'الحجم الإجمالي', primaryName: 'الاسم',
     verifiedBadge: 'تم التحقق بـ SHA-256', statusComplete: 'اكتمل', statusCancelled: 'أُلغي', statusFailed: 'فشل', statusDeclined: 'مرفوض', statusInterrupted: 'انقطع',
     noHistory: 'ستظهر هنا عمليات النقل المكتملة والمنقطعة.', openFile: 'فتح الملف', showInFolder: 'إظهار في المجلد',

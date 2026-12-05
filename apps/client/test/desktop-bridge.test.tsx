@@ -5,7 +5,7 @@ import type { SignalingClient, ServerMessage } from '@lantern/client-sdk';
 import { buildManifest } from '@lantern/transfer-core';
 import { App } from '../src/App';
 import { desktopBridge, type DesktopBridge } from '../src/desktop-bridge';
-import { DesktopDiagnostics, DesktopSavedFile, DesktopSettings } from '../src/desktop-ui';
+import { AutoAcceptedNotice, DesktopDiagnostics, DesktopSavedFile, DesktopSettings } from '../src/desktop-ui';
 import { receiveLanHttp, type HttpDownload, type LanStreamOffer } from '../src/lan-stream';
 import type { ClientModel, ClientSnapshot } from '../src/runtime';
 
@@ -19,6 +19,17 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
 });
 afterEach(() => { cleanup(); delete window.lanternDesktop; vi.unstubAllGlobals(); });
+it('notifies once only after a trusted receive is complete and verified', async () => {
+  const desktop = bridge(); window.lanternDesktop = desktop;
+  const state = { active: { id: 'one', direction: 'receive', autoAccepted: true, state: 'complete', verified: false, peer: { name: 'Phone' } } } as ClientSnapshot;
+  const view = render(<AutoAcceptedNotice state={state} language='en' />);
+  expect(screen.queryByRole('status')).toBeNull(); expect(desktop.notifyIncoming).not.toHaveBeenCalled();
+  const verified = { ...state, active: { ...state.active, verified: true } } as ClientSnapshot;
+  view.rerender(<AutoAcceptedNotice state={verified} language='en' />);
+  expect(await screen.findByRole('status')).toHaveProperty('textContent', 'Received from Phone');
+  view.rerender(<AutoAcceptedNotice state={{ ...verified, active: { ...verified.active } } as ClientSnapshot} language='en' />);
+  expect(desktop.notifyIncoming).toHaveBeenCalledExactlyOnceWith('Received from Phone');
+});
 it('loads the default desktop folder, chooses a custom folder and opens the saved file location with one click', async () => {
   const desktop = bridge(); window.lanternDesktop = desktop;
   render(<><DesktopSettings /><DesktopSavedFile path={'D:\\Received\\hello.txt'} /></>);
