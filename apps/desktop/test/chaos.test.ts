@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -26,7 +26,7 @@ const servers: Server[] = [];
 const managers: LanStreamManager[] = [];
 const data = Buffer.from(Uint8Array.from({ length: 4 * 1024 * 1024 + 317 }, (_, i) => i * 17 % 251));
 const sha256 = createHash('sha256').update(data).digest('hex');
-async function root() { const path = await mkdtemp(join(tmpdir(), 'lanshare-chaos-')); roots.push(path); return path; }
+async function root() { const path = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-chaos-'))); roots.push(path); return path; }
 async function listen(server: Server) { servers.push(server); await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve)); return (server.address() as AddressInfo).port; }
 afterEach(async () => {
   writers.length = 0;
@@ -145,4 +145,14 @@ it('propagates non-port startup failures without offering a misleading port retr
   let prompts = 0; const diagnostics: Record<string, unknown>[] = [];
   await expect(startWithRecovery(async () => { throw Object.assign(new Error('Access denied'), { code: 'EACCES' }); }, async () => { prompts++; return 'retry'; }, (value) => diagnostics.push(value))).rejects.toThrow('Access denied');
   expect(prompts).toBe(0); expect(diagnostics[0]).toMatchObject({ code: 'EACCES', port: 8787 });
+});
+
+it('publishes through a Downloads junction using its physical directory without escaping it', async () => {
+  const { symlink } = await import('node:fs/promises');
+  const downloads = await root(); const aliases = await root(); const alias = join(aliases, 'Downloads');
+  await symlink(downloads, alias, 'junction');
+  const part = await createDownloadPart(alias, 'CON.txt'); await writeFile(part, 'verified');
+  const saved = await publishDownload(part, alias, 'CON.txt');
+  expect(saved).toBe(join(await realpath(alias), '_CON.txt'));
+  expect(await readFile(join(downloads, '_CON.txt'), 'utf8')).toBe('verified');
 });
