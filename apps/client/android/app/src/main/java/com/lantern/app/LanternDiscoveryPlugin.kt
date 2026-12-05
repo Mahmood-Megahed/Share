@@ -1,6 +1,5 @@
 package com.lantern.app
 
-import android.annotation.TargetApi
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -23,6 +22,7 @@ class LanternDiscoveryPlugin : Plugin() {
     private val nsd get() = context.getSystemService(NsdManager::class.java)
 
     private class Scan(val call: PluginCall) {
+        val excluded = call.getArray("excludeUrls")?.let { array -> (0 until array.length()).map { array.optString(it) }.toSet() } ?: emptySet()
         val urls = linkedSetOf<String>()
         val queue = ArrayDeque<NsdServiceInfo>()
         val seen = mutableSetOf<String>()
@@ -45,7 +45,7 @@ class LanternDiscoveryPlugin : Plugin() {
             scan.timeout?.let { handler.postDelayed(it, (call.getInt("timeoutMs") ?: 1800).coerceIn(250, 1800).toLong()) }
             try {
                 val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
-                scan.lock = wifi.createMulticastLock("LanternDiscovery").apply { setReferenceCounted(false); acquire() }
+                scan.lock = wifi?.createMulticastLock("LanternDiscovery")?.apply { setReferenceCounted(false); acquire() }
                 val listener = object : NsdManager.DiscoveryListener {
                     override fun onDiscoveryStarted(type: String) = Unit
                     override fun onDiscoveryStopped(type: String) = Unit
@@ -62,7 +62,7 @@ class LanternDiscoveryPlugin : Plugin() {
                     }
                 }
                 scan.listener = listener
-                nsd.discoverServices("_lantern._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+                nsd?.discoverServices("_lantern._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
             } catch (_: Exception) { finish(scan) }
         }
     }
@@ -79,13 +79,13 @@ class LanternDiscoveryPlugin : Plugin() {
         scan.resolving = true
         if (Build.VERSION.SDK_INT >= 34) {
             val callback = object : NsdManager.ServiceInfoCallback {
-                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) { handler.post { if (active === scan && !scan.done) { scan.resolving = false; scan.modern = null; resolveNext(scan) } } }
-                override fun onServiceUpdated(info: NsdServiceInfo) { handler.post { if (active === scan && !scan.done) { scan.resolving = false; scan.modern = null; record(scan, info); resolveNext(scan) } } }
-                override fun onServiceLost() { handler.post { if (active === scan && !scan.done) { scan.resolving = false; scan.modern = null; resolveNext(scan) } } }
+                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) { handler.post { if (active === scan && !scan.done && scan.modern === this) { scan.resolving = false; scan.modern = null; resolveNext(scan) } } }
+                override fun onServiceUpdated(info: NsdServiceInfo) { handler.post { if (active === scan && !scan.done && scan.modern === this) { scan.resolving = false; scan.modern?.let { runCatching { nsd?.unregisterServiceInfoCallback(it) } }; scan.modern = null; record(scan, info); resolveNext(scan) } } }
+                override fun onServiceLost() { handler.post { if (active === scan && !scan.done && scan.modern === this) { scan.resolving = false; scan.modern?.let { runCatching { nsd?.unregisterServiceInfoCallback(it) } }; scan.modern = null; resolveNext(scan) } } }
                 override fun onServiceInfoCallbackUnregistered() = Unit
             }
             scan.modern = callback
-            try { nsd.registerServiceInfoCallback(service, context.mainExecutor, callback) } catch (_: Exception) { scan.modern = null; scan.resolving = false; resolveNext(scan) }
+            try { nsd?.registerServiceInfoCallback(service, context.mainExecutor, callback) } catch (_: Exception) { scan.modern = null; scan.resolving = false; resolveNext(scan) }
             return
         }
         val resolver = object : NsdManager.ResolveListener {
@@ -93,7 +93,7 @@ class LanternDiscoveryPlugin : Plugin() {
             override fun onServiceResolved(info: NsdServiceInfo) { handler.post { if (active === scan && !scan.done) { scan.resolving = false; scan.resolver = null; record(scan, info); resolveNext(scan) } } }
         }
         scan.resolver = resolver
-        try { nsd.resolveService(service, resolver) } catch (_: Exception) { scan.resolving = false; scan.resolver = null; resolveNext(scan) }
+        try { nsd?.resolveService(service, resolver) } catch (_: Exception) { scan.resolving = false; scan.resolver = null; resolveNext(scan) }
     }
 
     @Suppress("DEPRECATION")
@@ -103,6 +103,7 @@ class LanternDiscoveryPlugin : Plugin() {
         val path = service.attributes["path"]?.toString(Charsets.UTF_8) ?: "/ws"
         if (path != "/ws" || service.port !in 1..65535) return
         val url = "ws://" + host + ":" + service.port + "/ws"
+        if (url in scan.excluded) return
         if (scan.urls.add(url)) notifyListeners("serverDiscovered", JSObject().put("url", url).put("name", service.serviceName))
         finish(scan)
     }
@@ -112,8 +113,8 @@ class LanternDiscoveryPlugin : Plugin() {
         scan.done = true
         if (active === scan) active = null
         scan.timeout?.let(handler::removeCallbacks)
-        scan.listener?.let { runCatching { nsd.stopServiceDiscovery(it) } }
-        if (Build.VERSION.SDK_INT >= 34) scan.modern?.let { runCatching { nsd.unregisterServiceInfoCallback(it) } }
+        scan.listener?.let { runCatching { nsd?.stopServiceDiscovery(it) } }
+        if (Build.VERSION.SDK_INT >= 34) scan.modern?.let { runCatching { nsd?.unregisterServiceInfoCallback(it) } }
         scan.modern = null
         scan.resolver = null
         scan.queue.clear()
