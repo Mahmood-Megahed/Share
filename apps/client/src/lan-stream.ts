@@ -1,3 +1,4 @@
+import { desktopBridge } from './desktop-bridge';
 import { createGuestDrop, type DropSession } from './guest-drop';
 import type { SignalingClient, ServerMessage } from '@lantern/client-sdk';
 import { buildManifest, createSha256, ProgressTracker, type FileEntry, type Manifest, type ProgressSnapshot, type SourceTree } from '@lantern/transfer-core';
@@ -7,7 +8,7 @@ import { LanternStorage } from './android-plugins';
 import { nativeAndroid } from './server-url';
 
 export type LanStreamOffer = Extract<ServerMessage, { type: 'lan-stream.offer' }>;
-export interface HttpDownload { fileIndex: number; name: string; url: string; sha256: string; }
+export interface HttpDownload { fileIndex: number; name: string; url: string; sha256: string; savedPath?: string; }
 interface StreamHooks { progress: (progress: ProgressSnapshot) => void; state: (state: 'awaiting-consent' | 'declined') => void; }
 type StreamMessage = Extract<ServerMessage, { type: `lan-stream.${string}` }>;
 function mailbox(client: SignalingClient, peer: string, session: string, signal: AbortSignal, onProgress?: (message: Extract<StreamMessage, { type: 'lan-stream.progress' }>) => void) {
@@ -133,7 +134,15 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
       let drop: DropSession | undefined;
       try {
         let sha256: string;
-        if (nativeSourceHandle(tree.sources[file.fileIndex]!) && client.currentDevices.find((peer) => peer.id === peerId)?.os === 'Android') {
+        const desktop = desktopBridge();
+        const diskFile = tree.sources[file.fileIndex] && sourcePreview(tree.sources[file.fileIndex]!);
+        if (desktop && diskFile instanceof File) {
+          const self = client.currentDevice?.id; if (!self) throw new Error('Disconnected');
+          const registered = await desktop.registerSource(diskFile, { sessionId, peerId: self, receiverId: peerId, fileIndex: file.fileIndex, path: file.path, size: file.size });
+          signal.throwIfAborted();
+          sha256 = registered.sha256;
+          client.publishLanStream(peerId, sessionId, transferId, file.fileIndex, sha256, registered.sourceUrl);
+        } else if (nativeSourceHandle(tree.sources[file.fileIndex]!) && client.currentDevices.find((peer) => peer.id === peerId)?.os === 'Android') {
           const source = tree.sources[file.fileIndex]!;
           const single: SourceTree = { manifest: buildManifest([{ ...file, fileIndex: 0 }]), sources: [source], close: async () => {} };
           drop = await createGuestDrop(single, true, false); signal.throwIfAborted();
@@ -175,9 +184,23 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
       const url = complete.sourceUrl ?? attachmentUrl(base, offer.sessionId, self, file.fileIndex);
       if (complete.sourceUrl) {
         const source = new URL(complete.sourceUrl);
-        if (!nativeAndroid() || source.protocol !== 'http:' || source.username || source.password || !/^\/drop\/[A-Za-z0-9_-]{32}$/u.test(source.pathname) || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/u.test(source.hostname)) throw new Error('Invalid native direct pull');
+        if (!(nativeAndroid() || desktopBridge()) || source.protocol !== 'http:' || source.username || source.password || !/^\/(?:drop|api\/lan-stream)\/[A-Za-z0-9_-]{32}$/u.test(source.pathname) || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/u.test(source.hostname)) throw new Error('Invalid native direct pull');
       }
-      if (nativeAndroid()) {
+      const desktop = desktopBridge();
+      if (desktop) {
+        const operationId = `${offer.sessionId}:${file.fileIndex}:download`;
+        const cancel = () => { void desktop.cancel(operationId).catch(() => undefined); };
+        const stopProgress = desktop.onProgress((event) => {
+          if (event.operationId === operationId) tracker?.update({ bytesTransferred: completedBytes + BigInt(event.bytes), currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles });
+        });
+        signal.addEventListener('abort', cancel, { once: true });
+        try {
+          signal.throwIfAborted();
+          const receipt = await desktop.download({ operationId, url, path: file.path, size: file.size, sha256: complete.sha256 });
+          signal.throwIfAborted();
+          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.savedPath });
+        } finally { stopProgress(); signal.removeEventListener('abort', cancel); }
+      } else if (nativeAndroid()) {
         const operationId = `${offer.sessionId}:${file.fileIndex}:download`;
         const cancel = () => { void LanternStorage.cancelHttp({ operationId }).catch(() => undefined); };
         signal.addEventListener('abort', cancel, { once: true });

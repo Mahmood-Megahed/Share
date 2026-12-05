@@ -100,6 +100,14 @@ class LanternGuestDropServer(
                 return
             }
             try {
+                val ranges = request.toString().split("\r\n").drop(1).filter { it.substringBefore(':').equals("Range", ignoreCase = true) }
+                val range = ranges.singleOrNull()?.substringAfter(':')?.trim()
+                val match = range?.let { Regex("bytes=(0|[1-9][0-9]*)-").matchEntire(it) }
+                val offset = if (ranges.isEmpty()) 0L else match?.groupValues?.get(1)?.toLongOrNull()
+                if (offset == null || ranges.size > 1 || range != null && offset >= size) {
+                    socket.getOutputStream().write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    return
+                }
                 val source = resolver.openInputStream(uri) ?: return
                 streams.add(source)
                 try {
@@ -107,12 +115,21 @@ class LanternGuestDropServer(
                         if (stopped.get()) return
                         val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20").replace("*", "%2A")
                         val fallback = filename.map { if (it.code in 32..126 && it !in "\"\\;") it else '_' }.joinToString("")
-                        val header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $size\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+                        val status = if (range == null) "200 OK" else "206 Partial Content"
+                        val rangeHeader = if (range == null) "" else "Content-Range: bytes $offset-${size - 1}/$size\r\n"
+                        val header = "HTTP/1.1 $status\r\nAccept-Ranges: bytes\r\nX-LanShare-SHA256: $sha256\r\n${rangeHeader}Content-Type: application/octet-stream\r\nContent-Length: ${size - offset}\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
                         val output = socket.getOutputStream()
                         output.write(header.toByteArray(Charsets.US_ASCII))
                         val buffer = ByteArray(64 * 1024)
                         val digest = MessageDigest.getInstance("SHA-256")
-                        var remaining = size
+                        var skipped = 0L
+                        while (skipped < offset) {
+                            check(!stopped.get())
+                            val count = stream.read(buffer, 0, minOf(offset - skipped, buffer.size.toLong()).toInt())
+                            check(count >= 0) { "Source ended early" }; if (count == 0) continue
+                            digest.update(buffer, 0, count); skipped += count
+                        }
+                        var remaining = size - offset
                         while (remaining > 0 && !stopped.get()) {
                             val count = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
                             if (count < 0) return

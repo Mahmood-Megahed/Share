@@ -17,7 +17,7 @@
     "start": "npm run start -w @lantern/signaling",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "lint": "eslint . --max-warnings 0",
-    "test": "vitest run",
+    "test": "vitest run --maxWorkers=4",
     "test:watch": "vitest",
     "check": "npm run build && npm run typecheck && npm run lint && npm test",
     "dev:client": "npm run dev -w @lantern/client",

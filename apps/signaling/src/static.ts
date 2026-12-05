@@ -4,7 +4,7 @@ import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-const directory = resolve(fileURLToPath(new URL('../../client/dist/', import.meta.url)));
+const directory = resolve(process.env['LANSHARE_CLIENT_DIR'] ?? fileURLToPath(new URL('../../client/dist/', import.meta.url)));
 const types: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',

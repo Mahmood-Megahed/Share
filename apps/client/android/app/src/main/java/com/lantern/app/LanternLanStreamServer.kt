@@ -139,9 +139,9 @@ class LanternLanStreamServer(cache: File, private val notify: (String, String, S
         val origin = headers["origin"]
         val cors = if (origin == null) emptyMap() else {
             val allowed = origin in setOf("http://localhost", "https://localhost", "capacitor://localhost") || runCatching { val uri = URI(origin); uri.scheme == "http" && local(uri.host.orEmpty()) && uri.rawAuthority != null && origin == "http://${uri.rawAuthority}" }.getOrDefault(false)
-            if (!allowed) { reply(socket, 403); return }; mapOf("Access-Control-Allow-Origin" to origin, "Vary" to "Origin", "Access-Control-Expose-Headers" to "X-LanShare-SHA256")
+            if (!allowed) { reply(socket, 403); return }; mapOf("Access-Control-Allow-Origin" to origin, "Vary" to "Origin", "Access-Control-Expose-Headers" to "X-LanShare-SHA256, Content-Range, Accept-Ranges, Upload-Offset")
         }
-        if (first[0] == "OPTIONS") { reply(socket, 204, headers = cors + mapOf("Access-Control-Allow-Methods" to "GET, POST, OPTIONS", "Access-Control-Allow-Headers" to "Content-Type, X-LanShare-File-Index, X-LanShare-Peer, X-LanShare-Session, X-LanShare-SHA256")); return }
+        if (first[0] == "OPTIONS") { reply(socket, 204, headers = cors + mapOf("Access-Control-Allow-Methods" to "GET, HEAD, POST, OPTIONS", "Access-Control-Allow-Headers" to "Content-Type, X-LanShare-File-Index, X-LanShare-Peer, X-LanShare-Session, X-LanShare-SHA256, Upload-Offset, Range")); return }
         val uri = URI(first[1]); val token = uri.path.removePrefix("/api/lan-stream/")
         if (uri.path != "/api/lan-stream/$token" || !token.matches(Regex("[A-Za-z0-9_-]{32}"))) { reply(socket, 404, headers = cors); return }
         val query = uri.rawQuery?.split('&')?.associate { it.substringBefore('=') to java.net.URLDecoder.decode(it.substringAfter('=', ""), "UTF-8") } ?: emptyMap()
@@ -155,13 +155,24 @@ class LanternLanStreamServer(cache: File, private val notify: (String, String, S
         try {
             if (session.stopped.get()) return
             when {
+                first[0] == "HEAD" && peer == session.sender -> {
+                    val completed = file.sha256
+                    reply(socket, 200, headers = cors + mapOf("Upload-Offset" to (if (completed == null) file.file.length() else file.size).toString()) +
+                        (completed?.let { mapOf("X-LanShare-SHA256" to it) } ?: emptyMap()))
+                }
                 first[0] == "POST" && peer == session.sender -> {
-                    if (headers["content-type"] != "application/octet-stream" || headers["content-length"]?.toLongOrNull() != file.size || headers.containsKey("transfer-encoding")) { reply(socket, 400, headers = cors); return }
+                    val offset = (headers["upload-offset"] ?: "0").toLongOrNull()
+                    if (offset == null || offset !in 0..file.size || headers["content-type"] != "application/octet-stream" || headers["content-length"]?.toLongOrNull() != file.size - offset || headers.containsKey("transfer-encoding")) { reply(socket, 400, headers = cors); return }
                     if (file.sha256 != null || !file.uploading.compareAndSet(false, true)) { reply(socket, 409, headers = cors); return }
-                    if (session.directory.usableSpace < file.size + 16 * 1024 * 1024L) { remove(session); return }
-                    val digest = MessageDigest.getInstance("SHA-256"); var remaining = file.size; var lastProgress = 0L
+                    val digest = MessageDigest.getInstance("SHA-256"); var remaining = file.size - offset; var lastProgress = 0L
                     try {
-                        file.file.outputStream().use { output ->
+                        if (file.file.length() != offset) { reply(socket, 409, headers = cors + mapOf("Upload-Offset" to file.file.length().toString())); return }
+                        if (session.directory.usableSpace < remaining + 16 * 1024 * 1024L) { reply(socket, 507, headers = cors); return }
+                        if (offset > 0) file.file.inputStream().use { prefix ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) { check(!session.stopped.get()); val count = prefix.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
+                        }
+                        java.io.FileOutputStream(file.file, offset > 0).use { output ->
                             val buffer = ByteArray(64 * 1024)
                             while (remaining > 0) {
                                 check(!session.stopped.get()); val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
@@ -174,23 +185,39 @@ class LanternLanStreamServer(cache: File, private val notify: (String, String, S
                         }
                         check(!session.stopped.get())
                         val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-                        check(headers["x-lanshare-sha256"]?.let { it == sha256 } != false)
+                        if (headers["x-lanshare-sha256"]?.let { it == sha256 } == false) {
+                            file.file.delete(); throw SecurityException("Upload SHA-256 mismatch")
+                        }
                         file.sha256 = sha256
-                        reply(socket, 201, JSONObject().put("size", file.size.toString()).put("sha256", sha256).toString(), cors)
                         notify(session.id, session.transferId, session.sender, file.index, null, sha256)
-                    } catch (error: Exception) { remove(session); throw error }
+                        reply(socket, 201, JSONObject().put("size", file.size.toString()).put("sha256", sha256).toString(), cors)
+                    } finally {
+                        file.uploading.set(false)
+                        session.expiresAt = System.currentTimeMillis() + TTL
+                    }
                 }
                 first[0] == "GET" && peer == session.receiver -> {
                     val sha256 = file.sha256 ?: run { reply(socket, 409, headers = cors); return }
+                    val range = headers["range"]
+                    val match = range?.let { Regex("bytes=(0|[1-9][0-9]*)-").matchEntire(it) }
+                    val offset = if (range == null) 0L else match?.groupValues?.get(1)?.toLongOrNull()
+                    if (offset == null || range != null && offset >= file.size) { reply(socket, 416, headers = cors + mapOf("Content-Range" to "bytes */${file.size}")); return }
+                    val status = if (range == null) "200 OK" else "206 Partial Content"
+                    val rangeHeader = if (range == null) "" else "Content-Range: bytes $offset-${file.size - 1}/${file.size}\r\n"
                     val filename = file.path.substringAfterLast('/').filterNot { Character.isISOControl(it) }.take(180).ifBlank { "download" }
                     val fallback = filename.map { if (it.code in 32..126 && it !in "\"\\;") it else '_' }.joinToString("")
                     val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20").replace("*", "%2A")
                     val extra = cors.entries.joinToString("") { "${it.key}: ${it.value}\r\n" }
                     val output = socket.getOutputStream()
-                    output.write(("HTTP/1.1 200 OK\r\nContent-Length: ${file.size}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nX-LanShare-SHA256: $sha256\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n$extra\r\n").toByteArray(Charsets.US_ASCII))
-                    file.file.inputStream().use { source ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) { check(!session.stopped.get()); val count = source.read(buffer); if (count < 0) break; output.write(buffer, 0, count); session.expiresAt = System.currentTimeMillis() + TTL }
+                    output.write(("HTTP/1.1 $status\r\nAccept-Ranges: bytes\r\n${rangeHeader}Content-Length: ${file.size - offset}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nX-LanShare-SHA256: $sha256\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n$extra\r\n").toByteArray(Charsets.US_ASCII))
+                    java.io.RandomAccessFile(file.file, "r").use { source ->
+                        source.seek(offset)
+                        val buffer = ByteArray(64 * 1024); var remaining = file.size - offset
+                        while (remaining > 0) {
+                            check(!session.stopped.get()); val count = source.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                            check(count >= 0); output.write(buffer, 0, count); remaining -= count
+                            session.expiresAt = System.currentTimeMillis() + TTL
+                        }
                     }; output.flush()
                 }
                 else -> reply(socket, 403, headers = cors)

@@ -1,0 +1,54 @@
+{
+  "name": "@lantern/desktop",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.mjs",
+  "description": "LanShare Windows desktop app",
+  "author": "LanShare contributors",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "smoke": "node smoke.mjs",
+    "package:win": "electron-builder --win portable --x64"
+  },
+  "build": {
+    "appId": "com.lantern.desktop",
+    "productName": "LanShare",
+    "asar": true,
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "assets/**/*",
+      "!node_modules/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../client/dist",
+        "to": "client"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "LanShare-v${version}-win-x64.${ext}",
+      "icon": "assets/lanshare.ico",
+      "signAndEditExecutable": true
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2"
+  }
+}

@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage } from 'node:http';
-import { hostname, networkInterfaces } from 'node:os';
+import { hostname } from 'node:os';
 import { extname } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { Bonjour } from 'bonjour-service';
@@ -11,10 +11,11 @@ import { clientAddress } from './network.js';
 import { RateLimiter } from './rate-limit.js';
 import { hasClient, serveClient } from './static.js';
 import { GuestDrops } from './drops.js';
+import { rankedLanIpv4 } from './lan-addresses.js';
 import { LanStreamManager } from './lan-stream.js';
 
-export function createSignalingServer(config: Config) {
-  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event));
+export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string } = {}) {
+  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory);
   const hub = new SignalingHub(config, streams);
   const admission = new RateLimiter(30, 60000);
   const httpLimits = new RateLimiter(120, 60000);
@@ -46,11 +47,11 @@ export function createSignalingServer(config: Config) {
       const local = config.discoveryMode === 'lan' && (privateV4(remote) || ['127.0.0.1', '::1'].includes(remote)) &&
         (privateV4(endpoint.hostname) || ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname));
       const bound = http.address();
-      const addresses = Object.values(networkInterfaces()).flatMap((entries) => entries ?? []);
+      const addresses = rankedLanIpv4();
       const urls = local && bound && typeof bound !== 'string' ? [...new Set(addresses
-        .filter((entry) => !entry.internal && entry.family === 'IPv4' && privateV4(entry.address) &&
-          (['0.0.0.0', '::'].includes(bound.address) || entry.address === bound.address))
-        .map((entry) => `http://${entry.address}:${bound.port}`))] : [];
+        .filter((entry) => privateV4(entry) &&
+          (['0.0.0.0', '::'].includes(bound.address) || entry === bound.address))
+        .map((entry) => `http://${entry}:${bound.port}`))] : [];
       response.writeHead(200);
       response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ urls })); return;
     }
@@ -63,6 +64,7 @@ export function createSignalingServer(config: Config) {
   http.maxConnections = config.maxConnections + 128;
   const connections = new Set<Duplex>();
   http.on('connection', (socket) => {
+    socket.setNoDelay(true);
     connections.add(socket);
     socket.once('close', () => connections.delete(socket));
   });
@@ -102,7 +104,7 @@ export function createSignalingServer(config: Config) {
   prune.unref();
 
   return {
-    http, hub,
+    http, hub, streams,
     async listen(): Promise<{ host: string; port: number; url: string }> {
       await new Promise<void>((resolve, rejectListen) => {
         const onError = (error: Error): void => { rejectListen(error); };

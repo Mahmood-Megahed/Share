@@ -1,0 +1,22 @@
+## Context
+A 543 MB Android→Windows transfer measured 79 KB/s because file payloads still traverse the LAN WebSocket relay, and Android writes payloads through repeated Capacitor bridge calls. Existing LAN guest drops already demonstrate bounded raw HTTP streaming and disk staging, but they are share links rather than authenticated transfer sessions. Presence removal is already triggered by Node and Kotlin socket close callbacks; the remaining ghost-peer case needs stable device identity/replacement and browser unload cleanup. The composer has an initial multi-select path and queue API, but needs accessible, visibly checked peer cards and a regression test proving single-send handlers do not fire.
+
+## Recommended implementation
+
+1. **Session-bound direct LAN HTTP streaming**
+   - Extend `packages/protocol` and the signaling SDK with stable registration identity and minimal direct-stream session/control messages. Preserve session ownership and selective consent; only issue/use stream credentials when both peers are connected through an explicitly local LAN route. Keep this disabled in Cloud/Worker mode.
+   - In `apps/signaling/src/server.ts` and a dedicated stream module, add token-authenticated `/api/lan-stream/:token` upload/download endpoints. Bind tokens to a live authorized signaling session and direction, require a local-network peer, validate file metadata and byte limits, pipeline uploads to staged files without buffering, expose downloads only to the counterpart, incrementally compute SHA-256, and clean staged files/sockets on abort, completion, expiry, and shutdown. Keep payload bytes out of WebSocket frames; use WebSocket for signaling, approvals, and progress only. Reuse `GuestDrops` pipeline/cleanup patterns without reusing its public share-link authorization model.
+   - Add native `LanternStoragePlugin.kt` methods to stream source URIs to LAN endpoints and receive/download into the existing staged destination/MediaStore path using `HttpURLConnection`, 64 KiB buffers, incremental `MessageDigest`, cancellation, and deterministic socket/output cleanup. Extend `LanternGuestDropServer.kt` for session-scoped Android sender streams so Android-to-Android pulls use native HTTP directly. Route eligible LAN sessions to this transport immediately after acceptance; retain the established transport only for ineligible/cloud sessions. Keep offer preparation metadata-only and never pre-hash file contents.
+
+2. **Identity and disconnect behavior**
+   - Add optional stable `deviceId` registration persisted in browser `localStorage`; when a new connection registers the same identity, remove/replace the old socket and publish the presence delta without waiting for the heartbeat timeout. Apply the same identity/close behavior to the embedded Kotlin signaling server. Wire `pagehide` and `beforeunload` to cleanly stop signaling (`close(1000)`), relying on immediate close handling for departure notification.
+
+3. **Multi-select**
+   - Update `apps/client/src/App.tsx`, `composer-polish.tsx`, and styles so selectable peer cards show checkbox/checked state, single-tap and Ctrl/⌘+Enter sends are suppressed while multi-select is active, and the primary action is labeled “Send to N devices / إرسال إلى N أجهزة”. Continue to enqueue all selected peers through `ClientRuntime.sendMany`/`sendTextMany` and `TransferQueue` sequential processing.
+
+4. **Tests and release metadata**
+   - Add server integration coverage for a deterministic multi-megabyte raw HTTP transfer with exact SHA-256 and no WebSocket binary payload frames; clean close removal and same-device-ID reconnect replacement; and a React UI test that selects two peers and enqueues both without invoking `send`.
+   - Update displayed/package version metadata to 1.1.0 and Android `versionCode` 6. Preserve `apps/client/public/download-worker.js` unchanged. Audit Kotlin for `!!`, duplicate imports, stream/socket teardown, and AGP 9.4.1 (already configured).
+
+## Verification and delivery
+Run `npm run check`, `npx tsc --noEmit -p apps/worker/tsconfig.json` (equivalent worker typecheck), and `npx cap sync android`; do not run local Gradle. Review diffs and test outcomes, then create a working branch because the checkout starts on `main`, commit, push/merge to `main` as requested, watch the Android APK workflow, download the v1.1.0 artifact to `C:\Users\Mahmoud\Downloads\LanShare-v1.1.0`, and restart the detached local server at `http://localhost:8787` if the release succeeds.

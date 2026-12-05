@@ -1,0 +1,48 @@
+name: Windows EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build workspace
+        run: npm run build
+
+      - name: Build desktop bundles
+        run: npm run build --workspace @lantern/desktop
+
+      - name: Smoke test bundled server and client
+        run: npm run smoke --workspace @lantern/desktop
+
+      - name: Package portable Windows EXE
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run package:win --workspace @lantern/desktop
+
+      - name: Verify packaged app resources
+        working-directory: apps/desktop
+        run: node verify-package.mjs
+
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanshare-windows-exe
+          path: apps/desktop/release/LanShare-v*-win-x64.exe
+          if-no-files-found: error

@@ -164,9 +164,17 @@ class LanternStoragePlugin : Plugin() {
         @Volatile var connection: java.net.HttpURLConnection? = null
         @Volatile var input: InputStream? = null
         @Volatile var output: OutputStream? = null
+        private val stopped = java.util.concurrent.CountDownLatch(1)
+        fun closeConnection() {
+            connection?.disconnect(); connection = null
+            runCatching { input?.close() }; input = null
+        }
         fun cancel() {
-            cancelled.set(true); connection?.disconnect()
-            runCatching { input?.close() }; runCatching { output?.close() }
+            cancelled.set(true); stopped.countDown(); closeConnection()
+            runCatching { output?.close() }; output = null
+        }
+        fun retry(attempt: Int) {
+            check(); stopped.await(minOf(250L shl attempt, 4000L), TimeUnit.MILLISECONDS); check()
         }
         fun check() { check(!cancelled.get()) { "HTTP transfer cancelled" } }
     }
@@ -214,38 +222,72 @@ class LanternStoragePlugin : Plugin() {
         val fileIndex = call.getInt("fileIndex") ?: return call.reject("Missing file index")
         runHttp(call) { task ->
             val source = sources[handle] ?: error("Source expired")
-            val connection = httpConnection(url); task.connection = connection; task.check()
-            connection.requestMethod = "POST"; connection.doOutput = true
-            connection.setFixedLengthStreamingMode(source.size)
-            connection.setRequestProperty("Content-Type", "application/octet-stream")
-            connection.setRequestProperty("X-LanShare-Peer", peerId)
-            connection.setRequestProperty("X-LanShare-Session", sessionId)
-            connection.setRequestProperty("X-LanShare-File-Index", fileIndex.toString())
-            val digest = MessageDigest.getInstance("SHA-256"); var sent = 0L
-            val input = context.contentResolver.openInputStream(source.uri) ?: error("Source unavailable")
-            task.input = input
-            input.use { stream ->
-                val output = connection.outputStream; task.output = output
-                output.use { sink ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (sent < source.size) {
-                        task.check()
-                        val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), source.size - sent).toInt())
-                        check(count >= 0) { "Source ended early" }; if (count == 0) continue
-                        digest.update(buffer, 0, count); sink.write(buffer, 0, count); sent += count
+            fun connect(method: String): java.net.HttpURLConnection = httpConnection(url).also { connection ->
+                task.connection = connection; task.check(); connection.requestMethod = method
+                connection.setRequestProperty("X-LanShare-Peer", peerId)
+                connection.setRequestProperty("X-LanShare-Session", sessionId)
+                connection.setRequestProperty("X-LanShare-File-Index", fileIndex.toString())
+            }
+            for (attempt in 0..5) {
+                try {
+                    val head = connect("HEAD")
+                    if (head.responseCode != 200) throw java.io.IOException("HTTP upload offset unavailable")
+                    val offset = head.getHeaderField("Upload-Offset")?.toLongOrNull() ?: error("Missing upload offset")
+                    check(offset in 0..source.size) { "Invalid upload offset" }
+                    val completedHash = head.getHeaderField("X-LanShare-SHA256")
+                    task.closeConnection()
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val connection = if (completedHash == null) connect("POST").apply {
+                        doOutput = true; setFixedLengthStreamingMode(source.size - offset)
+                        setRequestProperty("Content-Type", "application/octet-stream")
+                        setRequestProperty("Upload-Offset", offset.toString())
+                    } else null
+                    val input = context.contentResolver.openInputStream(source.uri) ?: error("Source unavailable")
+                    task.input = input
+                    input.use { stream ->
+                        val buffer = ByteArray(64 * 1024); var position = 0L
+                        // Rehash the exact retained prefix without sending it again.
+                        while (position < offset) {
+                            task.check()
+                            val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), offset - position).toInt())
+                            check(count >= 0) { "Source ended early" }; if (count == 0) continue
+                            digest.update(buffer, 0, count); position += count
+                        }
+                        if (connection != null) {
+                            val output = connection.outputStream; task.output = output
+                            output.use { sink ->
+                                while (position < source.size) {
+                                    task.check()
+                                    val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), source.size - position).toInt())
+                                    check(count >= 0) { "Source ended early" }; if (count == 0) continue
+                                    digest.update(buffer, 0, count); sink.write(buffer, 0, count); position += count
+                                }
+                                sink.flush()
+                            }
+                            task.output = null
+                        }
+                        check(position == source.size) { "Invalid completed upload offset" }
                     }
-                    sink.flush()
+                    task.check()
+                    val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+                    if (connection != null) {
+                        if (connection.responseCode != 201) throw java.io.IOException("HTTP upload rejected")
+                        val receipt = connection.inputStream.use { stream ->
+                            val bytes = ByteArray(4097); var count = 0
+                            while (count < bytes.size) { val read = stream.read(bytes, count, bytes.size - count); if (read < 0) break; count += read }
+                            check(count < bytes.size) { "Oversized HTTP receipt" }; JSONObject(String(bytes, 0, count, Charsets.UTF_8))
+                        }
+                        check(receipt.optString("sha256") == sha256 && receipt.optString("size") == source.size.toString()) { "Upload SHA-256 mismatch" }
+                    } else check(completedHash == sha256) { "Upload SHA-256 mismatch" }
+                    call.resolve(JSObject().put("size", source.size.toString()).put("sha256", sha256))
+                    break
+                } catch (error: java.io.IOException) {
+                    task.check(); if (attempt == 5) throw error
+                    task.closeConnection(); task.retry(attempt)
+                } finally {
+                    task.closeConnection(); runCatching { task.output?.close() }; task.output = null
                 }
             }
-            task.check(); check(connection.responseCode == 201) { "HTTP upload rejected" }
-            val receipt = connection.inputStream.use { stream ->
-                val bytes = ByteArray(4097); var count = 0
-                while (count < bytes.size) { val read = stream.read(bytes, count, bytes.size - count); if (read < 0) break; count += read }
-                check(count < bytes.size) { "Oversized HTTP receipt" }; JSONObject(String(bytes, 0, count, Charsets.UTF_8))
-            }
-            val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-            check(receipt.optString("sha256") == sha256 && receipt.optString("size") == sent.toString()) { "Upload SHA-256 mismatch" }
-            call.resolve(JSObject().put("size", sent.toString()).put("sha256", sha256))
         }
     }
 
@@ -260,19 +302,37 @@ class LanternStoragePlugin : Plugin() {
         runHttp(call) { task ->
             var pending: DestinationHandle? = null
             try {
-                val connection = httpConnection(url); task.connection = connection; task.check()
-                connection.requestMethod = "GET"
-                check(connection.responseCode == 200 && connection.getHeaderField("Content-Length")?.toLongOrNull() == size) { "HTTP download rejected" }
                 val target = createPending(path, size, mime); pending = target; task.output = target.output
                 val digest = MessageDigest.getInstance("SHA-256"); var received = 0L
-                val input = connection.inputStream; task.input = input
-                input.use { stream ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        task.check(); val count = stream.read(buffer); if (count < 0) break; if (count == 0) continue
-                        received += count; check(received <= size) { "Download exceeds declared size" }
-                        digest.update(buffer, 0, count); target.output.write(buffer, 0, count)
-                    }
+                for (attempt in 0..5) {
+                    try {
+                        val connection = httpConnection(url); task.connection = connection; task.check()
+                        connection.requestMethod = "GET"
+                        connection.setRequestProperty("Accept-Encoding", "identity")
+                        if (received > 0) connection.setRequestProperty("Range", "bytes=$received-")
+                        check(connection.responseCode == (if (received > 0) 206 else 200) &&
+                            connection.getHeaderField("Content-Length")?.toLongOrNull() == size - received &&
+                            (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size")) { "HTTP download rejected" }
+                        val input = connection.inputStream; task.input = input
+                        input.use { stream ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (received < size) {
+                                task.check()
+                                val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt())
+                                if (count < 0) throw java.io.EOFException("Download interrupted")
+                                if (count == 0) continue
+                                // Only a completed write advances the hash and resume offset.
+                                try { target.output.write(buffer, 0, count) }
+                                catch (error: java.io.IOException) { throw IllegalStateException("Destination write failed", error) }
+                                digest.update(buffer, 0, count); received += count
+                            }
+                        }
+                        break
+                    } catch (error: java.io.IOException) {
+                        task.check(); if (received == size) break
+                        if (attempt == 5) throw error
+                        task.closeConnection(); task.retry(attempt)
+                    } finally { task.closeConnection() }
                 }
                 task.check()
                 val actual = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
