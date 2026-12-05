@@ -441,14 +441,14 @@ export class SignalingHub {
     if (other.relayPendingBytes + bytes.length > 4 * 1024 * 1024) { this.evict(peer, 1013, 'Relay capacity exceeded'); return; }
     session.updatedAt = peer.lastSeen = Date.now();
     other.relayPendingBytes += bytes.length;
-    if (other.relayPendingBytes >= 256 * 1024) {
+    if (other.relayPendingBytes >= 2 * 1024 * 1024) {
       other.relaySources.add(peer);
       peer.relayBlockedBy.add(other);
       peer.socket.pause();
     }
     other.socket.send(bytes, { binary: true }, (error) => {
       other.relayPendingBytes -= bytes.length;
-      if (other.relayPendingBytes <= 64 * 1024) this.resumeRelaySources(other);
+      if (other.relayPendingBytes <= 512 * 1024) this.resumeRelaySources(other);
       if (error) this.evict(other, 1011, 'Relay write failed');
     });
   }

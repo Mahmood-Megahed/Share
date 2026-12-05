@@ -233,6 +233,90 @@ describe('TransferEngine integration', () => {
       await Promise.all([sender.close(), receiver.close()]);
     }
   }, 20_000);
+  it.each([
+    ['selective consent transmits original indices 0 and 2 only', { acceptedFileIndices: [0, 2] }, [0, 2], 60n],
+    ['legacy boolean consent still accepts every manifest file', true, [0, 1, 2], 90n],
+  ] as const)('%s', async (_label, consent, selectedIndices, selectedBytes) => {
+    const files = [
+      { kind: 'file' as const, fileIndex: 0, path: 'a-zero.bin', size: '20', mime: '' },
+      { kind: 'file' as const, fileIndex: 1, path: 'b-one.bin', size: '30', mime: '' },
+      { kind: 'file' as const, fileIndex: 2, path: 'c-two.bin', size: '40', mime: '' },
+    ];
+    const manifest = buildManifest(files);
+    const sources = new Map<number, ReadableSource>();
+    const reads = new Map<number, number>();
+    for (const file of files) {
+      const data = Uint8Array.from({ length: Number(file.size) }, (_, index) => (index + file.fileIndex * 7) % 251);
+      let offset = 0;
+      sources.set(file.fileIndex, { id: `source-${file.fileIndex}`, size: BigInt(file.size), async read(at, max) { reads.set(file.fileIndex, (reads.get(file.fileIndex) ?? 0) + 1); offset = Number(at); const bytes = data.slice(offset, offset + max); offset += bytes.length; return bytes; }, async close() {} });
+    }
+    const opened: string[] = [];
+    const destination: WritableDestination = {
+      capabilities, async createDirectory() {},
+      async openFile(entry) {
+        opened.push(entry.path);
+        let written = 0n;
+        const hash = createSha256();
+        return {
+          id: `sink-${entry.fileIndex}`,
+          async write(at, bytes) { expect(at).toBe(written); hash.update(bytes); written += BigInt(bytes.byteLength); },
+          async commit(expected) { expect(written).toBe(expected.size); const digest = hash.digestHex(); expect(digest).toBe(expected.sha256); return { path: entry.path, size: expected.size, sha256: digest }; },
+          async abort() { hash.destroy(); },
+        };
+      },
+    };
+    const [senderTransport, receiverTransport] = pairedTransports();
+    const sentIndices: number[] = [];
+    const originalSend = senderTransport.data.send.bind(senderTransport.data);
+    senderTransport.data.send = (buffer) => { const frame = decodeFrame(new Uint8Array(buffer), 'data'); if (frame.type === FrameType.CHUNK) sentIndices.push(frame.fileIndex); originalSend(buffer); };
+    const progress: Array<{ bytesTransferred: bigint; totalBytes: bigint; totalFiles: number }> = [];
+    const sender = new TransferEngine({ transport: senderTransport, onProgress(snapshot) { progress.push(snapshot); } });
+    const receiver = new TransferEngine({ transport: receiverTransport, destination, onIncoming: () => consent as never });
+    try {
+      const result = await sender.send(manifest, sources);
+      expect(result.receipts.map((receipt) => receipt.path)).toEqual(selectedIndices.map((index) => files[index]!.path));
+      expect(sentIndices.length).toBeGreaterThan(0);
+      expect(new Set(sentIndices)).toEqual(new Set(selectedIndices));
+      expect(opened).toEqual(selectedIndices.map((index) => files[index]!.path));
+      expect(reads.has(1)).toBe((selectedIndices as readonly number[]).includes(1));
+      expect(progress.at(-1)).toMatchObject({ bytesTransferred: selectedBytes, totalBytes: selectedBytes, totalFiles: selectedIndices.length });
+    } finally { await Promise.all([sender.close(), receiver.close()]); }
+  });
+
+  it('accepts a pending incoming offer through the explicit API', async () => {
+    const manifest = buildManifest([
+      { kind: 'file', fileIndex: 0, path: 'a-selected.bin', size: '1', mime: '' },
+      { kind: 'file', fileIndex: 1, path: 'b-skipped.bin', size: '1', mime: '' },
+    ]);
+    const [senderTransport, receiverTransport] = pairedTransports();
+    const receiver = new TransferEngine({ transport: receiverTransport, destination: memoryDestination(1n, expectedHash(1n)) });
+    const sender = new TransferEngine({ transport: senderTransport });
+    let consentResult: Promise<void> | undefined;
+    receiver.subscribe((event) => {
+      if (event.type === 'incoming') consentResult = receiver.acceptIncomingOffer(event.offer.transferId, [0]);
+    });
+    try {
+      const result = await sender.send(manifest, new Map([[0, syntheticSource(1n).source], [1, syntheticSource(1n).source]]));
+      await consentResult;
+      expect(result.receipts.map((receipt) => receipt.path)).toEqual(['a-selected.bin']);
+    } finally { await Promise.all([sender.close(), receiver.close()]); }
+  });
+
+  it('declines a consent selection containing an index outside the manifest', async () => {
+    const manifest = buildManifest([
+      { kind: 'file', fileIndex: 0, path: 'a-zero.bin', size: '1', mime: '' },
+      { kind: 'file', fileIndex: 1, path: 'c-two.bin', size: '1', mime: '' },
+    ]);
+    const [senderTransport, receiverTransport] = pairedTransports();
+    const destination = memoryDestination(1n, expectedHash(1n));
+    const sender = new TransferEngine({ transport: senderTransport, timeoutMs: 1_000 });
+    const receiver = new TransferEngine({ transport: receiverTransport, destination, onIncoming: () => ({ acceptedFileIndices: [2] }) as never, consentTimeoutMs: 1_000 });
+    try {
+      await expect(sender.send(manifest, new Map([[0, syntheticSource(1n).source], [1, syntheticSource(1n).source]]))).rejects.toThrow();
+      expect(destination.openCount).toBe(0);
+      await vi.waitFor(() => expect(receiver.state).toBe('declined'));
+    } finally { await Promise.all([sender.close(), receiver.close()]); }
+  });
 });
 
 async function viWaitFor(predicate: () => boolean): Promise<void> {

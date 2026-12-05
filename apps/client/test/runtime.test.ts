@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { connectTransferPeer, type SourceTree } from '@lantern/transfer-core';
+import { buildManifest, connectTransferPeer, type SourceTree } from '@lantern/transfer-core';
 import type * as TransferCore from '@lantern/transfer-core';
 import type { Device, ServerMessage } from '@lantern/client-sdk';
 import { ClientRuntime, shouldAutoAcceptTrusted } from '../src/runtime';
+import { ReceiverStorage } from '../src/storage';
 
 vi.mock('@lantern/transfer-core', async (original) => ({
   ...await original<typeof TransferCore>(),
@@ -20,7 +21,7 @@ function runtime(): ClientRuntime {
 }
 afterEach(() => {
   for (const value of runtimes.splice(0)) value.stop();
-  vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals();
+  vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks();
 });
 
 function message(value: ClientRuntime, code: string): void {
@@ -47,6 +48,68 @@ function online(value = runtime()) {
 }
 const relay = (id = sessionId): ServerMessage => ({ version: 1, type: 'relay.open', from: device.id, sessionId: id });
 const offer = (id = sessionId): ServerMessage => ({ version: 1, type: 'signal.offer', from: device.id, sessionId: id, sdp: 'test offer' });
+
+describe('selective incoming acceptance', () => {
+  const manifest = buildManifest([
+    { kind: 'file', fileIndex: 0, path: 'first.txt', size: '10', mime: 'text/plain' },
+    { kind: 'file', fileIndex: 1, path: 'second.txt', size: '20', mime: 'text/plain' },
+    { kind: 'file', fileIndex: 2, path: 'third.txt', size: '30', mime: 'text/plain' },
+  ]);
+  it('prepares the selected indices before resolving consent and records selected totals', async () => {
+    const { value } = online(); connectPeer.mockResolvedValue(connected());
+    deliver(value, offer()); await vi.waitFor(() => expect(connectPeer).toHaveBeenCalledOnce());
+    const incoming = { transferId: sessionId, manifest, peerIdentity: device.id, resume: false, signal: new AbortController().signal };
+    const consent = connectPeer.mock.calls[0]?.[0].engine?.onIncoming?.(incoming);
+    const prepare = vi.fn(async () => {});
+    Object.assign(value, { storage: { prepare, cleanup: async () => {} } });
+    await value.accept([2]);
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(incoming, false, [2]);
+    expect(await consent).toEqual({ acceptedFileIndices: [2] });
+    expect(value.getSnapshot().active).toMatchObject({ fileCount: 1, totalBytes: '30', primaryName: 'third.txt', acceptedFileIndices: [2] });
+    expect(value.getSnapshot().incoming).toBeNull();
+  });
+  it('publishes original file metadata after the engine verifies a selected receive', async () => {
+    const { value } = online(); const peer = connected();
+    let listener: Parameters<typeof peer.engine.subscribe>[0] = () => {};
+    vi.mocked(peer.engine.subscribe).mockImplementation((callback) => { listener = callback; return () => {}; });
+    const file = new File(['abc'], 'third.txt', { type: 'text/plain' });
+    const receivedFiles = [{ fileIndex: 2, path: 'third.txt', name: 'third.txt', size: 3, mime: 'text/plain', file }];
+    vi.spyOn(ReceiverStorage.prototype, 'prepare').mockResolvedValue();
+    vi.spyOn(ReceiverStorage.prototype, 'completedFiles').mockResolvedValue(receivedFiles);
+    connectPeer.mockResolvedValue(peer); deliver(value, offer());
+    await vi.waitFor(() => expect(value.getSnapshot().active?.transportKind).toBe('p2p'));
+    const incoming = { transferId: sessionId, manifest, peerIdentity: device.id, resume: false, signal: new AbortController().signal };
+    const consent = connectPeer.mock.calls[0]?.[0].engine?.onIncoming?.(incoming);
+    await value.accept([2]); await consent;
+    listener({ type: 'result', result: { transferId: sessionId, manifestHash: manifest.hash, receipts: [] } });
+    await vi.waitFor(() => expect(value.getSnapshot().active?.receivedFiles).toEqual(receivedFiles));
+    expect(value.getSnapshot().active).toMatchObject({ state: 'complete', verified: true, fileCount: 1 });
+  });
+  it('uses engine selection metadata for sender totals while retaining the wire index', async () => {
+    const { value } = online(); connectPeer.mockResolvedValue(connected());
+    deliver(value, offer()); await vi.waitFor(() => expect(connectPeer).toHaveBeenCalledOnce());
+    Object.assign(value, { sourceTree: { manifest, close: async () => {} }, snapshot: { ...value.getSnapshot(), active: { ...value.getSnapshot().active, direction: 'send' } } });
+    connectPeer.mock.calls[0]?.[0].engine?.onProgress?.({ transferId: sessionId, acceptedFileIndices: [1, 2], bytesTransferred: 10n, totalBytes: 50n, totalFiles: 2, currentFileIndex: 1, currentFileName: 'second.txt', state: 'transferring', completedPercent: 20, remainingPercent: 80, speedBytesPerSec: 100, etaSeconds: 0.4, verifiedFiles: 0 });
+    expect(value.getSnapshot().active).toMatchObject({ acceptedFileIndices: [1, 2], fileCount: 2, totalBytes: '50', primaryName: 'second.txt', progress: { currentFileIndex: 1 } });
+  });
+  it('restores selected byte totals and original indices from a receive checkpoint', async () => {
+    const value = runtime();
+    Object.assign(value, { journal: { recover: async () => ({ transferId: sessionId, peerIdentity: device.id, manifest, acceptedFileIndices: [2], files: [{ fileIndex: 2, offset: 15n, status: 'partial' }] }) } });
+    await (value as unknown as { restoreResume(): Promise<void> }).restoreResume();
+    expect(value.getSnapshot().active).toMatchObject({ fileCount: 1, totalBytes: '30', acceptedFileIndices: [2], progress: { bytesTransferred: 15n, totalBytes: 30n, totalFiles: 1, completedPercent: 50, remainingPercent: 50 } });
+  });
+  it('refuses empty selection without preparing storage or resolving incoming consent', async () => {
+    const { value } = online(); connectPeer.mockResolvedValue(connected());
+    deliver(value, offer()); await vi.waitFor(() => expect(connectPeer).toHaveBeenCalledOnce());
+    const incoming = { transferId: sessionId, manifest, peerIdentity: device.id, resume: false, signal: new AbortController().signal };
+    const consent = connectPeer.mock.calls[0]?.[0].engine?.onIncoming?.(incoming);
+    const prepare = vi.fn(async () => {});
+    Object.assign(value, { storage: { prepare, cleanup: async () => {} } });
+    await value.accept([]);
+    expect(prepare).not.toHaveBeenCalled(); expect(value.getSnapshot().incoming).not.toBeNull();
+    value.decline(); expect(await consent).toBe(false);
+  });
+});
 
 describe('client transport preference and session ownership', () => {
   it('defaults TCP preference off and persists explicit true and false across runtimes', () => {

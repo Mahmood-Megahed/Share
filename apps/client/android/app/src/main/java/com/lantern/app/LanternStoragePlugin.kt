@@ -32,22 +32,56 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 @CapacitorPlugin(name = "LanternStorage")
 class LanternStoragePlugin : Plugin() {
     private val io: ExecutorService = Executors.newSingleThreadExecutor()
+    private val writerLock = Any()
+    private var writerClosing = false
+    private val writerSlots = Semaphore(MAX_STORAGE_TASKS)
+    // Admission bounds queued + active payloads to four 512 KiB writes. The
+    // extra queue slot is reserved for orderly shutdown, even under saturation.
+    private val writer: ExecutorService = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue<Runnable>(MAX_STORAGE_TASKS + 1),
+        { task -> Thread(task, "LanShare-storage-writer") },
+        ThreadPoolExecutor.AbortPolicy(),
+    )
     private val sources = ConcurrentHashMap<String, SourceHandle>()
     private val guestLock = Any()
     private var destroyed = false
     @Volatile private var guestDrop: LanternGuestDropServer? = null
     private val destinations = ConcurrentHashMap<String, DestinationHandle>()
-    // Accessed on the single storage executor; checkpoint offsets describe
-    // completed writes. Sync is reserved for interruption close and publication.
+    // Accessed only by writer, including pruning, resume, publication and close.
+    // Checkpoint offsets describe completed writes; failed writes stay poisoned
+    // until an explicit reopen truncates to the last saved checkpoint.
     private val staging = mutableMapOf<String, StagingHandle>()
-    private class StagingHandle(val metadata: JSONObject, val file: RandomAccessFile)
+    private class StagingHandle(val metadata: JSONObject, val file: RandomAccessFile) {
+        var failure: Exception? = null
+    }
+
+    private fun enqueueStorage(call: PluginCall, operation: () -> Unit) {
+        synchronized(writerLock) {
+            if (writerClosing) { call.reject("Storage writer is closed"); return }
+            if (!writerSlots.tryAcquire()) { call.reject("Storage writer queue is full"); return }
+            try {
+                writer.execute {
+                    try { operation() } finally { writerSlots.release() }
+                }
+            } catch (error: RejectedExecutionException) {
+                writerSlots.release()
+                call.reject("Storage writer is unavailable", error)
+            }
+        }
+    }
 
     private data class Metadata(val name: String, val size: Long, val mime: String)
 
@@ -106,9 +140,17 @@ class LanternStoragePlugin : Plugin() {
 
     override fun handleOnDestroy() {
         synchronized(guestLock) { destroyed = true; guestDrop?.close(); guestDrop = null }
+        synchronized(writerLock) {
+            if (!writerClosing) {
+                writerClosing = true
+                // FIFO cleanup runs after every accepted write. Never close or
+                // delete staging from the bridge while writer tasks still run.
+                writer.execute { staging.keys.toList().forEach { runCatching { closeStaging(it) } } }
+                writer.shutdown()
+            }
+        }
         io.execute {
             sources.values.forEach { runCatching { it.close() } }
-            staging.keys.toList().forEach { runCatching { closeStaging(it) } }
             destinations.values.forEach { runCatching { deleteDestination(it) } }
             sources.clear()
             destinations.clear()
@@ -359,7 +401,9 @@ class LanternStoragePlugin : Plugin() {
         ?.takeIf { it.scheme == "content" || it.scheme == "file" }
 
     override fun load() {
-        io.execute { runCatching { pruneStaging() } }
+        synchronized(writerLock) {
+            if (!writerClosing) writer.execute { runCatching { pruneStaging() } }
+        }
     }
 
     private fun stagingRoot(): File {
@@ -379,9 +423,10 @@ class LanternStoragePlugin : Plugin() {
         return metadata
     }
 
-    private fun openStaging(handle: String): StagingHandle {
+    private fun openStaging(handle: String, allowFailed: Boolean = false): StagingHandle {
         staging[handle]?.let {
             if (it.metadata.getLong("expiresAt") <= System.currentTimeMillis()) throw IllegalStateException("Checkpoint expired")
+            if (!allowFailed) it.failure?.let { error -> throw IllegalStateException("Destination write previously failed", error) }
             return it
         }
         val metadata = stagingMetadata(handle)
@@ -416,7 +461,7 @@ class LanternStoragePlugin : Plugin() {
 
     @PluginMethod
     fun getAvailableStorageBytes(call: PluginCall) {
-        io.execute {
+        enqueueStorage(call) {
             try {
                 pruneStaging()
                 val directory = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Environment.getExternalStorageDirectory()
@@ -432,7 +477,7 @@ class LanternStoragePlugin : Plugin() {
         val size = call.getString("size")?.toLongOrNull() ?: return call.reject("Invalid destination size")
         val mime = call.getString("mime")?.take(128) ?: "application/octet-stream"
         if (size < 0 || size > MAX_FILE_SIZE || !safeRelativePath(path)) return call.reject("Invalid destination metadata")
-        io.execute {
+        enqueueStorage(call) {
             try {
                 val handle = UUID.randomUUID().toString()
                 val metadata = JSONObject().put("path", path).put("size", size).put("mime", mime).put("checkpointOffset", 0L)
@@ -454,24 +499,33 @@ class LanternStoragePlugin : Plugin() {
         val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
         val offset = call.getString("offset")?.toLongOrNull() ?: return call.reject("Invalid destination offset")
         val encoded = call.getString("data") ?: return call.reject("Missing destination chunk")
-        io.execute {
+        // Reject oversized input before retaining it in the bounded queue. Decode
+        // and all file access run on writer, never on Capacitor's bridge thread.
+        if (encoded.length > ((MAX_WRITE_BYTES + 2) / 3) * 4) return call.reject("Destination chunk exceeds limit")
+        enqueueStorage(call) {
+            var target: StagingHandle? = null
             try {
-                val target = openStaging(handle)
-                if (encoded.length > ((MAX_CHUNK_BYTES + 2) / 3) * 4) throw IllegalArgumentException("Destination chunk exceeds limit")
                 val bytes = Base64.decode(encoded, Base64.NO_WRAP)
-                if (bytes.isEmpty() || bytes.size > MAX_CHUNK_BYTES || offset < 0 || offset + bytes.size > target.metadata.getLong("size")) throw IllegalArgumentException("Invalid destination write range")
-                if (target.file.length() != offset) throw IllegalArgumentException("Nonsequential destination write")
-                target.file.seek(offset)
-                target.file.write(bytes)
+                val destination = openStaging(handle)
+                target = destination
+                if (bytes.isEmpty() || bytes.size > MAX_WRITE_BYTES || offset < 0 || offset + bytes.size > destination.metadata.getLong("size")) throw IllegalArgumentException("Invalid destination write range")
+                if (destination.file.length() != offset) throw IllegalArgumentException("Nonsequential destination write")
+                destination.file.seek(offset)
+                destination.file.write(bytes)
+                // ACK means this write completed, not merely queue admission.
+                // fd.sync is reserved for durable checkpoint close/publication.
                 call.resolve()
-            } catch (error: Exception) { call.reject("Could not write destination chunk", error) }
+            } catch (error: Exception) {
+                target?.let { if (it.failure == null) it.failure = error }
+                call.reject("Could not write destination chunk", error)
+            }
         }
     }
 
     @PluginMethod
     fun checkpointDestination(call: PluginCall) {
         val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
-        io.execute {
+        enqueueStorage(call) {
             try {
                 val target = openStaging(handle)
                 val offset = target.file.length()
@@ -491,7 +545,7 @@ class LanternStoragePlugin : Plugin() {
         val offset = call.getString("offset")?.toLongOrNull() ?: return call.reject("Invalid destination offset")
         val length = call.getInt("length") ?: return call.reject("Missing read length")
         if (offset < 0 || length < 1 || length > MAX_CHUNK_BYTES) return call.reject("Invalid destination read")
-        io.execute {
+        enqueueStorage(call) {
             try {
                 val target = openStaging(handle)
                 if (offset + length > target.file.length()) throw IllegalArgumentException("Read exceeds written prefix")
@@ -507,9 +561,9 @@ class LanternStoragePlugin : Plugin() {
     fun reopenDestination(call: PluginCall) {
         val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
         val offset = call.getString("offset")?.toLongOrNull() ?: return call.reject("Invalid destination offset")
-        io.execute {
+        enqueueStorage(call) {
             try {
-                val target = openStaging(handle)
+                val target = openStaging(handle, allowFailed = true)
                 val metadata = target.metadata
                 val checkpointOffset = metadata.optLong("checkpointOffset", target.file.length())
                 if (offset < 0 || offset > target.file.length() || offset > checkpointOffset || offset > metadata.getLong("size")) throw IllegalArgumentException("Invalid checkpoint offset")
@@ -518,6 +572,7 @@ class LanternStoragePlugin : Plugin() {
                 val updated = JSONObject(metadata.toString()).put("checkpointOffset", offset)
                 saveStaging(handle, updated)
                 metadata.put("checkpointOffset", offset)
+                target.failure = null
                 call.resolve(JSObject().put("handle", handle).put("path", metadata.getString("path")))
             } catch (error: Exception) { call.reject("Could not reopen checkpoint", error) }
         }
@@ -533,7 +588,7 @@ class LanternStoragePlugin : Plugin() {
     @PluginMethod
     fun verifyDestination(call: PluginCall) {
         val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
-        io.execute {
+        enqueueStorage(call) {
             try {
                 val metadata = stagingMetadata(handle)
                 val uri = Uri.parse(metadata.getString("publishedUri"))
@@ -549,10 +604,10 @@ class LanternStoragePlugin : Plugin() {
         val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
         val size = call.getString("size")?.toLongOrNull() ?: return call.reject("Invalid commit size")
         val expectedHash = call.getString("sha256") ?: return call.reject("Missing commit hash")
-        io.execute {
+        enqueueStorage(call) {
             var pending: DestinationHandle? = null
             try {
-                val metadata = stagingMetadata(handle)
+                val metadata = openStaging(handle).metadata
                 closeStaging(handle)
                 val staged = stagingFile(handle, "part")
                 if (size != metadata.getLong("size") || staged.length() != size || staged.inputStream().use { hashInput(it) } != expectedHash) throw SecurityException("SHA-256 verification failed")
@@ -586,7 +641,7 @@ class LanternStoragePlugin : Plugin() {
     @PluginMethod
     fun abortDestination(call: PluginCall) {
         val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
-        io.execute {
+        enqueueStorage(call) {
             try {
                 closeStaging(handle, sync = false)
                 for (extension in listOf("part", "json", "new")) {
@@ -736,6 +791,8 @@ class LanternStoragePlugin : Plugin() {
 
     companion object {
         private const val MAX_CHUNK_BYTES = 262_144
+        private const val MAX_WRITE_BYTES = 524_288
+        private const val MAX_STORAGE_TASKS = 4
         private const val MAX_FILE_SIZE = 1L shl 40
         private const val MAX_DEPTH = 64
         private const val MAX_ENTRIES = 4096

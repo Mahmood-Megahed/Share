@@ -1,5 +1,7 @@
-import { normalizeRelativePath, createSha256, type IncomingTransfer, type WritableDestination, type WritableSink } from '@lantern/transfer-core';
+import { normalizeRelativePath, createSha256, type FileEntry, type IncomingTransfer, type WritableDestination, type WritableSink } from '@lantern/transfer-core';
 import { checkAvailableStorage } from './transfer-presentation';
+
+export interface ReceivedFile { fileIndex: number; path: string; name: string; size: number; mime: string; file: File; }
 
 type PickerWindow = Window & { showDirectoryPicker?: (options: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle> };
 
@@ -10,6 +12,7 @@ export class ReceiverStorage {
   private parent: FileSystemDirectoryHandle | undefined;
   private preparing: Promise<void> | undefined;
   private cleanupTask: Promise<void> | undefined;
+  private selectedFiles: readonly FileEntry[] = [];
   readonly destination: WritableDestination = {
     capabilities: { streamToDisk: true, commitReceipt: true, preserveDirectories: true, resume: true, durableCheckpoint: true },
     createDirectory: async (path, signal) => { signal?.throwIfAborted(); await this.directory(path); },
@@ -74,7 +77,10 @@ export class ReceiverStorage {
     return (await this.directory(segments.join('/'))).getFileHandle(name, { create });
   }
 
-  async prepare(offer: IncomingTransfer, automatic = false): Promise<void> {
+  async prepare(offer: IncomingTransfer, automatic = false, acceptedFileIndices: readonly number[] | undefined = offer.acceptedFileIndices): Promise<void> {
+    const files = offer.manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file');
+    if (acceptedFileIndices && (!acceptedFileIndices.length || new Set(acceptedFileIndices).size !== acceptedFileIndices.length || acceptedFileIndices.some((index) => !files.some((file) => file.fileIndex === index)))) throw new Error('Invalid accepted file indices');
+    this.selectedFiles = acceptedFileIndices ? files.filter((file) => acceptedFileIndices.includes(file.fileIndex)) : files;
     this.preparing = this.prepareDestination(offer, automatic);
     try { await this.preparing; }
     catch (error) { await this.cleanup(); throw error; }
@@ -89,7 +95,8 @@ export class ReceiverStorage {
     const estimate = await navigator.storage?.estimate?.().catch(() => undefined);
     const available = estimate?.quota === undefined || !Number.isFinite(estimate.quota) || !Number.isFinite(estimate.usage ?? 0) ? undefined : BigInt(Math.max(0, Math.floor(estimate.quota - (estimate.usage ?? 0))));
     const retained = offer.resume ? await this.stagedBytes() : 0n;
-    checkAvailableStorage(offer.manifest.totalBytes > retained ? offer.manifest.totalBytes - retained : 0n, available);
+    const totalBytes = this.selectedFiles.reduce((total, file) => total + BigInt(file.size), 0n);
+    checkAvailableStorage(totalBytes > retained ? totalBytes - retained : 0n, available);
     if (authorized) { offer.signal.throwIfAborted(); return; }
     if (picked) {
       const directory = await picked;
@@ -144,6 +151,17 @@ export class ReceiverStorage {
     })();
     try { await this.cleanupTask; }
     catch (error) { this.cleanupTask = undefined; throw error; }
+  }
+
+  async completedFiles(): Promise<ReceivedFile[]> {
+    if (!this.browser) return [];
+    return Promise.all(this.selectedFiles.map(async (entry) => {
+      const stored = await (await this.fileHandle(entry.path)).getFile();
+      const name = entry.path.split('/').at(-1) ?? entry.path;
+      // Wrapping the disk-backed File preserves lazy reads and restores the sender's MIME.
+      const file = new File([stored], name, { type: entry.mime, lastModified: stored.lastModified });
+      return { fileIndex: entry.fileIndex, path: entry.path, name, size: file.size, mime: file.type, file };
+    }));
   }
 
   get downloadUrl(): string | undefined { return this.browser ? `/__lantern_download/${this.rootName}` : undefined; }

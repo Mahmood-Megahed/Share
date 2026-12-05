@@ -5,13 +5,19 @@ import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SignalingClient, MemoryTrustedPeerStore, type SocketLike } from '@lantern/client-sdk';
-import { connectTransferPeer, createSourceTree, decodeFrame, FrameType, type TransferEngineOptions, type WritableDestination, type ResumeJournal, type TransferRecord } from '@lantern/transfer-core';
+import { connectTransferPeer, createSourceTree, decodeFrame, FrameType, type IncomingTransfer, type TransferEngineOptions, type WritableDestination, type ResumeJournal, type TransferRecord } from '@lantern/transfer-core';
 import { NodeDestination } from '@lantern/transfer-core/node';
 import { createSignalingServer } from '../src/server.js';
 import { loadConfig } from '../src/config.js';
 import { sdp } from './helpers.js';
 
 type Peer = Awaited<ReturnType<typeof connectTransferPeer>>;
+type AndroidStorageAdapterModule = {
+  AndroidStorageAdapter: new (plugin: object) => {
+    destination: WritableDestination;
+    prepare(offer: IncomingTransfer, automatic?: boolean, acceptedFileIndices?: readonly number[]): Promise<void>;
+  };
+};
 const clients: SignalingClient[] = [];
 const peers: Peer[] = [];
 const servers: ReturnType<typeof createSignalingServer>[] = [];
@@ -150,7 +156,7 @@ async function tcpFixture(destination: WritableDestination, senderOptions: Parti
 }
 
 function slowDestination(destination: NodeDestination) {
-  let written = 0, maxPending = 0, flushes = 0;
+  let written = 0, maxPending = 0, flushes = 0, pendingBytes = 0, queuedBytes = 0;
   const opens: bigint[] = [];
   const value: WritableDestination = {
     capabilities: destination.capabilities,
@@ -166,13 +172,16 @@ function slowDestination(destination: NodeDestination) {
       const flush = async () => {
         const batch = pending; pending = [];
         if (!batch.length) return;
+        const batchBytes = batch.reduce((sum, item) => sum + item.bytes.length, 0);
+        queuedBytes -= batchBytes;
         await new Promise((resolve) => setTimeout(resolve, 150));
         for (const item of batch) { await sink.write(item.offset, item.bytes); written = Number(item.offset) + item.bytes.length; }
+        pendingBytes -= batchBytes;
         flushes++;
       };
       return {
         id: sink.id,
-        async write(offset, bytes) { pending.push({ offset, bytes: bytes.slice() }); maxPending = Math.max(maxPending, pending.reduce((sum, item) => sum + item.bytes.length, 0)); },
+        async write(offset, bytes) { pending.push({ offset, bytes: bytes.slice() }); pendingBytes += bytes.length; queuedBytes += bytes.length; maxPending = Math.max(maxPending, queuedBytes); },
         flush,
         read, truncate,
         async checkpoint() { await flush(); return checkpoint(); },
@@ -181,7 +190,7 @@ function slowDestination(destination: NodeDestination) {
       };
     },
   };
-  return { destination: value, opens, written: () => written, maxPending: () => maxPending, flushes: () => flushes };
+  return { destination: value, opens, written: () => written, pendingBytes: () => pendingBytes, maxPending: () => maxPending, flushes: () => flushes };
 }
 
 describe('localhost to LAN TCP session integration', () => {
@@ -194,25 +203,25 @@ describe('localhost to LAN TCP session integration', () => {
     const progress: bigint[] = [];
     const fixture = await tcpFixture(slow.destination, { timeoutMs: 1000, progressIntervalMs: 1, onProgress(snapshot) {
       progress.push(snapshot.bytesTransferred);
-      expect(snapshot.bytesTransferred).toBeLessThanOrEqual(BigInt(slow.written()));
+      expect(snapshot.bytesTransferred).toBeLessThanOrEqual(BigInt(slow.written() + slow.pendingBytes()));
     } });
     const { sending, incoming } = await fixture.connect();
     const acks: bigint[] = [];
     const sendControl = incoming.connection.transport.control.send.bind(incoming.connection.transport.control);
     incoming.connection.transport.control.send = (buffer) => {
       const frame = decodeFrame(new Uint8Array(buffer), 'control');
-      if (frame.type === FrameType.FLOW_ACK) { expect(frame.offset).toBeLessThanOrEqual(BigInt(slow.written())); acks.push(frame.offset); }
+      if (frame.type === FrameType.FLOW_ACK) { expect(frame.offset).toBeLessThanOrEqual(BigInt(slow.written() + slow.pendingBytes())); acks.push(frame.offset); }
       sendControl(buffer);
     };
     const bytes = Uint8Array.from({ length: 2 * 1024 * KiB + 137 }, (_, index) => index % 251);
     let maxLead = 0;
-    const tree = sourceTree(bytes, (end) => { maxLead = Math.max(maxLead, end - slow.written()); });
+    const tree = sourceTree(bytes, (end) => { maxLead = Math.max(maxLead, end - slow.written() - slow.pendingBytes()); });
     const started = performance.now();
     const result = await sending.engine.sendTree(tree);
-    expect(performance.now() - started).toBeGreaterThan(1000); // More than one ACK stall interval overall.
+    expect(performance.now() - started).toBeGreaterThan(500); // Multiple delayed receiver flush batches overall.
     expect(maxLead).toBeLessThanOrEqual(256 * KiB);
-    expect(slow.maxPending()).toBeLessThanOrEqual(256 * KiB);
-    expect(slow.flushes()).toBeGreaterThanOrEqual(8);
+    expect(slow.maxPending()).toBeLessThanOrEqual(512 * KiB + 65_536);
+    expect(slow.flushes()).toBeGreaterThanOrEqual(4);
     expect(slow.flushes()).toBeLessThan(16); // Coalesced batches, not one bridge call per CHUNK.
     expect(acks.at(-1)).toBe(BigInt(bytes.length));
     expect(progress.some((offset) => offset > 0n && offset < BigInt(bytes.length))).toBe(true);
@@ -220,6 +229,93 @@ describe('localhost to LAN TCP session integration', () => {
     expect(result.receipts[0]?.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
     expect(fixture.sender.connectionStatus).toBe('online'); expect(fixture.receiver.connectionStatus).toBe('online');
   }, 15_000);
+
+  it('pipelines a selected 2.5 MiB Android-adapter transfer through the real LAN relay with bounded 512 KiB writes', async () => {
+    const { AndroidStorageAdapter } = await vi.importActual('../../client/src/android-storage.ts') as AndroidStorageAdapterModule;
+    const parent = await mkdtemp(join(tmpdir(), 'lan-tcp-android-')); directories.push(parent);
+    const stored = new Map<string, { path: string; size: number; bytes: Buffer }>();
+    const writeBatches: Array<{ path: string; size: number }> = [];
+    let nextHandle = 0;
+    const plugin = {
+      async getAvailableStorageBytes() { return { bytes: '10000000000' }; },
+      async checkpointDestination({ handle }: { handle: string }) { const item = stored.get(handle); return { offset: String(item?.bytes.length ?? 0) }; },
+      async readDestination({ handle, offset, length }: { handle: string; offset: string; length: number }) { const item = stored.get(handle); if (!item) throw new Error('missing destination'); return { data: item.bytes.subarray(Number(offset), Number(offset) + length).toString('base64') }; },
+      async reopenDestination({ handle, offset }: { handle: string; offset: string }) { const item = stored.get(handle); if (!item || item.bytes.length !== Number(offset)) throw new Error('invalid reopen'); return { handle, path: item.path }; },
+      async verifyDestination() { return { verified: true }; },
+      async pickFiles() { return { cancelled: true, entries: [] }; }, async pickFolder() { return { cancelled: true, entries: [] }; },
+      async readChunk() { throw new Error('not used'); }, async releaseSource() {}, async registerSharedFiles() { return { entries: [] }; },
+      async registerDirectory() {},
+      async createDestination({ path, size }: { path: string; size: string }) { const handle = `native-${nextHandle++}`; stored.set(handle, { path, size: Number(size), bytes: Buffer.alloc(0) }); return { handle, path }; },
+      async writeChunk({ handle, offset, data }: { handle: string; offset: string; data: string }) {
+        const item = stored.get(handle); if (!item) throw new Error('missing destination');
+        const bytes = Buffer.from(data, 'base64');
+        if (item.bytes.length !== Number(offset) || item.bytes.length + bytes.length > item.size) throw new Error('native write offset out of order');
+        item.bytes = Buffer.concat([item.bytes, bytes]); totalWrittenBytes += bytes.length; writeBatches.push({ path: item.path, size: bytes.length });
+      },
+      async commitDestination({ handle, size, sha256 }: { handle: string; size: string; sha256: string }) {
+        const item = stored.get(handle); if (!item || item.bytes.length !== Number(size)) throw new Error('native destination size mismatch');
+        const actual = createHash('sha256').update(item.bytes).digest('hex');
+        if (actual !== sha256) throw new Error('native destination SHA-256 mismatch');
+        return { path: item.path, size, sha256: actual, uri: `content://${handle}` };
+      },
+      async abortDestination({ handle }: { handle: string }) { stored.delete(handle); }, async openFile() {}, async showInDownloads() {},
+    };
+    const adapter = new AndroidStorageAdapter(plugin);
+    const sizes = [2 * 1024 * KiB, 333 * KiB, 512 * KiB + 37];
+    const names = ['a-selected.bin', 'b-skipped.bin', 'c-selected.bin'];
+    const sourceReads = new Map<number, number>();
+    let totalReadBytes = 0, totalWrittenBytes = 0, maxReadLead = 0;
+    const tree = createSourceTree(names.map((path, fileIndex) => ({ kind: 'file' as const, path, mime: '', source: {
+      id: `android-pipeline-${fileIndex}`, size: BigInt(sizes[fileIndex]!),
+      async read(offset, max) {
+        sourceReads.set(fileIndex, (sourceReads.get(fileIndex) ?? 0) + max);
+        const start = Number(offset), end = Math.min(Number(offset) + max, sizes[fileIndex]!);
+        totalReadBytes += end - start;
+        maxReadLead = Math.max(maxReadLead, totalReadBytes - totalWrittenBytes);
+        return Uint8Array.from({ length: end - start }, (_, index) => ((start + index) * 7 + fileIndex * 13) % 251);
+      },
+      async close() {},
+    } })));
+    const progress: Array<{ bytesTransferred: bigint; totalBytes: bigint; totalFiles: number; speedBytesPerSec: number; state: string }> = [];
+    const fixture = await tcpFixture(adapter.destination, { receiveWindowBytes: 2 * 1024 * KiB }, {
+      receiveWindowBytes: 2 * 1024 * KiB, progressIntervalMs: 1,
+      onProgress(snapshot) { progress.push(snapshot); },
+      onIncoming: async (offer) => { await adapter.prepare(offer, false, [0, 2]); return { acceptedFileIndices: [0, 2] }; },
+    });
+    const { sending, incoming } = await fixture.connect();
+    const rawChunks = new Map<number, number>();
+    const sendData = sending.connection.transport.data.send.bind(sending.connection.transport.data);
+    sending.connection.transport.data.send = (buffer) => {
+      const frame = decodeFrame(new Uint8Array(buffer), 'data');
+      if (frame.type === FrameType.CHUNK) rawChunks.set(frame.fileIndex, (rawChunks.get(frame.fileIndex) ?? 0) + 1);
+      sendData(buffer);
+    };
+    try {
+      const result = await sending.engine.sendTree(tree);
+      const selectedBytes = BigInt(sizes[0]! + sizes[2]!);
+      expect(result.receipts.map((receipt) => receipt.path)).toEqual([names[0], names[2]]);
+      expect(sourceReads.has(1)).toBe(false);
+      expect(stored.get('native-0')?.bytes).toHaveLength(sizes[0]!);
+      expect(stored.get('native-1')?.bytes).toHaveLength(sizes[2]!);
+      for (const [fileIndex, handle] of [[0, 'native-0'], [2, 'native-1']] as const) {
+        const expected = Buffer.from(Uint8Array.from({ length: sizes[fileIndex]! }, (_, index) => (index * 7 + fileIndex * 13) % 251));
+        const batches = writeBatches.filter((batch) => batch.path === names[fileIndex]);
+        expect(stored.get(handle)?.bytes).toEqual(expected);
+        expect(batches.reduce((total, batch) => total + batch.size, 0)).toBe(sizes[fileIndex]);
+        expect(batches.every((batch) => batch.size <= 512 * KiB)).toBe(true);
+        expect(batches.length).toBeLessThan(rawChunks.get(fileIndex) ?? 0);
+        expect(result.receipts.find((receipt) => receipt.path === names[fileIndex])?.sha256).toBe(createHash('sha256').update(expected).digest('hex'));
+      }
+      expect(maxReadLead).toBeGreaterThan(256 * KiB);
+      expect(maxReadLead).toBeLessThanOrEqual(2 * 1024 * KiB + 512 * KiB);
+      expect(progress.at(-1)).toMatchObject({ bytesTransferred: selectedBytes, totalBytes: selectedBytes, totalFiles: 2 });
+      const verifying = progress.find((snapshot) => snapshot.state === 'verifying' && snapshot.bytesTransferred === selectedBytes);
+      const complete = progress.findLast((snapshot) => snapshot.state === 'complete');
+      expect(verifying?.speedBytesPerSec).toBeGreaterThan(0);
+      expect(complete?.speedBytesPerSec).toBe(verifying?.speedBytesPerSec);
+      expect(sending.transportKind).toBe('lan-tcp'); expect(incoming.transportKind).toBe('lan-tcp');
+    } finally { await Promise.all([sending.close(), incoming.close()]); }
+  }, 30_000);
 
   it('resumes a real TCP disconnect from the durable offset and verifies the complete SHA-256', async () => {
     const parent = await mkdtemp(join(tmpdir(), 'lan-tcp-resume-')); directories.push(parent);

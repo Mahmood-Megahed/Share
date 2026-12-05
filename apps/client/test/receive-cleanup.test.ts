@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { IncomingTransfer } from '@lantern/transfer-core';
+import { buildManifest, type IncomingTransfer } from '@lantern/transfer-core';
 import { ReceiverStorage } from '../src/storage';
 import { ClientRuntime } from '../src/runtime';
 afterEach(() => vi.unstubAllGlobals());
@@ -12,7 +12,7 @@ function fixture() {
     serviceWorker: { register: async () => ({}), ready: Promise.resolve(), controller: {} },
   });
   const controller = new AbortController();
-  const offer = { transferId: 'test-transfer', manifest: { totalBytes: 20n }, signal: controller.signal } as IncomingTransfer;
+  const offer: IncomingTransfer = { transferId: 'test-transfer', manifest: buildManifest([{ kind: 'file', fileIndex: 0, path: 'test.bin', size: '20', mime: 'application/octet-stream' }]), peerIdentity: 'peer', resume: false, signal: controller.signal };
   return { storage: new ReceiverStorage(), offer, removeEntry, controller, inbox };
 }
 describe('incomplete receive cleanup', () => {

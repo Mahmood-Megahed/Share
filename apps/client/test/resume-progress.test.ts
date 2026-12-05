@@ -90,7 +90,7 @@ describe('space guard', () => {
     const getDirectory = vi.fn();
     vi.stubGlobal('navigator', { storage: { estimate: async () => ({ quota: 10, usage: 0 }), getDirectory } });
     const storage = new ReceiverStorage();
-    const offer = { transferId: id, manifest: { totalBytes: 100n }, signal: new AbortController().signal } as IncomingTransfer;
+    const offer: IncomingTransfer = { transferId: id, manifest: buildManifest([{ kind: 'file', fileIndex: 0, path: 'file', size: '100', mime: '' }]), peerIdentity: 'peer', resume: false, signal: new AbortController().signal };
     await expect(storage.prepare(offer, true)).rejects.toThrow('Not enough storage');
     expect(getDirectory).not.toHaveBeenCalled();
   });

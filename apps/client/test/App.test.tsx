@@ -37,7 +37,7 @@ describe('transport settings and indicator', () => {
     expect(toggle.checked).toBe(false);
     await userEvent.click(toggle);
     expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
-    expect(screen.getByText('LanShare v1.0.3')).toBeTruthy();
+    expect(screen.getByText('LanShare v1.0.4')).toBeTruthy();
   });
 
   it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {
@@ -175,12 +175,61 @@ describe('Phase 4B client', () => {
     render(<App runtime={runtime} />);
     expect(screen.getByRole('dialog', { name: 'Wants to share with you' })).toBeTruthy();
     expect(screen.getByText('message.txt')).toBeTruthy();
+    expect(screen.queryByRole('checkbox', { name: 'Select all' })).toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'message.txt' }) as HTMLInputElement).checked).toBe(true);
     expect(screen.getAllByText('2 B').length).toBeGreaterThan(0);
     expect(screen.getByText(/Request expires in/u)).toBeTruthy();
-    await userEvent.click(screen.getByRole('button', { name: 'Accept' }));
-    expect(runtime.accept).toHaveBeenCalledOnce();
+    await userEvent.click(screen.getByRole('button', { name: 'Accept 1 of 1 files (2 B)' }));
+    expect(runtime.accept).toHaveBeenCalledExactlyOnceWith([0]);
   });
 });
+describe('receive file selection and downloads', () => {
+  it.each([['en', 'Select all', '3 of 3 files selected', 'Accept', 'of', 'files'], ['ar', 'تحديد الكل', '3 من 3 ملفات محددة', 'قبول', 'من', 'ملفات']] as const)('selects every file initially and submits original indices in %s', async (language, selectAll, summary, accept, of, files) => {
+    localStorage.setItem('lantern.language', language);
+    const tree = selectFiles([new File(['aa'], 'a.txt'), new File(['bbb'], 'b.txt'), new File(['cccc'], 'c.txt')]);
+    const runtime = model({ incoming: { peer: device, expiresAt: Date.now() + 60000, offer: { transferId: 'selection', manifest: tree.manifest, peerIdentity: device.id, resume: false, signal: new AbortController().signal } } });
+    render(<App runtime={runtime} />);
+    expect(screen.getByText(summary)).toBeTruthy();
+    expect((screen.getByRole('checkbox', { name: 'a.txt' }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole('button', { name: `${accept} 3 ${of} 3 ${files} (9 B)` })).toBeTruthy();
+    await userEvent.click(screen.getByRole('checkbox', { name: selectAll }));
+    expect((screen.getByRole('button', { name: `${accept} 0 ${of} 3 ${files} (0 B)` }) as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.click(screen.getByRole('checkbox', { name: 'c.txt' }));
+    expect(screen.getByText(language === 'en' ? '1 of 3 files selected' : '1 من 3 ملفات محددة')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain('4 B');
+    await userEvent.click(screen.getByRole('button', { name: `${accept} 1 ${of} 3 ${files} (4 B)` }));
+    expect(runtime.accept).toHaveBeenCalledExactlyOnceWith([2]);
+  });
+  it.each([['en', 'image/png', 'original.png', 'Download File'], ['ar', 'image/svg+xml', 'original.svg', 'تنزيل الملف']] as const)('offers one completed %s image with its original filename and cleans its object URL', async (language, mime, name, downloadFile) => {
+    localStorage.setItem('lantern.language', language);
+    const create = vi.fn(() => 'blob:photo'); const revoke = vi.fn();
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: create, revokeObjectURL: revoke }));
+    const file = new File(['img'], name, { type: mime });
+    const active = { id: 'complete', peer: device, direction: 'receive', state: 'complete', primaryName: name, fileCount: 1, folderCount: 0, totalBytes: '3', verified: true, progress: null, downloadUrl: '/zip', receivedFiles: [{ fileIndex: 2, path: `photos/${name}`, name, size: 3, mime, file }] } as TransferView;
+    const view = render(<App runtime={model({ active })} />);
+    const link = await screen.findByRole('link', { name: `${downloadFile} ${name}` });
+    expect(link.textContent).toBe(downloadFile);
+    expect(link.getAttribute('href')).toBe('blob:photo');
+    expect(link.getAttribute('download')).toBe(name);
+    expect(link.getAttribute('type')).toBe(mime);
+    expect(screen.getByRole('img', { name }).getAttribute('src')).toBe('blob:photo');
+    expect(screen.queryByRole('link', { name: language === 'en' ? 'Download All as ZIP' : 'تنزيل الكل (ZIP)' })).toBeNull();
+    view.rerender(<App runtime={model()} />);
+    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:photo');
+    view.unmount(); expect(revoke).toHaveBeenCalledTimes(1);
+  });
+  it.each([['en', 'Download All as ZIP', 'Download File b.txt'], ['ar', 'تنزيل الكل (ZIP)', 'تنزيل الملف b.txt']] as const)('keeps a ZIP action for multiple files and individual compact original downloads in %s', async (language, downloadAll, downloadFile) => {
+    localStorage.setItem('lantern.language', language);
+    let index = 0; const revoke = vi.fn();
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: () => `blob:${++index}`, revokeObjectURL: revoke }));
+    const active = { id: 'multiple', peer: device, direction: 'receive', state: 'complete', primaryName: 'a.txt', fileCount: 2, folderCount: 0, totalBytes: '2', verified: true, progress: null, downloadUrl: '/zip', receivedFiles: ['a.txt', 'b.txt'].map((name, fileIndex) => ({ fileIndex, path: name, name, size: 1, mime: 'text/plain', file: new File(['x'], name, { type: 'text/plain' }) })) } as TransferView;
+    const view = render(<App runtime={model({ active })} />);
+    expect(screen.getByRole('link', { name: downloadAll }).getAttribute('href')).toBe('/zip');
+    expect((await screen.findByRole('link', { name: downloadFile })).getAttribute('download')).toBe('b.txt');
+    view.unmount(); expect(revoke).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('composer keyboard controls', () => {
   it('appends more files and submits the chosen peer with Ctrl+Enter', async () => {
     const runtime = model(); render(<App runtime={runtime} />);

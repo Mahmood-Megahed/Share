@@ -4,7 +4,8 @@ import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import { ArrowUpRight, Check, File as FileIcon, Folder, Globe, Laptop, LoaderCircle, Monitor, Moon, Pencil, Radio, Settings2, ShieldCheck, Smartphone, Sun, Tablet, Wifi, X } from 'lucide-react';
 import type { Device } from '@lantern/client-sdk';
 import { isTextManifest, MAX_TEXT_BYTES, type SourceTree } from '@lantern/transfer-core';
-import type { ClientModel, ClientSnapshot, PlatformAdapter, TransferHistoryEntry, TransferView } from './runtime';
+import type { ClientModel, ClientSnapshot, IncomingView, PlatformAdapter, TransferHistoryEntry, TransferView } from './runtime';
+import type { ReceivedFile } from './storage';
 import { formatBytes, formatEta, formatSpeed, readPreference, savePreference, words, type Language } from './preferences';
 import { canForwardHistory, filterHistory, formatLanSavings, forwardHistory, type HistoryFilter } from './history';
 import { StagingPreview, DiagnosticsCard } from './composer-polish';
@@ -50,6 +51,36 @@ function DeviceCard({ device, onClick, t, disabled = false }: { device: Device; 
   const content = <><span className='device-symbol'><DeviceIcon type={device.type} /></span><span className='device-copy'><strong dir='auto'>{device.name}</strong><span className='device-meta'><span className='os-badge'>{device.os}</span><span className='live-dot' />{t.online}</span></span>{onClick && <ArrowUpRight size={18} className='device-arrow' aria-hidden='true' />}</>;
   return onClick ? <button className='device-card' onClick={onClick} disabled={disabled}>{content}</button> : <div className='device-card'>{content}</div>;
 }
+function ReceivedDownload({ item, single, t }: { item: ReceivedFile; single: boolean; t: Text }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    const objectUrl = URL.createObjectURL(item.file);
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [item.file]);
+  return <li className={single ? 'received-file received-single' : 'received-file'}>
+    {single && item.mime.startsWith('image/') && url && <img className='received-thumbnail' src={url} alt={item.name} loading='lazy' decoding='async' />}
+    <span className='received-file-name'><bdi>{item.path}</bdi><small dir='ltr'>{formatBytes(item.size)}</small></span>
+    {url && <a className={single ? 'primary-button' : 'quiet-button compact-download'} href={url} download={item.name} type={item.mime} aria-label={`${t.downloadFile} ${item.name}`}>{t.downloadFile}</a>}
+  </li>;
+}
+function IncomingConsent({ incoming, runtime, t, now }: { incoming: IncomingView; runtime: ClientModel; t: Text; now: number }) {
+  const files = incoming.offer.manifest.entries.filter((entry) => entry.kind === 'file');
+  const [selected, setSelected] = useState(() => new Set(files.map((file) => file.fileIndex)));
+  const [accepting, setAccepting] = useState(false);
+  const selectAll = useRef<HTMLInputElement>(null);
+  const selectedFiles = files.filter((file) => selected.has(file.fileIndex));
+  const selectedBytes = selectedFiles.reduce((total, file) => total + BigInt(file.size), 0n);
+  useEffect(() => { if (selectAll.current) selectAll.current.indeterminate = selected.size > 0 && selected.size < files.length; }, [selected, files.length]);
+  return <Sheet title={t.incoming} onClose={() => runtime.decline()}>
+    <div className='incoming-sender'><span className='device-symbol'><DeviceIcon type={incoming.peer.type} /></span><div><h2 dir='auto'>{incoming.peer.name}</h2><span className='os-badge'>{incoming.peer.os}</span></div></div>
+    <div className='selection-summary' role='status' aria-live='polite'>{isTextManifest(incoming.offer.manifest) && <strong>{t.textDrop}</strong>}<span>{selectedFiles.length} {t.of} {files.length} {t.filesSelected}</span><strong dir='ltr'>{formatBytes(selectedBytes)}</strong></div>
+    {files.length >= 2 && <label className='incoming-select-all'><input ref={selectAll} type='checkbox' checked={selected.size === files.length} disabled={accepting} onChange={(event) => setSelected(new Set(event.target.checked ? files.map((file) => file.fileIndex) : []))} />{t.selectAll}</label>}
+    <ul className='file-preview incoming-files'>{files.map((entry) => <li key={entry.fileIndex}><label><input type='checkbox' aria-label={entry.path} checked={selected.has(entry.fileIndex)} disabled={accepting} onChange={(event) => { const next = new Set(selected); if (event.target.checked) next.add(entry.fileIndex); else next.delete(entry.fileIndex); setSelected(next); }} /><FileIcon size={16} aria-hidden='true' /><bdi>{entry.path}</bdi><small dir='ltr'>{formatBytes(BigInt(entry.size))}</small></label></li>)}</ul>
+    <p className='consent-note'>{t.consentHint}</p><p className='expiry'>{t.expires} {Math.max(0, Math.ceil((incoming.expiresAt - now) / 1000))}s</p>
+    <div className='consent-actions'><button autoFocus className='secondary-button' onClick={() => runtime.decline()}>{t.decline}</button><button className='primary-button' disabled={accepting || selectedFiles.length === 0 || now >= incoming.expiresAt} onClick={() => { setAccepting(true); void runtime.accept(selectedFiles.map((file) => file.fileIndex)).finally(() => setAccepting(false)); }}>{accepting ? t.storage : `${t.accept} ${selectedFiles.length} ${t.of} ${files.length} ${t.files} (${formatBytes(selectedBytes)})`}</button></div>
+  </Sheet>;
+}
 function Transfer({ transfer, t, language, cancel, resume, discard }: { transfer: TransferView; t: Text; language: Language; cancel: () => void; resume?: (() => void) | undefined; discard?: (() => void) | undefined }) {
   const p = transfer.progress;
   const done = transfer.state === 'complete';
@@ -63,11 +94,11 @@ function Transfer({ transfer, t, language, cancel, resume, discard }: { transfer
     <div className='progress-track' role='progressbar' aria-valuemin={0} aria-valuemax={100} aria-valuenow={completed} aria-label={t.completed}><motion.div animate={{ width: `${completed}%` }} transition={{ duration: 0.25, ease: 'linear' }} /></div>
     <p className='percentages'>{language === 'ar' ? `${t.completed} ${completed}% · ${t.remaining} ${remaining}%` : `${completed}% ${t.completed} · ${remaining}% ${t.remaining}`}</p>
     <div className='transfer-metrics'><div><span>{t.speed}</span><strong dir='ltr'>{formatSpeed(p?.speedBytesPerSec ?? 0, language)}</strong></div><div><span>{t.eta}</span><strong dir='ltr'>{formatEta(done ? 0 : p?.etaSeconds ?? null, language)}</strong></div></div>
-    {transfer.kind === 'text' && <p className='muted'>{t.textDrop}</p>}{p && transfer.kind !== 'text' && <div className='current-file'><FileIcon size={15} /><span dir='auto'>{p.currentFileName}</span><small>{t.file} {Math.min(p.currentFileIndex + 1, p.totalFiles)} {t.of} {p.totalFiles}</small></div>}
+    {transfer.kind === 'text' && <p className='muted'>{t.textDrop}</p>}{p && transfer.kind !== 'text' && <div className='current-file'><FileIcon size={15} /><span dir='auto'>{p.currentFileName}</span><small>{t.file} {Math.min(transfer.acceptedFileIndices ? transfer.acceptedFileIndices.indexOf(p.currentFileIndex) + 1 : p.currentFileIndex + 1, p.totalFiles)} {t.of} {p.totalFiles}</small></div>}
     {transfer.detail && <p role='alert'>{transfer.detail}</p>}
     {transfer.resumable && <div><p role='status'>{transfer.reconnecting ? (language === 'ar' ? `توقف عند ${completed}% — جاري محاولة الاستكمال...` : `Interrupted at ${completed}% — Reconnecting to resume...`) : ''}</p><button className='primary-button' onClick={resume} disabled={transfer.reconnecting}>{language === 'ar' ? `استكمال من ${completed}%` : `Resume from ${completed}%`}</button><button className='secondary-button' onClick={discard}>{language === 'ar' ? 'إلغاء وحذف' : 'Discard'}</button></div>}
     {done && <div className='verified'><ShieldCheck size={17} />{t.verified}</div>}
-    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <><p className='muted text-sm'>{transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.downloadUrl && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}</>}
+    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <><p className='muted text-sm'>{transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.receivedFiles && <ul className='received-files'>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.receivedFiles?.length === 1} t={t} />)}</ul>}{transfer.downloadUrl && transfer.fileCount > 1 && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}</>}
   </motion.section>;
 }
 function QrDisplay({ payload, label }: { payload: string; label: string }) {
@@ -251,7 +282,7 @@ function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; 
     <h2 className='settings-subtitle'>{language === 'ar' ? 'البيانات المنقولة محليًا' : 'Offline transfers'}</h2>
     <p className='muted settings-empty' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
     <button className='quiet-button' onClick={() => runtime.resetLanBytesSaved?.()}>{language === 'ar' ? 'إعادة تعيين العداد' : 'Reset data-saved counter'}</button>
-    <small className='settings-version' dir='ltr'>LanShare v1.0.3</small>
+    <small className='settings-version' dir='ltr'>LanShare v1.0.4</small>
   </Sheet>;
 }
 function HistorySection({ history, runtime, t, language, adapter, android, busy, onForward }: { history: readonly TransferHistoryEntry[]; runtime: ClientModel; t: Text; language: Language; adapter?: PlatformAdapter | undefined; android: boolean; busy: boolean; onForward: (entry: TransferHistoryEntry) => Promise<void> }) {
@@ -298,7 +329,6 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   const [dragging, setDragging] = useState(false);
   const [localError, setLocalError] = useState(false);
   const [textError, setTextError] = useState(false);
-  const [accepting, setAccepting] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [pairing, setPairing] = useState(false);
   const [settings, setSettings] = useState(false);
@@ -498,7 +528,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     {pairing && !state.pairRequest && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}
     {state.pairRequest && <PairRequestSheet request={state.pairRequest} runtime={runtime} t={t} now={now} />}
     {settings && <SettingsSheet state={state} runtime={runtime} t={t} onClose={() => setSettings(false)} />}
-    {incoming && <Sheet title={t.incoming} onClose={() => runtime.decline()}><div className='incoming-sender'><span className='device-symbol'><DeviceIcon type={incoming.peer.type} /></span><div><h2 dir='auto'>{incoming.peer.name}</h2><span className='os-badge'>{incoming.peer.os}</span></div></div><div className='selection-summary'>{isTextManifest(incoming.offer.manifest) && <strong>{t.textDrop}</strong>}<span>{incoming.offer.manifest.fileCount} {t.files} · {incoming.offer.manifest.entries.filter((entry) => entry.kind === 'directory').length} {t.foldersLabel}</span><strong dir='ltr'>{formatBytes(incoming.offer.manifest.totalBytes)}</strong></div><ul className='file-preview'>{incoming.offer.manifest.entries.map((entry) => <li key={entry.path}>{entry.kind === 'directory' ? <Folder size={16} /> : <FileIcon size={16} />}<bdi>{entry.path}</bdi>{entry.kind === 'file' && <small dir='ltr'>{formatBytes(BigInt(entry.size))}</small>}</li>)}</ul><p className='consent-note'>{t.consentHint}</p><p className='expiry'>{t.expires} {Math.max(0, Math.ceil((incoming.expiresAt - now) / 1000))}s</p><div className='consent-actions'><button autoFocus className='secondary-button' onClick={() => runtime.decline()}>{t.decline}</button><button className='primary-button' disabled={accepting || now >= incoming.expiresAt} onClick={() => { setAccepting(true); void runtime.accept().finally(() => setAccepting(false)); }}>{accepting ? t.storage : t.accept}</button></div></Sheet>}
+    {incoming && <IncomingConsent key={incoming.offer.transferId} incoming={incoming} runtime={runtime} t={t} now={now} />}
     {renaming && !selection && !incoming && <Sheet title={t.rename} onClose={() => setRenaming(false)}><form onSubmit={(event) => { event.preventDefault(); runtime.rename(draft); setRenaming(false); }}><label className='input-label' htmlFor='device-name'>{t.thisDevice}</label><input autoFocus id='device-name' className='name-input' value={draft} maxLength={48} required onChange={(event) => setDraft(event.target.value)} /><button className='primary-button w-full' type='submit'>{t.save}</button></form></Sheet>}
     <AnimatePresence>{dragging && <motion.div className='drop-overlay' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><div><ArrowUpRight size={48} /><h2>{t.dropTitle}</h2><p>{t.dropHint}</p></div></motion.div>}</AnimatePresence>
   </div></MotionConfig>;

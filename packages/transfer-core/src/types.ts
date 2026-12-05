@@ -26,7 +26,7 @@ export interface FileResumeRecord {
 }
 export interface TransferRecord {
   transferId: string; peerIdentity: string; manifest: Manifest;
-  files: FileResumeRecord[]; updatedAt: number;
+  files: FileResumeRecord[]; acceptedFileIndices?: number[]; updatedAt: number;
 }
 export interface ResumeJournal {
   load(transferId: string): Promise<TransferRecord | undefined>;
@@ -77,7 +77,7 @@ export interface ProgressSnapshot {
   transferId: string; bytesTransferred: bigint; totalBytes: bigint; completedPercent: number;
   remainingPercent: number; speedBytesPerSec: number; etaSeconds: number | null;
   currentFileIndex: number; totalFiles: number; currentFileName: string; state: TransferState;
-  verifiedFiles: number;
+  verifiedFiles: number; acceptedFileIndices?: number[];
 }
 export interface TransferResult { transferId: string; manifestHash: string; receipts: readonly CommitReceipt[]; }
 export type TransferEvent =
@@ -86,13 +86,18 @@ export type TransferEvent =
   | { type: 'state'; transferId: string; state: TransferState }
   | { type: 'progress'; snapshot: ProgressSnapshot }
   | { type: 'error'; error: Error; transferId?: string };
-export interface IncomingTransfer { transferId: string; manifest: Manifest; peerIdentity: string; resume: boolean; signal: AbortSignal; }
+export interface IncomingTransfer {
+  transferId: string; manifest: Manifest; peerIdentity: string; resume: boolean; signal: AbortSignal;
+  acceptedFileIndices?: number[];
+}
+export interface IncomingConsent { acceptedFileIndices: number[]; }
+export type IncomingConsentResult = boolean | IncomingConsent;
 export interface TransferEngineOptions {
   transport: TransferTransport;
   destination?: WritableDestination;
   journal?: ResumeJournal;
   peerIdentity?: string;
-  onIncoming?: (offer: IncomingTransfer) => boolean | Promise<boolean>;
+  onIncoming?: (offer: IncomingTransfer) => IncomingConsentResult | Promise<IncomingConsentResult>;
   onProgress?: (snapshot: ProgressSnapshot) => void;
   onError?: (error: Error) => void;
   timeoutMs?: number;

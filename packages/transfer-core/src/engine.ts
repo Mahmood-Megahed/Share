@@ -8,8 +8,8 @@ import { validateManifest, pageManifest } from './manifest.js';
 import { ProgressTracker } from './progress.js';
 import type { SourceTree } from './source-tree.js';
 import type {
-  CommitReceipt, FileEntry, FileResumeRecord, IncomingTransfer, Manifest, ReadableSource,
-  ResumeJournal, SendOptions, TransferEngineOptions, TransferEvent, TransferResult, TransferState,
+  CommitReceipt, FileEntry, FileResumeRecord, IncomingConsentResult, IncomingTransfer, Manifest, ReadableSource,
+  ResumeJournal, SendOptions, TransferEngineOptions, TransferEvent, TransferRecord, TransferResult, TransferState,
   TransferTransport, WritableSink,
 } from './types.js';
 
@@ -20,9 +20,9 @@ const DATA_HIGH_WATER = 512 * KiB;
 const DATA_LOW_WATER = 128 * KiB;
 const DEFAULT_WINDOW = 256 * KiB;
 const MIN_WINDOW = 64 * KiB;
-const MAX_WINDOW = 512 * KiB;
+const MAX_WINDOW = 2 * 1024 * KiB;
 const ACK_BATCH_BYTES = 256 * KiB;
-const ACK_BATCH_MS = 150;
+const ACK_BATCH_MS = 100;
 const MAX_TOTAL_FRAME = 256 * KiB;
 const MAX_HELLO_FRAME = 16 * KiB;
 const DEFAULT_IO_TIMEOUT = 30_000;
@@ -77,6 +77,9 @@ interface BaseTransfer {
   records: Map<number, FileResumeRecord>;
   progress?: ProgressTracker;
   progressBytes: bigint;
+  progressTotalBytes: bigint;
+  progressTotalFiles: number;
+  selectedFileIndices: Set<number>;
   verifiedFiles: number;
 }
 interface SendFileState {
@@ -120,6 +123,8 @@ interface ReceiveFileState {
   finalizing: boolean;
   lastFlowAckOffset: bigint;
   lastFlowAckAt: number;
+  lastSinkFlushOffset: bigint;
+  lastSinkFlushAt: number;
   checkpointOffset: bigint;
   checkpointAt: number;
 }
@@ -131,8 +136,10 @@ interface ReceiverTransfer extends BaseTransfer {
   currentFile: ReceiveFileState | undefined;
   preparedResume: { record: FileResumeRecord; sink: WritableSink; hash: ReturnType<typeof createSha256> } | undefined;
   resumeRequested: boolean;
+  resumeSelection?: Set<number>;
+  consentRequest?: Deferred<IncomingConsentResult>;
   directoriesCreated: boolean;
-  journalRecord?: { transferId: string; peerIdentity: string; manifest: Manifest; files: FileResumeRecord[]; updatedAt: number };
+  journalRecord?: TransferRecord;
 }
 
 type ActiveTransfer = SenderTransfer | ReceiverTransfer;
@@ -229,6 +236,34 @@ function fileEntries(manifest: Manifest): FileEntry[] {
   return manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file');
 }
 
+function validateAcceptedFileIndices(manifest: Manifest, requested?: readonly number[], locked?: ReadonlySet<number>): number[] {
+  const files = fileEntries(manifest);
+  let selected: Set<number>;
+  if (requested === undefined) selected = locked ? new Set(locked) : new Set(files.map((file) => file.fileIndex));
+  else {
+    if (!Array.isArray(requested) || requested.length === 0 || requested.length > files.length || new Set(requested).size !== requested.length) {
+      throw new TransferError('INVALID_MANIFEST', 'Accepted file indices must be a nonempty unique subset of the manifest');
+    }
+    selected = new Set(requested);
+    if ([...selected].some((index) => !Number.isSafeInteger(index) || !files.some((file) => file.fileIndex === index))) {
+      throw new TransferError('INVALID_MANIFEST', 'Accepted file indices must be a subset of the manifest');
+    }
+  }
+  if (locked && (selected.size !== locked.size || [...selected].some((index) => !locked.has(index)))) {
+    throw new TransferError('INVALID_MANIFEST', 'Resume must retain the original accepted file selection');
+  }
+  return files.filter((file) => selected.has(file.fileIndex)).map((file) => file.fileIndex);
+}
+
+function selectedFileEntries(manifest: Manifest, selected: ReadonlySet<number>): FileEntry[] {
+  return fileEntries(manifest).filter((entry) => selected.has(entry.fileIndex));
+}
+
+function selectedTotals(manifest: Manifest, selected: ReadonlySet<number>): { bytes: bigint; files: number } {
+  const entries = selectedFileEntries(manifest, selected);
+  return { bytes: entries.reduce((total, entry) => total + BigInt(entry.size), 0n), files: entries.length };
+}
+
 function validateReceipt(receipt: CommitReceipt, expected: { path: string; size: bigint; sha256: string }): void {
   if (!receipt || typeof receipt.path !== 'string' || receipt.path.length === 0 || utf8.encode(receipt.path).byteLength > 1024 || receipt.size !== expected.size || receipt.sha256 !== expected.sha256) {
     throw new TransferError('COMMIT_UNCERTAIN', 'Destination commit receipt does not match the verified file');
@@ -307,6 +342,15 @@ export class TransferEngine {
     return () => this.listeners.delete(listener);
   }
 
+  async acceptIncomingOffer(offerId: string, acceptedFileIndices?: number[]): Promise<void> {
+    const tx = this.active;
+    if (!tx || tx.kind !== 'receive' || tx.id !== offerId || this.stateValue !== 'awaiting-consent' || !tx.consentRequest || tx.consentRequest.settled) {
+      throw new TransferError('UNEXPECTED_STATE', 'No matching incoming offer is awaiting consent');
+    }
+    if (acceptedFileIndices !== undefined) validateAcceptedFileIndices(tx.manifest, acceptedFileIndices, tx.resumeSelection);
+    tx.consentRequest.resolve(acceptedFileIndices === undefined ? true : { acceptedFileIndices: [...acceptedFileIndices] });
+  }
+
   async sendTree(tree: SourceTree, options: SendOptions = {}): Promise<TransferResult> {
     try { return await this.send(tree.manifest, new Map(tree.sources.map((source, index) => [index, source])), options); }
     finally { if (this.stateValue !== 'interrupted') await tree.close(); }
@@ -327,9 +371,11 @@ export class TransferEngine {
     throwIfAborted(sendOptions.signal);
     if (this.closed || this.fatalError) throw this.fatalError ?? new TransferError('LINK_INTERRUPTED', 'Transfer engine is closed');
     if (this.active) throw new TransferError('BUSY', 'Only one transfer may be active on a peer connection');
+    const initialSelection = validateAcceptedFileIndices(manifest);
     const tx: SenderTransfer = {
       kind: 'send', id, manifest, controller, receipts: [], records: new Map((record?.files ?? []).map((file) => [file.fileIndex, file])),
-      progressBytes: 0n, verifiedFiles: 0, sources, peerHello: this.remoteHello!, currentFile: undefined, wakeCredit: new Set(),
+      progressBytes: 0n, progressTotalBytes: manifest.totalBytes, progressTotalFiles: manifest.fileCount,
+      selectedFileIndices: new Set(initialSelection), verifiedFiles: 0, sources, peerHello: this.remoteHello!, currentFile: undefined, wakeCredit: new Set(),
     };
     this.active = tx;
     this.setState('awaiting-consent', id);
@@ -343,7 +389,11 @@ export class TransferEngine {
         if (!this.options.journal || !record) throw new TransferError('UNSUPPORTED_SINK', 'Sender resume requires a persisted local journal record');
         const answer = this.waitFrame([FrameType.RESUME_STATE], id, undefined, controller.signal, this.consentTimeoutMs);
         await this.sendControl(FrameType.RESUME_QUERY, id, SENTINEL_FILE_INDEX, 0n, 'RESUME_QUERY', { manifestHash: manifest.hash }, controller.signal);
-        tx.peerStates = parseResumeState(await answer, manifest, this.getNegotiated().controlBytes);
+        const resumeState = parseResumeState(await answer, manifest, this.getNegotiated().controlBytes);
+        const savedSelection = validateAcceptedFileIndices(manifest, record?.acceptedFileIndices);
+        if (record?.acceptedFileIndices && (savedSelection.length !== resumeState.acceptedFileIndices.length || savedSelection.some((index) => !resumeState.acceptedFileIndices.includes(index)))) throw new TransferError('LINK_INTERRUPTED', 'Resume selection does not match the sender checkpoint');
+        this.applySelection(tx, resumeState.acceptedFileIndices);
+        tx.peerStates = resumeState.files;
       } else {
         if (!manifest.entries.length) throw new TransferError('INVALID_MANIFEST', 'An empty selection cannot be transferred');
         const response = this.waitFrame([FrameType.ACCEPT, FrameType.DECLINE], id, undefined, controller.signal, this.consentTimeoutMs);
@@ -359,6 +409,8 @@ export class TransferEngine {
         if (accepted.manifestHash !== manifest.hash || accepted.chunkPayloadBytes > this.getNegotiated().chunkBytes || accepted.controlPayloadBytes > this.getNegotiated().controlBytes || accepted.receiveWindowBytes < accepted.chunkPayloadBytes || accepted.receiveWindowBytes > this.localHello.receiveWindowBytes || (!accepted.sink.streamToDisk && !isTextManifest(manifest)) || !accepted.sink.commitReceipt || (manifest.entries.some((entry) => entry.kind === 'directory') && !accepted.sink.preserveDirectories)) {
           throw new TransferError('UNSUPPORTED_SINK', 'Receiver acceptance is inconsistent with negotiated capabilities');
         }
+        const acceptedIndices = validateAcceptedFileIndices(manifest, accepted.acceptedFileIndices);
+        this.applySelection(tx, acceptedIndices);
         this.negotiated = { ...this.getNegotiated(), chunkBytes: accepted.chunkPayloadBytes, controlBytes: accepted.controlPayloadBytes, windowBytes: accepted.receiveWindowBytes };
       }
       this.setState('accepted', id);
@@ -367,11 +419,11 @@ export class TransferEngine {
       this.setState('completing', id);
       const final = this.waitFrame([FrameType.TRANSFER_COMPLETE_ACK], id, undefined, controller.signal, this.ioTimeoutMs);
       await this.sendControl(FrameType.TRANSFER_COMPLETE, id, SENTINEL_FILE_INDEX, 0n, 'TRANSFER_COMPLETE', {
-        manifestHash: manifest.hash, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes.toString(),
+        manifestHash: manifest.hash, fileCount: tx.progressTotalFiles, totalBytes: tx.progressTotalBytes.toString(),
       }, controller.signal);
       const ackFrame = await final;
       const ack = decodeControl('TRANSFER_COMPLETE_ACK', ackFrame.payload, this.getNegotiated().controlBytes);
-      assertCompletion(ack, manifest);
+      assertCompletion(ack, manifest, tx.selectedFileIndices);
       const completed: TransferResult = { transferId: id, manifestHash: manifest.hash, receipts: Object.freeze([...tx.receipts]) };
       this.setState('complete', id);
       this.updateProgress(tx, undefined, true);
@@ -612,9 +664,11 @@ export class TransferEngine {
       this.setState('declined', incoming.transferId);
       return;
     }
+    const initialSelection = validateAcceptedFileIndices(manifest);
     const context: ReceiverTransfer = {
       kind: 'receive', id: incoming.transferId, manifest, controller: new AbortController(), receipts: [], records: new Map(),
-      progressBytes: 0n, verifiedFiles: 0, peerIdentity: this.options.peerIdentity ?? '', negotiated: this.getNegotiated(),
+      progressBytes: 0n, progressTotalBytes: manifest.totalBytes, progressTotalFiles: manifest.fileCount,
+      selectedFileIndices: new Set(initialSelection), verifiedFiles: 0, peerIdentity: this.options.peerIdentity ?? '', negotiated: this.getNegotiated(),
       nextAttempts: new Map(), resumeRequested: false, directoriesCreated: false, currentFile: undefined, preparedResume: undefined,
     };
     this.attachProgress(context);
@@ -629,28 +683,55 @@ export class TransferEngine {
       await this.decline(tx, 'unsupported');
       return;
     }
-    const offer: IncomingTransfer = { transferId: tx.id, manifest: tx.manifest, peerIdentity: tx.peerIdentity, resume, signal: tx.controller.signal };
+    const request = deferred<IncomingConsentResult>();
+    tx.consentRequest = request;
+    const offer: IncomingTransfer = {
+      transferId: tx.id, manifest: tx.manifest, peerIdentity: tx.peerIdentity, resume, signal: tx.controller.signal,
+      ...(tx.resumeSelection ? { acceptedFileIndices: [...tx.resumeSelection] } : {}),
+    };
     this.emit({ type: 'incoming', offer });
-    let accepted: boolean;
+    let consent: IncomingConsentResult;
     try {
-      accepted = await withTimeout(Promise.resolve(this.options.onIncoming?.(offer) ?? false), this.consentTimeoutMs, tx.controller.signal, 'OFFER_TIMEOUT');
+      const response = this.options.onIncoming ? Promise.resolve(this.options.onIncoming(offer)) : request.promise;
+      consent = await withTimeout(response, this.consentTimeoutMs, tx.controller.signal, 'OFFER_TIMEOUT');
     } catch (error) {
       if (tx.controller.signal.aborted) return;
       await this.decline(tx, error instanceof TransferError && error.code === 'OFFER_TIMEOUT' ? 'timeout' : 'user');
       return;
+    } finally {
+      if (tx.consentRequest === request) delete tx.consentRequest;
     }
-    if (!accepted || tx.controller.signal.aborted) {
+    if (consent === false || tx.controller.signal.aborted) {
       await this.decline(tx, 'user');
       return;
     }
+    let acceptedIndices: number[];
+    try {
+      const requested = consent === true ? undefined : consent && typeof consent === 'object' && Array.isArray(consent.acceptedFileIndices) ? consent.acceptedFileIndices : null;
+      if (requested === null) throw new TransferError('INVALID_MANIFEST', 'Consent did not include a valid file selection');
+      acceptedIndices = validateAcceptedFileIndices(tx.manifest, requested, tx.resumeSelection);
+    } catch {
+      await this.decline(tx, 'user');
+      return;
+    }
+    this.applySelection(tx, acceptedIndices);
     try {
       if (!resume) {
+        const requiredDirectories = new Set<string>();
+        for (const entry of selectedFileEntries(tx.manifest, tx.selectedFileIndices)) {
+          let separator = entry.path.lastIndexOf('/');
+          while (separator > 0) {
+            requiredDirectories.add(entry.path.slice(0, separator));
+            separator = entry.path.lastIndexOf('/', separator - 1);
+          }
+        }
+        const acceptedAllFiles = tx.selectedFileIndices.size === tx.manifest.fileCount;
         for (const entry of tx.manifest.entries) {
-          if (entry.kind === 'directory') await withTimeout(destination.createDirectory(entry.path, tx.controller.signal), this.ioTimeoutMs, tx.controller.signal);
+          if (entry.kind === 'directory' && (acceptedAllFiles || requiredDirectories.has(entry.path))) await withTimeout(destination.createDirectory(entry.path, tx.controller.signal), this.ioTimeoutMs, tx.controller.signal);
         }
         tx.directoriesCreated = true;
         if (this.options.journal) {
-          tx.journalRecord = { transferId: tx.id, peerIdentity: tx.peerIdentity, manifest: tx.manifest, files: [], updatedAt: Date.now() };
+          tx.journalRecord = { transferId: tx.id, peerIdentity: tx.peerIdentity, manifest: tx.manifest, files: [], acceptedFileIndices: [...acceptedIndices], updatedAt: Date.now() };
           await this.options.journal.save(tx.journalRecord);
         }
       }
@@ -667,6 +748,7 @@ export class TransferEngine {
           resume: Boolean(this.options.journal && caps.resume && caps.durableCheckpoint),
           durableCheckpoint: Boolean(this.options.journal && caps.durableCheckpoint),
         },
+        ...(acceptedIndices.length === tx.manifest.fileCount ? {} : { acceptedFileIndices: acceptedIndices }),
       };
       await this.sendControl(FrameType.ACCEPT, tx.id, SENTINEL_FILE_INDEX, 0n, 'ACCEPT', acceptPayload, tx.controller.signal);
       this.setState('accepted', tx.id);
@@ -695,27 +777,45 @@ export class TransferEngine {
     if (!record || record.peerIdentity !== (this.options.peerIdentity ?? '') || record.manifest.hash !== query.manifestHash) throw new TransferError('LINK_INTERRUPTED', 'No matching resumable transfer is available');
     const manifest = validateManifest(record.manifest.entries, query.manifestHash);
     if (!this.options.destination.capabilities.resume || !this.options.destination.capabilities.durableCheckpoint) throw new TransferError('UNSUPPORTED_SINK', 'Destination cannot recover durable checkpoints');
+    const acceptedFileIndices = validateAcceptedFileIndices(manifest, record.acceptedFileIndices);
+    const selection = new Set(acceptedFileIndices);
+    const selectedCommitted = record.files.filter((file) => selection.has(file.fileIndex) && file.status === 'committed');
     const tx: ReceiverTransfer = {
       kind: 'receive', id: frame.transferId, manifest, controller: new AbortController(), receipts: [], records: new Map(record.files.map((file) => [file.fileIndex, file])),
-      progressBytes: record.files.filter((file) => file.status === 'committed').reduce((total, file) => total + file.size, 0n),
-      verifiedFiles: record.files.filter((file) => file.status === 'committed').length,
+      progressBytes: selectedCommitted.reduce((total, file) => total + file.size, 0n),
+      progressTotalBytes: selectedTotals(manifest, selection).bytes, progressTotalFiles: selection.size,
+      selectedFileIndices: selection, verifiedFiles: selectedCommitted.length,
       peerIdentity: this.options.peerIdentity ?? record.peerIdentity, negotiated: this.getNegotiated(), nextAttempts: new Map(), resumeRequested: true,
-      directoriesCreated: true, journalRecord: record, currentFile: undefined, preparedResume: undefined,
+      resumeSelection: selection, directoriesCreated: true, journalRecord: record, currentFile: undefined, preparedResume: undefined,
     };
     for (const file of record.files) if (file.status === 'partial') tx.nextAttempts.set(file.fileIndex, file.attempt + 1);
     this.attachProgress(tx);
     this.active = tx;
     this.setState('awaiting-consent', tx.id);
-    const accepted = this.options.destination.capabilities.streamToDisk && this.options.destination.capabilities.commitReceipt;
-    const offer: IncomingTransfer = { transferId: tx.id, manifest, peerIdentity: tx.peerIdentity, resume: true, signal: tx.controller.signal };
+    const supportsResume = this.options.destination.capabilities.streamToDisk && this.options.destination.capabilities.commitReceipt;
+    const offer: IncomingTransfer = { transferId: tx.id, manifest, peerIdentity: tx.peerIdentity, resume: true, signal: tx.controller.signal, acceptedFileIndices: [...selection] };
+    const request = deferred<IncomingConsentResult>();
+    tx.consentRequest = request;
     this.emit({ type: 'incoming', offer });
-    let consent: boolean;
-    try { consent = accepted && await withTimeout(Promise.resolve(this.options.onIncoming?.(offer) ?? false), this.consentTimeoutMs, tx.controller.signal, 'OFFER_TIMEOUT'); }
-    catch (error) { if (!tx.controller.signal.aborted) await this.sendFailure(tx.id, asTransferError(error, 'OFFER_TIMEOUT')); return; }
-    if (!consent) { await this.decline(tx, 'user'); return; }
+    let consent: IncomingConsentResult;
+    try {
+      const response = this.options.onIncoming ? Promise.resolve(this.options.onIncoming(offer)) : request.promise;
+      consent = supportsResume && await withTimeout(response, this.consentTimeoutMs, tx.controller.signal, 'OFFER_TIMEOUT');
+    } catch (error) { if (!tx.controller.signal.aborted) await this.sendFailure(tx.id, asTransferError(error, 'OFFER_TIMEOUT')); return; }
+    finally { if (tx.consentRequest === request) delete tx.consentRequest; }
+    if (!consent || tx.controller.signal.aborted) { await this.decline(tx, 'user'); return; }
+    try {
+      const requested = consent === true ? undefined : typeof consent === 'object' && Array.isArray(consent.acceptedFileIndices) ? consent.acceptedFileIndices : null;
+      if (requested === null) throw new TransferError('INVALID_MANIFEST', 'Resume consent selection is invalid');
+      const selected = validateAcceptedFileIndices(manifest, requested, selection);
+      this.applySelection(tx, selected);
+    } catch {
+      await this.decline(tx, 'user');
+      return;
+    }
 
     const states: ControlPayloads['RESUME_STATE']['files'] = [];
-    for (const entry of fileEntries(manifest)) {
+    for (const entry of selectedFileEntries(manifest, tx.selectedFileIndices)) {
       const saved = tx.records.get(entry.fileIndex);
       if (!saved) {
         states.push({ fileIndex: entry.fileIndex, status: 'partial', offset: '0', size: entry.size, sha256: null });
@@ -734,7 +834,12 @@ export class TransferEngine {
         }
       }
     }
-    const state: ControlPayloads['RESUME_STATE'] = { manifestHash: manifest.hash, files: states };
+    tx.journalRecord = { ...record, acceptedFileIndices: [...tx.selectedFileIndices] };
+    const state: ControlPayloads['RESUME_STATE'] = {
+      manifestHash: manifest.hash,
+      ...(tx.selectedFileIndices.size === manifest.fileCount ? {} : { acceptedFileIndices: [...tx.selectedFileIndices] }),
+      files: states,
+    };
     await this.sendControl(FrameType.RESUME_STATE, tx.id, SENTINEL_FILE_INDEX, 0n, 'RESUME_STATE', state, tx.controller.signal);
     this.setState('accepted', tx.id);
   }
@@ -771,7 +876,7 @@ export class TransferEngine {
     if (!tx || tx.kind !== 'receive' || frame.transferId !== tx.id || frame.fileIndex === SENTINEL_FILE_INDEX) throw new TransferError('UNEXPECTED_STATE', 'FILE_START does not match an accepted receiver');
     if (tx.currentFile || this.stateValue !== 'accepted' && this.stateValue !== 'transferring') throw new TransferError('UNEXPECTED_STATE', 'A file is already active or transfer is not accepted');
     const entry = tx.manifest.entries.find((item): item is FileEntry => item.kind === 'file' && item.fileIndex === frame.fileIndex);
-    const nextEntry = fileEntries(tx.manifest).find((candidate) => !tx.receipts.some((receipt) => receipt.path === candidate.path) && !tx.records.get(candidate.fileIndex)?.status.includes('committed'));
+    const nextEntry = selectedFileEntries(tx.manifest, tx.selectedFileIndices).find((candidate) => !tx.receipts.some((receipt) => receipt.path === candidate.path) && !tx.records.get(candidate.fileIndex)?.status.includes('committed'));
     if (!entry || !nextEntry || entry.fileIndex !== nextEntry.fileIndex) throw new TransferError('UNEXPECTED_STATE', 'FILE_START is not the next manifest file');
     const payload = decodeControl('FILE_START', frame.payload, this.getNegotiated().controlBytes);
     if (payload.manifestHash !== tx.manifest.hash || frame.offset > BigInt(entry.size)) throw new TransferError('INVALID_FRAME', 'FILE_START identity or offset is invalid');
@@ -795,7 +900,7 @@ export class TransferEngine {
     const active: ReceiveFileState = {
       entry, attempt: payload.attempt, mismatchRetries, startOffset, acceptedOffset: startOffset, writtenOffset: startOffset, durableOffset: startOffset,
       nextSequence: 0, queuedBytes: 0, queue: [], sink, hash, changed: deferred<void>(), writerTask: undefined, finalizing: false,
-      lastFlowAckOffset: startOffset, lastFlowAckAt: Date.now(), checkpointOffset: startOffset, checkpointAt: Date.now(),
+      lastFlowAckOffset: startOffset, lastFlowAckAt: Date.now(), lastSinkFlushOffset: startOffset, lastSinkFlushAt: Date.now(), checkpointOffset: startOffset, checkpointAt: Date.now(),
     };
     tx.currentFile = active;
     if (this.options.journal) {
@@ -860,12 +965,18 @@ export class TransferEngine {
           file.queuedBytes -= item.bytes.byteLength;
           this.wakeFile(file);
         }
+        const now = Date.now();
+        if (file.sink.flush && (file.writtenOffset - file.lastSinkFlushOffset >= 512n * 1024n || now - file.lastSinkFlushAt >= 100 || file.writtenOffset === BigInt(file.entry.size))) {
+          await withTimeout(file.sink.flush(), this.ioTimeoutMs, tx.controller.signal);
+          file.lastSinkFlushOffset = file.writtenOffset;
+          file.lastSinkFlushAt = Date.now();
+        }
         const pending = file.writtenOffset - file.lastFlowAckOffset;
         const elapsed = Date.now() - file.lastFlowAckAt;
-        // Leave room for the minimum legal chunk: adaptive sizing can leave <1 KiB credit.
+        // Credit ACKs are independent from 512 KiB/100 ms sink batches.
+        // The sink's write contract owns a bounded copy before the ACK returns credit.
         const batchBytes = Math.min(ACK_BATCH_BYTES, tx.negotiated.windowBytes - KiB);
         if (pending >= BigInt(batchBytes) || elapsed >= ACK_BATCH_MS || file.writtenOffset === BigInt(file.entry.size)) {
-          if (file.sink.flush) await withTimeout(file.sink.flush(), this.ioTimeoutMs, tx.controller.signal);
           tx.progressBytes = file.writtenOffset + tx.receipts.reduce((total, receipt) => total + receipt.size, 0n);
           this.updateProgress(tx, file.entry);
           await this.sendControl(FrameType.FLOW_ACK, tx.id, file.entry.fileIndex, file.writtenOffset, 'FLOW_ACK', { attempt: file.attempt, receiveWindowBytes: tx.negotiated.windowBytes }, tx.controller.signal);
@@ -911,6 +1022,7 @@ export class TransferEngine {
         const changed = file.changed;
         await withTimeout(changed.promise, remaining, tx.controller.signal);
       }
+      if (file.sink.flush) await withTimeout(file.sink.flush(), this.ioTimeoutMs, tx.controller.signal);
       const digest = file.hash.digestHex();
       if (digest !== file.end.sha256) {
         await file.sink.abort({ preserveCheckpoint: false });
@@ -967,9 +1079,9 @@ export class TransferEngine {
     const tx = this.active;
     if (!tx || tx.kind !== 'receive' || frame.transferId !== tx.id || frame.fileIndex !== SENTINEL_FILE_INDEX || frame.offset !== 0n || tx.currentFile) throw new TransferError('UNEXPECTED_STATE', 'TRANSFER_COMPLETE is not valid now');
     const payload = decodeControl('TRANSFER_COMPLETE', frame.payload, this.getNegotiated().controlBytes);
-    assertCompletion(payload, tx.manifest);
-    if (tx.receipts.length !== tx.manifest.fileCount || tx.verifiedFiles !== tx.manifest.fileCount) throw new TransferError('UNEXPECTED_STATE', 'Transfer completion arrived before every file was committed');
-    const ack: ControlPayloads['TRANSFER_COMPLETE_ACK'] = { manifestHash: tx.manifest.hash, fileCount: tx.manifest.fileCount, totalBytes: tx.manifest.totalBytes.toString() };
+    assertCompletion(payload, tx.manifest, tx.selectedFileIndices);
+    if (tx.receipts.length !== tx.progressTotalFiles || tx.verifiedFiles !== tx.progressTotalFiles) throw new TransferError('UNEXPECTED_STATE', 'Transfer completion arrived before every selected file was committed');
+    const ack: ControlPayloads['TRANSFER_COMPLETE_ACK'] = { manifestHash: tx.manifest.hash, fileCount: tx.progressTotalFiles, totalBytes: tx.progressTotalBytes.toString() };
     await this.sendControl(FrameType.TRANSFER_COMPLETE_ACK, tx.id, SENTINEL_FILE_INDEX, 0n, 'TRANSFER_COMPLETE_ACK', ack, tx.controller.signal);
     this.setState('complete', tx.id);
     this.updateProgress(tx, undefined, true);
@@ -1029,8 +1141,9 @@ export class TransferEngine {
 
   private async saveReceiverRecord(tx: ReceiverTransfer): Promise<void> {
     if (!this.options.journal) return;
-    const record = tx.journalRecord ?? { transferId: tx.id, peerIdentity: tx.peerIdentity, manifest: tx.manifest, files: [], updatedAt: Date.now() };
+    const record = tx.journalRecord ?? { transferId: tx.id, peerIdentity: tx.peerIdentity, manifest: tx.manifest, files: [], acceptedFileIndices: [...tx.selectedFileIndices], updatedAt: Date.now() };
     record.files = [...tx.records.values()];
+    record.acceptedFileIndices = [...tx.selectedFileIndices];
     record.updatedAt = Date.now();
     await this.options.journal.save(record);
     tx.journalRecord = record;
@@ -1038,11 +1151,11 @@ export class TransferEngine {
 
   private async saveSenderRecord(tx: SenderTransfer): Promise<void> {
     if (!this.options.journal) return;
-    await this.options.journal.save({ transferId: tx.id, peerIdentity: this.options.peerIdentity ?? '', manifest: tx.manifest, files: [...tx.records.values()], updatedAt: Date.now() });
+    await this.options.journal.save({ transferId: tx.id, peerIdentity: this.options.peerIdentity ?? '', manifest: tx.manifest, files: [...tx.records.values()], acceptedFileIndices: [...tx.selectedFileIndices], updatedAt: Date.now() });
   }
 
   private async transferFiles(tx: SenderTransfer, resume: boolean): Promise<void> {
-    const entries = fileEntries(tx.manifest);
+    const entries = selectedFileEntries(tx.manifest, tx.selectedFileIndices);
     for (const entry of entries) {
       throwIfAborted(tx.controller.signal);
       const peerState = tx.peerStates?.get(entry.fileIndex);
@@ -1218,10 +1331,22 @@ export class TransferEngine {
     }));
   }
 
+  private applySelection(tx: ActiveTransfer, acceptedFileIndices: number[]): void {
+    tx.selectedFileIndices = new Set(acceptedFileIndices);
+    const totals = selectedTotals(tx.manifest, tx.selectedFileIndices);
+    tx.progressTotalBytes = totals.bytes;
+    tx.progressTotalFiles = totals.files;
+    tx.progress?.dispose();
+    delete tx.progress;
+    this.attachProgress(tx);
+    this.updateProgress(tx, selectedFileEntries(tx.manifest, tx.selectedFileIndices).at(-1), true);
+  }
+
   private attachProgress(tx: ActiveTransfer): void {
-    if (!this.options.onProgress) return;
+    if (!this.options.onProgress && !this.listeners.size) return;
     tx.progress = new ProgressTracker({
-      transferId: tx.id, totalBytes: tx.manifest.totalBytes, totalFiles: tx.manifest.fileCount,
+      transferId: tx.id, totalBytes: tx.progressTotalBytes, totalFiles: tx.progressTotalFiles,
+      acceptedFileIndices: [...tx.selectedFileIndices],
       ...(this.options.progressIntervalMs === undefined ? {} : { intervalMs: this.options.progressIntervalMs }),
       onProgress: (snapshot) => { this.options.onProgress?.(snapshot); this.emit({ type: 'progress', snapshot }); },
     });
@@ -1235,6 +1360,7 @@ export class TransferEngine {
       currentFileName: entry?.path ?? '',
       state: this.stateValue,
       verifiedFiles: tx.verifiedFiles,
+      acceptedFileIndices: [...tx.selectedFileIndices],
     };
     tx.progress.update(snapshot, force);
   }
@@ -1333,6 +1459,7 @@ export class TransferEngine {
     const record = await this.options.journal.load(id);
     if (!record || record.peerIdentity !== (this.options.peerIdentity ?? '') || record.manifest.hash !== manifest.hash) throw new TransferError('LINK_INTERRUPTED', 'Sender journal does not match the requested resume');
     validateManifest(record.manifest.entries, manifest.hash);
+    if (record.acceptedFileIndices !== undefined) validateAcceptedFileIndices(manifest, record.acceptedFileIndices);
     return record;
   }
 
@@ -1347,7 +1474,8 @@ export class TransferEngine {
     const tx = this.active;
     if (tx && tx.id === transferId) {
       tx.progress ??= new ProgressTracker({
-        transferId: tx.id, totalBytes: tx.manifest.totalBytes, totalFiles: tx.manifest.fileCount,
+        transferId: tx.id, totalBytes: tx.progressTotalBytes, totalFiles: tx.progressTotalFiles,
+        acceptedFileIndices: [...tx.selectedFileIndices],
         ...(this.options.progressIntervalMs === undefined ? {} : { intervalMs: this.options.progressIntervalMs }),
         onProgress: (snapshot) => {
           this.emit({ type: 'progress', snapshot });
@@ -1355,8 +1483,8 @@ export class TransferEngine {
           catch (error) { this.emit({ type: 'error', error: asTransferError(error), transferId: tx.id }); }
         },
       });
-      if (state === 'complete') tx.progressBytes = tx.manifest.totalBytes;
-      this.updateProgress(tx, tx.currentFile?.entry ?? fileEntries(tx.manifest).at(-1), true);
+      if (state === 'complete') tx.progressBytes = tx.progressTotalBytes;
+      this.updateProgress(tx, tx.currentFile?.entry ?? selectedFileEntries(tx.manifest, tx.selectedFileIndices).at(-1), true);
     }
   }
 
@@ -1390,22 +1518,29 @@ function assertControlScope(frame: Frame): void {
   if (frame.type === FrameType.FAIL && frame.offset !== 0n) throw new TransferError('INVALID_FRAME', 'FAIL has an invalid header offset');
 }
 
-function parseResumeState(frame: Frame, manifest: Manifest, maxBytes: number): Map<number, { status: 'partial' | 'committed'; offset: bigint; size: bigint; sha256: string | null }> {
+function parseResumeState(frame: Frame, manifest: Manifest, maxBytes: number): {
+  acceptedFileIndices: number[];
+  files: Map<number, { status: 'partial' | 'committed'; offset: bigint; size: bigint; sha256: string | null }>;
+} {
   if (frame.fileIndex !== SENTINEL_FILE_INDEX || frame.offset !== 0n) throw new TransferError('INVALID_FRAME', 'RESUME_STATE has invalid scope');
   const payload = decodeControl('RESUME_STATE', frame.payload, maxBytes);
-  if (payload.manifestHash !== manifest.hash || payload.files.length !== manifest.fileCount) throw new TransferError('INVALID_MANIFEST', 'RESUME_STATE does not match the manifest');
+  if (payload.manifestHash !== manifest.hash) throw new TransferError('INVALID_MANIFEST', 'RESUME_STATE does not match the manifest');
+  const acceptedFileIndices = validateAcceptedFileIndices(manifest, payload.acceptedFileIndices);
+  const selected = new Set(acceptedFileIndices);
+  if (payload.files.length !== selected.size) throw new TransferError('INVALID_MANIFEST', 'RESUME_STATE does not contain exactly the selected files');
   const states = new Map<number, { status: 'partial' | 'committed'; offset: bigint; size: bigint; sha256: string | null }>();
   const entries = fileEntries(manifest);
   for (const record of payload.files) {
     const entry = entries[record.fileIndex];
-    if (!entry || record.size !== entry.size) throw new TransferError('INVALID_MANIFEST', 'RESUME_STATE file size or index does not match');
+    if (!entry || !selected.has(record.fileIndex) || record.size !== entry.size) throw new TransferError('INVALID_MANIFEST', 'RESUME_STATE file size or index does not match');
     states.set(record.fileIndex, { status: record.status, offset: BigInt(record.offset), size: BigInt(record.size), sha256: record.sha256 });
   }
-  return states;
+  return { acceptedFileIndices, files: states };
 }
 
-function assertCompletion(payload: ControlPayloads['TRANSFER_COMPLETE'] | ControlPayloads['TRANSFER_COMPLETE_ACK'], manifest: Manifest): void {
-  if (payload.manifestHash !== manifest.hash || payload.fileCount !== manifest.fileCount || payload.totalBytes !== manifest.totalBytes.toString()) throw new TransferError('INVALID_FRAME', 'Completion barrier does not match the accepted manifest');
+function assertCompletion(payload: ControlPayloads['TRANSFER_COMPLETE'] | ControlPayloads['TRANSFER_COMPLETE_ACK'], manifest: Manifest, selected: ReadonlySet<number>): void {
+  const totals = selectedTotals(manifest, selected);
+  if (payload.manifestHash !== manifest.hash || payload.fileCount !== totals.files || payload.totalBytes !== totals.bytes.toString()) throw new TransferError('INVALID_FRAME', 'Completion barrier does not match the accepted file selection');
 }
 
 function truncateUtf8(value: string, maximum: number): string {

@@ -31,7 +31,7 @@ const resumeFile = z.strictObject({ fileIndex, status: z.enum(['partial', 'commi
 const schemas = {
   HELLO: z.strictObject({ protocolVersion: z.literal(1), preferredChunkBytes: z.number().int().min(1024).max(262144), maxChunkPayloadBytes: z.number().int().min(1024).max(262144), maxFrameBytes: z.number().int().min(1072).max(262144), maxControlPayloadBytes: z.number().int().min(1).max(16384), receiveWindowBytes: windowBytes, sink: sinkSchema, hash: z.literal('sha256') }),
   TRANSFER_MANIFEST: manifestPage,
-  ACCEPT: z.strictObject({ manifestHash: sha, chunkPayloadBytes: z.number().int().min(1024).max(262096), controlPayloadBytes: z.number().int().min(1).max(16384), receiveWindowBytes: windowBytes, sink: sinkSchema }).refine((value) => value.chunkPayloadBytes <= value.receiveWindowBytes),
+  ACCEPT: z.strictObject({ manifestHash: sha, chunkPayloadBytes: z.number().int().min(1024).max(262096), controlPayloadBytes: z.number().int().min(1).max(16384), receiveWindowBytes: windowBytes, sink: sinkSchema, acceptedFileIndices: z.array(fileIndex).min(1).max(4096).refine((indices) => new Set(indices).size === indices.length, 'Accepted file indices must be unique').optional() }).refine((value) => value.chunkPayloadBytes <= value.receiveWindowBytes),
   DECLINE: z.strictObject({ reason: z.enum(['user', 'timeout', 'unsupported', 'busy', 'invalid-manifest']) }),
   FILE_START: z.strictObject({ attempt: uint32, manifestHash: sha }),
   FILE_READY: z.strictObject({ attempt: uint32, receiveWindowBytes: windowBytes }),
@@ -45,7 +45,7 @@ const schemas = {
   CANCEL_ACK: z.strictObject({ cleanup: z.enum(['complete', 'pending']) }),
   FAIL: z.strictObject({ code: z.enum(TRANSFER_ERROR_CODES), message: scalar.refine((value) => utf8.encode(value).byteLength <= 256), recoverable: z.boolean() }),
   RESUME_QUERY: z.strictObject({ manifestHash: sha }),
-  RESUME_STATE: z.strictObject({ manifestHash: sha, files: z.array(resumeFile).max(4096) }).refine((value) => new Set(value.files.map((file) => file.fileIndex)).size === value.files.length),
+  RESUME_STATE: z.strictObject({ manifestHash: sha, acceptedFileIndices: z.array(fileIndex).min(1).max(4096).refine((indices) => new Set(indices).size === indices.length, 'Accepted file indices must be unique').optional(), files: z.array(resumeFile).max(4096) }).refine((value) => new Set(value.files.map((file) => file.fileIndex)).size === value.files.length),
   FLOW_ACK: z.strictObject({ attempt: uint32, receiveWindowBytes: windowBytes }),
 } as const;
 

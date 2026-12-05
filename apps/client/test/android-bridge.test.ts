@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ProgressSnapshot } from '@lantern/transfer-core';
+import { buildManifest, type IncomingTransfer, type ProgressSnapshot } from '@lantern/transfer-core';
 import { AndroidStorageAdapter, pickNativeSources } from '../src/android-storage';
 import type { AndroidStoragePlugin, AndroidTransferServicePlugin } from '../src/android-plugins';
 import { AndroidTransferServiceAdapter } from '../src/android-transfer-service';
@@ -41,44 +41,51 @@ describe('Android receive batching', () => {
     return new AndroidStorageAdapter(plugin).openFile({ kind: 'file', path: 'file.bin', fileIndex: 0, size: String(size), mime: 'application/octet-stream' }, context);
   }
 
-  it('coalesces sixteen 16 KiB chunks into one 256 KiB bridge write and owns buffered bytes', async () => {
+  it('coalesces thirty-two 16 KiB chunks into one 512 KiB bridge write and owns buffered bytes', async () => {
     const plugin = storageBridge();
-    const sink = await open(plugin, 262_144);
+    const sink = await open(plugin, 524_288);
     const chunk = new Uint8Array(16_384).fill(7);
     await sink.write(0n, chunk);
     chunk.fill(9);
-    for (let index = 1; index < 16; index++) await sink.write(BigInt(index * chunk.length), chunk);
+    for (let index = 1; index < 31; index++) await sink.write(BigInt(index * chunk.length), chunk);
+    expect(plugin.writeChunk).not.toHaveBeenCalled();
+    await sink.write(507_904n, chunk);
     expect(plugin.writeChunk).toHaveBeenCalledOnce();
     const [write] = vi.mocked(plugin.writeChunk).mock.calls[0]!;
     expect(write.offset).toBe('0');
     const decoded = atob(write.data);
-    expect(decoded.length).toBe(262_144);
+    expect(decoded.length).toBe(524_288);
     expect(decoded.charCodeAt(0)).toBe(7);
     expect(decoded.charCodeAt(16_384)).toBe(9);
     expect(plugin.checkpointDestination).not.toHaveBeenCalled();
   });
 
-  it('flushes a sparse tail after 150 ms and never leaves a repeated timer', async () => {
+  it('flushes a sparse tail after 100 ms and never leaves a repeated timer', async () => {
     vi.useFakeTimers();
     const plugin = storageBridge();
     const sink = await open(plugin, 3);
     await sink.write(0n, new Uint8Array([1, 2, 3]));
-    await vi.advanceTimersByTimeAsync(149);
+    await vi.advanceTimersByTimeAsync(99);
     expect(plugin.writeChunk).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(plugin.writeChunk).toHaveBeenCalledWith({ handle: 'sink-1', offset: '0', data: btoa('\x01\x02\x03') });
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('bounds uneven batches at 256 KiB and preserves sequential offsets', async () => {
+  it('bounds uneven batches at 512 KiB and preserves sequential offsets', async () => {
     const plugin = storageBridge();
-    const sink = await open(plugin, 327_680);
-    await sink.write(0n, new Uint8Array(196_608));
-    await sink.write(196_608n, new Uint8Array(131_072));
+    const sink = await open(plugin, 589_824);
+    await sink.write(0n, new Uint8Array(262_144).fill(1));
+    await sink.write(262_144n, new Uint8Array(196_608).fill(2));
+    await sink.write(458_752n, new Uint8Array(131_072).fill(3));
     await sink.flush?.();
     expect(vi.mocked(plugin.writeChunk).mock.calls.map(([write]) => [write.offset, atob(write.data).length])).toEqual([
-      ['0', 196_608], ['196608', 131_072],
+      ['0', 458_752], ['458752', 131_072],
     ]);
+    const first = atob(vi.mocked(plugin.writeChunk).mock.calls[0]![0].data);
+    expect(first.charCodeAt(262_143)).toBe(1);
+    expect(first.charCodeAt(262_144)).toBe(2);
+    expect(atob(vi.mocked(plugin.writeChunk).mock.calls[1]![0].data).charCodeAt(0)).toBe(3);
   });
 
   it('keeps explicit flush and checkpoint behind outstanding native writes', async () => {
@@ -123,7 +130,7 @@ describe('Android receive batching', () => {
     const sink = await open(plugin, 3);
     await sink.write(0n, new Uint8Array([1, 2, 3]));
     await sink.abort({ preserveCheckpoint: false });
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(100);
     expect(plugin.writeChunk).not.toHaveBeenCalled();
     expect(plugin.abortDestination).toHaveBeenCalledOnce();
     await expect(sink.write(3n, new Uint8Array([4]))).rejects.toThrow('Invalid native destination write');
@@ -184,7 +191,7 @@ describe('Android receive batching', () => {
     await expect(sink.write(1n, new Uint8Array([1]))).rejects.toThrow('Invalid native destination write');
     await expect(sink.write(0n, new Uint8Array(262_145))).rejects.toThrow('Invalid native destination write');
     await expect(sink.write(0n, new Uint8Array(4))).rejects.toThrow('Invalid native destination write');
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(100);
     expect(plugin.writeChunk).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -203,7 +210,7 @@ describe('Android receive batching', () => {
     const plugin = storageBridge({ writeChunk: vi.fn(async () => { throw new Error('Disk full'); }) });
     const sink = await open(plugin, 3);
     await sink.write(0n, new Uint8Array([1, 2, 3]));
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(100);
     await expect(sink.checkpoint!()).rejects.toThrow('Disk full');
     await expect(sink.commit({ size: 3n, sha256: 'a'.repeat(64) })).rejects.toThrow('Disk full');
     expect(plugin.checkpointDestination).not.toHaveBeenCalled();
@@ -211,11 +218,131 @@ describe('Android receive batching', () => {
     expect(plugin.abortDestination).toHaveBeenCalledOnce();
   });
 
+  it('keeps threshold write acknowledgement pending until native storage completes', async () => {
+    let finishWrite!: () => void;
+    let started!: () => void;
+    const start = new Promise<void>((resolve) => { started = resolve; });
+    const plugin = storageBridge({ writeChunk: vi.fn(async () => {
+      started();
+      await new Promise<void>((resolve) => { finishWrite = resolve; });
+    }) });
+    const sink = await open(plugin, 524_288);
+    await sink.write(0n, new Uint8Array(262_144));
+    let acknowledged = false;
+    const write = sink.write(262_144n, new Uint8Array(262_144)).then(() => { acknowledged = true; });
+    await start;
+    expect(acknowledged).toBe(false);
+    finishWrite();
+    await write;
+    expect(acknowledged).toBe(true);
+  });
+
+  it('flushes at 100 ms from the first buffered chunk even if more bytes arrive', async () => {
+    vi.useFakeTimers();
+    const plugin = storageBridge();
+    const sink = await open(plugin, 2);
+    await sink.write(0n, new Uint8Array([1]));
+    await vi.advanceTimersByTimeAsync(99);
+    await sink.write(1n, new Uint8Array([2]));
+    expect(plugin.writeChunk).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(plugin.writeChunk).toHaveBeenCalledExactlyOnceWith({ handle: 'sink-1', offset: '0', data: btoa('\x01\x02') });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('serializes a timer batch and a following threshold batch with exact byte order', async () => {
+    vi.useFakeTimers();
+    let finishFirst!: () => void;
+    const plugin = storageBridge({ writeChunk: vi.fn()
+      .mockImplementationOnce(async () => new Promise<void>((resolve) => { finishFirst = resolve; }))
+      .mockResolvedValue(undefined) });
+    const sink = await open(plugin, 524_291);
+    await sink.write(0n, new Uint8Array([1, 2, 3]));
+    await vi.advanceTimersByTimeAsync(100);
+    await sink.write(3n, new Uint8Array(262_144).fill(4));
+    const second = sink.write(262_147n, new Uint8Array(262_144).fill(5));
+    expect(plugin.writeChunk).toHaveBeenCalledOnce();
+    finishFirst();
+    await second;
+    const writes = vi.mocked(plugin.writeChunk).mock.calls.map(([write]) => write);
+    expect(writes.map((write) => [write.offset, atob(write.data).length])).toEqual([['0', 3], ['3', 524_288]]);
+    const batch = atob(writes[1]!.data);
+    expect(batch.charCodeAt(262_143)).toBe(4);
+    expect(batch.charCodeAt(262_144)).toBe(5);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rejects a failed threshold batch and every later persistence barrier', async () => {
+    const plugin = storageBridge({ writeChunk: vi.fn(async () => { throw new Error('Disk full'); }) });
+    const sink = await open(plugin, 524_289);
+    await sink.write(0n, new Uint8Array(262_144));
+    await expect(sink.write(262_144n, new Uint8Array(262_144))).rejects.toThrow('Disk full');
+    await expect(sink.write(524_288n, new Uint8Array([1]))).rejects.toThrow('Disk full');
+    await expect(sink.flush!()).rejects.toThrow('Disk full');
+    await expect(sink.checkpoint!()).rejects.toThrow('Disk full');
+    expect(plugin.writeChunk).toHaveBeenCalledOnce();
+    expect(plugin.checkpointDestination).not.toHaveBeenCalled();
+    await sink.abort({ preserveCheckpoint: false });
+    expect(plugin.abortDestination).toHaveBeenCalledOnce();
+  });
+
+  it('waits for an in-flight commit receipt before finishing abort cleanup', async () => {
+    let finishCommit!: () => void;
+    let commitStarted!: () => void;
+    const started = new Promise<void>((resolve) => { commitStarted = resolve; });
+    const plugin = storageBridge({ commitDestination: vi.fn(async ({ size, sha256 }) => {
+      commitStarted();
+      await new Promise<void>((resolve) => { finishCommit = resolve; });
+      return { path: 'file.bin', uri: 'content://downloads/file', size, sha256 };
+    }) });
+    const sink = await open(plugin, 3);
+    await sink.write(0n, new Uint8Array([1, 2, 3]));
+    const commit = sink.commit({ size: 3n, sha256: 'a'.repeat(64) });
+    await started;
+    let aborted = false;
+    const abort = sink.abort({ preserveCheckpoint: false }).then(() => { aborted = true; });
+    await Promise.resolve();
+    expect(aborted).toBe(false);
+    finishCommit();
+    await Promise.all([commit, abort]);
+    expect(aborted).toBe(true);
+    expect(plugin.abortDestination).not.toHaveBeenCalled();
+    expect(plugin.checkpointDestination).not.toHaveBeenCalled();
+  });
+
+  it('closes failed preserved staging and shares the cleanup across repeated aborts', async () => {
+    vi.useFakeTimers();
+    let finishAbort!: () => void;
+    let abortStarted!: () => void;
+    const started = new Promise<void>((resolve) => { abortStarted = resolve; });
+    const plugin = storageBridge({
+      writeChunk: vi.fn(async () => { throw new Error('Disk full'); }),
+      abortDestination: vi.fn(async () => {
+        abortStarted();
+        await new Promise<void>((resolve) => { finishAbort = resolve; });
+      }),
+    });
+    const sink = await open(plugin, 3);
+    await sink.write(0n, new Uint8Array([1, 2, 3]));
+    await vi.advanceTimersByTimeAsync(100);
+    const abort = sink.abort({ preserveCheckpoint: true });
+    const failed = expect(abort).rejects.toThrow('Disk full');
+    await started;
+    const repeated = sink.abort({ preserveCheckpoint: true });
+    const repeatedFailure = expect(repeated).rejects.toThrow('Disk full');
+    expect(plugin.checkpointDestination).not.toHaveBeenCalled();
+    expect(plugin.abortDestination).toHaveBeenCalledOnce();
+    finishAbort();
+    await Promise.all([failed, repeatedFailure]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('waits for an in-flight batch before abort deletes the staging file', async () => {
     let finishWrite!: () => void;
     const plugin = storageBridge({ writeChunk: vi.fn(async () => new Promise<void>((resolve) => { finishWrite = resolve; })) });
-    const sink = await open(plugin, 262_144);
-    const write = sink.write(0n, new Uint8Array(262_144));
+    const sink = await open(plugin, 524_288);
+    await sink.write(0n, new Uint8Array(262_144));
+    const write = sink.write(262_144n, new Uint8Array(262_144));
     await vi.waitFor(() => expect(plugin.writeChunk).toHaveBeenCalledOnce());
     const abort = sink.abort({ preserveCheckpoint: false });
     await Promise.resolve();
@@ -223,6 +350,45 @@ describe('Android receive batching', () => {
     finishWrite();
     await Promise.all([write, abort]);
     expect(plugin.abortDestination).toHaveBeenCalledOnce();
+  });
+});
+
+describe('Android selected-file storage', () => {
+  const entries = [
+    { kind: 'file' as const, fileIndex: 0, path: 'large.bin', size: '1000', mime: '' },
+    { kind: 'file' as const, fileIndex: 1, path: 'small.bin', size: '5', mime: '' },
+  ];
+  const context = { transferId: 'selected', attempt: 0, startOffset: 0n, resume: undefined };
+  function offer(): IncomingTransfer {
+    return { transferId: 'selected', manifest: buildManifest(entries), peerIdentity: 'peer', resume: false, signal: new AbortController().signal };
+  }
+
+  it('checks selected sizes with staging allowance and only opens selected original indices', async () => {
+    const plugin = storageBridge({ getAvailableStorageBytes: vi.fn(async () => ({ bytes: '4106' })) });
+    const adapter = new AndroidStorageAdapter(plugin);
+    const incoming = offer();
+    await adapter.prepare(incoming, false, [1]);
+    expect(plugin.createDestination).not.toHaveBeenCalled();
+    await expect(adapter.openFile(entries[0]!, context)).rejects.toThrow('not selected');
+    const selected = await adapter.openFile(entries[1]!, context);
+    expect(plugin.createDestination).toHaveBeenCalledExactlyOnceWith({ path: 'small.bin', size: '5', mime: '' });
+    expect(incoming.manifest.entries.filter((entry) => entry.kind === 'file').map((entry) => entry.fileIndex)).toEqual([0, 1]);
+    await selected.abort({ preserveCheckpoint: false });
+  });
+
+  it('rejects insufficient selected space and still checks the full size when selection is omitted', async () => {
+    const plugin = storageBridge({ getAvailableStorageBytes: vi.fn(async () => ({ bytes: '4105' })) });
+    const adapter = new AndroidStorageAdapter(plugin);
+    await expect(adapter.prepare(offer(), false, [1])).rejects.toThrow();
+    await expect(adapter.prepare(offer())).rejects.toThrow();
+    expect(plugin.createDestination).not.toHaveBeenCalled();
+  });
+
+  it.each([[], [2], [1, 1], [-1], [0.5]].map((indices) => ({ indices })))('rejects invalid selection $indices before querying or allocating storage', async ({ indices }) => {
+    const plugin = storageBridge();
+    await expect(new AndroidStorageAdapter(plugin).prepare(offer(), false, indices)).rejects.toThrow('Invalid native file selection');
+    expect(plugin.getAvailableStorageBytes).not.toHaveBeenCalled();
+    expect(plugin.createDestination).not.toHaveBeenCalled();
   });
 });
 

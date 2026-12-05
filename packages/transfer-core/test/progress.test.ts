@@ -36,6 +36,23 @@ describe('ProgressTracker', () => {
     tracker.dispose();
   });
 
+  it('freezes the transfer average when all acknowledged bytes arrive', () => {
+    let now = 0;
+    const onProgress = vi.fn<(snapshot: ProgressSnapshot) => void>();
+    const tracker = new ProgressTracker({ transferId: 'frozen', totalBytes: 100n, totalFiles: 1, intervalMs: 100, now: () => now, onProgress });
+    tracker.update(data(0n), true);
+    now = 100;
+    tracker.update(data(50n));
+    now = 200;
+    tracker.update(data(100n));
+    const arrivalSpeed = onProgress.mock.lastCall?.[0]?.speedBytesPerSec;
+    now = 1_200;
+    tracker.update(data(100n, 'verifying'), true);
+    expect(arrivalSpeed).toBe(500);
+    expect(onProgress.mock.lastCall?.[0]?.speedBytesPerSec).toBe(arrivalSpeed);
+    tracker.dispose();
+  });
+
   it('does not emit after dispose', () => {
     const onProgress = vi.fn();
     const tracker = new ProgressTracker({ transferId: 'id', totalBytes: 10n, totalFiles: 1, onProgress });

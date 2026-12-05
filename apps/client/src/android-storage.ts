@@ -3,8 +3,8 @@ import { normalizeRelativePath, type CommitReceipt, type FileResumeRecord, type 
 import { LanternStorage, type AndroidStoragePlugin, type NativeSourceEntry } from './android-plugins';
 
 const MAX_CHUNK_BYTES = 262_144;
-const RECEIVE_BATCH_BYTES = 262_144;
-const RECEIVE_FLUSH_MS = 150;
+const RECEIVE_BATCH_BYTES = 524_288;
+const RECEIVE_FLUSH_MS = 100;
 const MAX_FILE_SIZE = 1n << 40n;
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -90,6 +90,7 @@ class AndroidWritableSink implements WritableSink {
   private failure: Error | undefined;
   private state: 'open' | 'committing' | 'committed' | 'aborted' = 'open';
   private operation: Promise<CommitReceipt> | undefined;
+  private closing: Promise<void> | undefined;
 
   constructor(target: NativeDestination, private readonly size: bigint, private readonly mime: string, private readonly plugin: AndroidStoragePlugin, private readonly receiptPath: string, private readonly onPublished: (file: { uri: string; mime: string }) => void, startOffset = 0n) {
     this.id = target.handle;
@@ -190,19 +191,35 @@ class AndroidWritableSink implements WritableSink {
   }
 
   async abort(options: { preserveCheckpoint: boolean }): Promise<void> {
+    if (this.closing) return this.closing;
     if (this.state === 'committed' || this.state === 'aborted') return;
-    if (options.preserveCheckpoint) {
+    this.closing = (async () => {
+      if (this.operation) {
+        await this.operation.catch(() => undefined);
+        if (this.state === 'committed' || this.state === 'aborted') return;
+      }
       this.state = 'aborted';
-      await this.persistCheckpoint(true);
-      return;
-    }
-    this.state = 'aborted';
-    this.clearFlushTimer();
-    this.pending = [];
-    this.pendingBytes = 0;
-    await this.operation?.catch(() => undefined);
-    await this.io;
-    await this.plugin.abortDestination({ handle: this.id });
+      this.clearFlushTimer();
+      if (options.preserveCheckpoint) {
+        try {
+          await this.persistCheckpoint(true);
+          return;
+        } catch (error) {
+          // A failed batch cannot become a valid resumable checkpoint. Drain
+          // native work and release its handle even when preservation fails.
+          this.pending = [];
+          this.pendingBytes = 0;
+          await this.io;
+          await this.plugin.abortDestination({ handle: this.id });
+          throw error;
+        }
+      }
+      this.pending = [];
+      this.pendingBytes = 0;
+      await this.io;
+      await this.plugin.abortDestination({ handle: this.id });
+    })();
+    return this.closing;
   }
 }
 
@@ -212,14 +229,20 @@ export class AndroidStorageAdapter implements WritableDestination {
   });
   get destination(): WritableDestination { return this; }
   historyFile: { uri: string; mime: string } | undefined;
+  private acceptedFileIndices: ReadonlySet<number> | undefined;
 
   constructor(private readonly plugin: AndroidStoragePlugin = LanternStorage) {}
 
-  async prepare(offer: IncomingTransfer, _automatic = false): Promise<void> {
+  async prepare(offer: IncomingTransfer, _automatic = false, acceptedFileIndices?: readonly number[]): Promise<void> {
     throwIfAborted(offer.signal);
+    const files = offer.manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file');
+    const selected = acceptedFileIndices === undefined ? undefined : new Set(acceptedFileIndices);
+    if (selected && (!selected.size || selected.size !== acceptedFileIndices?.length || [...selected].some((index) => !Number.isSafeInteger(index) || !files.some((file) => file.fileIndex === index)))) throw new Error('Invalid native file selection');
+    const required = selected ? files.reduce((total, file) => total + (selected.has(file.fileIndex) ? BigInt(file.size) : 0n), 0n) : offer.manifest.totalBytes;
     const { bytes } = await this.plugin.getAvailableStorageBytes();
-    checkAvailableStorage(offer.manifest.totalBytes * 2n, BigInt(bytes));
+    checkAvailableStorage(required * 2n, BigInt(bytes));
     throwIfAborted(offer.signal);
+    this.acceptedFileIndices = selected;
   }
   async verifyCommitted(record: FileResumeRecord): Promise<boolean> {
     return (await this.plugin.verifyDestination({ handle: record.sinkId, size: record.size.toString(), sha256: record.sha256 ?? '' })).verified;
@@ -233,6 +256,7 @@ export class AndroidStorageAdapter implements WritableDestination {
 
   async openFile(entry: FileEntry, context: SinkOpenContext, signal?: AbortSignal): Promise<WritableSink> {
     throwIfAborted(signal);
+    if (this.acceptedFileIndices && !this.acceptedFileIndices.has(entry.fileIndex)) throw new Error('Native file was not selected');
     const path = normalizeRelativePath(entry.path);
     const target = context.resume ? await this.plugin.reopenDestination({ handle: context.resume.sinkId, offset: context.startOffset.toString() }) : await this.plugin.createDestination({ path, size: entry.size, mime: entry.mime });
     if (!target.handle || !target.path) throw new Error('Native destination handle is missing');

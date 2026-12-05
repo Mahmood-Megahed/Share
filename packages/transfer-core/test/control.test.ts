@@ -43,6 +43,15 @@ describe('strict control payloads', () => {
     expect(() => decodeControl('RETRY_FILE', raw({ ...examples.RETRY_FILE, nextAttempt: 2 }))).toThrow();
     expect(() => decodeControl('RETRY_FILE', raw({ ...examples.RETRY_FILE, attempt: 0xffffffff, nextAttempt: 0 }))).toThrow();
   });
+  it('accepts legacy all-files consent and bounded unique original indices', () => {
+    const legacy = decodeControl('ACCEPT', raw(examples.ACCEPT));
+    expect(legacy.acceptedFileIndices).toBeUndefined();
+    expect(decodeControl('ACCEPT', raw({ ...examples.ACCEPT, acceptedFileIndices: [0, 2] })).acceptedFileIndices).toEqual([0, 2]);
+    for (const acceptedFileIndices of [[], [0, 0], [-1], [4096], [1.5], Array.from({ length: 4097 }, (_, index) => index)]) {
+      expect(() => decodeControl('ACCEPT', raw({ ...examples.ACCEPT, acceptedFileIndices }))).toThrow();
+    }
+  });
+
   it('validates HELLO actual 16-KiB payload preferences and negotiation bounds', () => {
     expect(decodeControl('HELLO', raw({ ...examples.HELLO, maxChunkPayloadBytes: 16336, preferredChunkBytes: 16336, maxFrameBytes: 16384 }))).toMatchObject({ maxFrameBytes: 16384 });
     for (const patch of [{ protocolVersion: 2 }, { hash: 'sha512' }, { maxFrameBytes: 262145 }, { maxFrameBytes: 1071 }, { maxChunkPayloadBytes: 1023 }, { maxControlPayloadBytes: 16385 }, { receiveWindowBytes: 2097153 }]) expect(() => decodeControl('HELLO', raw({ ...examples.HELLO, ...patch }))).toThrow();

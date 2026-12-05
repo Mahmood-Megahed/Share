@@ -1,3 +1,4 @@
+import type { ReceivedFile } from './storage';
 import { PeerPresence } from './peer-presence';
 import { TransferQueue, type QueuedTransfer } from './transfer-queue';
 import { readLanSavings, recordCompletedLanTransfer, resetLanSavings } from './history';
@@ -20,7 +21,7 @@ export const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostSta
 export type ProblemKey = keyof typeof words.en;
 export type HistoryStatus = 'complete' | 'cancelled' | 'declined' | 'interrupted' | 'partial-failure' | 'failed';
 export interface TransferSummary { kind?: 'text'; text?: string; fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
-export interface TransferView extends TransferSummary { transportKind?: 'p2p' | 'lan-tcp' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
+export interface TransferView extends TransferSummary { acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; transportKind?: 'p2p' | 'lan-tcp' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
 export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt: number; }
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
 export interface TransferHistoryEntry extends TransferSummary { id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
@@ -39,7 +40,7 @@ export interface ClientModel {
   resetLanBytesSaved?(): void; resume?(): Promise<void>; discard?(): Promise<void>;
   sendMany?(tree: SourceTree, peers: readonly Device[]): void; sendTextMany?(text: string, peers: readonly Device[]): void; removeQueued?(id: string): void; clearQueue?(): void;
   sendText?(text: string, peer: Device): Promise<void>; setAutoAcceptTrusted?(value: boolean): void;
-  send(tree: SourceTree, peer: Device): Promise<void>; accept(): Promise<void>; decline(): void; cancel(): void; rename(name: string): void; dismiss(): void;
+  send(tree: SourceTree, peer: Device): Promise<void>; accept(acceptedFileIndices?: number[]): Promise<void>; decline(): void; cancel(): void; rename(name: string): void; dismiss(): void;
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
   setPreferLocalTcp?(value: boolean): void;
   setConnectionMode?(value: ConnectionMode): void; rescanLan?(): void; hostOfflineRoom?(): void;
@@ -112,9 +113,9 @@ export class ClientRuntime implements ClientModel {
   private peer: Awaited<ReturnType<typeof connectTransferPeer>> | undefined;
   private negotiation: { peerId: string; sessionId: string } | undefined;
   private readonly localTcpPeers = new Set<string>();
-  private storage: { destination: WritableDestination; prepare(offer: IncomingTransfer, automatic?: boolean): Promise<void>; cleanup(): Promise<void>; readonly text?: string | undefined; readonly downloadUrl?: string | undefined; readonly historyFile?: { uri: string; mime: string } | undefined } | undefined;
+  private storage: { destination: WritableDestination; prepare(offer: IncomingTransfer, automatic?: boolean, acceptedFileIndices?: readonly number[]): Promise<void>; cleanup(): Promise<void>; readonly text?: string | undefined; readonly downloadUrl?: string | undefined; readonly historyFile?: { uri: string; mime: string } | undefined } | undefined;
   private readonly transferService: AndroidTransferServiceAdapter | undefined = createTransferService();
-  private consent: ((accept: boolean) => void) | undefined;
+  private consent: ((accept: boolean | { acceptedFileIndices: number[] }) => void) | undefined;
   private generation = 0;
   private sourceTree: SourceTree | undefined;
   private resumeDeadline = 0;
@@ -313,12 +314,23 @@ export class ClientRuntime implements ClientModel {
   }
   dismiss(): void { this.patch({ problem: null }); }
   decline(): void { this.consent?.(false); }
-  async accept(): Promise<void> {
+  async accept(acceptedFileIndices?: number[]): Promise<void> {
     const incoming = this.snapshot.incoming;
     const storage = this.storage;
+    const consent = this.consent;
     if (!incoming || !storage) return;
-    try { await storage.prepare(incoming.offer, false); await this.beginNativeService(); if (!incoming.offer.signal.aborted) this.consent?.(true); }
-    catch (error) { this.consent?.(false); if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else if (!(error instanceof DOMException && error.name === 'AbortError')) this.patch({ problem: 'unsupported' }); }
+    const files = incoming.offer.manifest.entries.filter((entry) => entry.kind === 'file');
+    if (acceptedFileIndices && (!acceptedFileIndices.length || new Set(acceptedFileIndices).size !== acceptedFileIndices.length || acceptedFileIndices.some((index) => !files.some((file) => file.fileIndex === index)))) return;
+    const indices = acceptedFileIndices && files.filter((file) => acceptedFileIndices.includes(file.fileIndex)).map((file) => file.fileIndex);
+    try {
+      await storage.prepare(incoming.offer, false, indices);
+      await this.beginNativeService();
+      if (!incoming.offer.signal.aborted && this.consent === consent) {
+        this.active({ ...this.summary(incoming.offer.manifest, indices), ...(indices ? { acceptedFileIndices: indices } : {}) });
+        consent?.(indices ? { acceptedFileIndices: indices } : true);
+      }
+    }
+    catch (error) { if (this.consent !== consent) return; consent?.(false); if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else if (!(error instanceof DOMException && error.name === 'AbortError')) this.patch({ problem: 'unsupported' }); }
   }
   cancel(): void { void this.peer?.engine?.cancel().catch(() => undefined); this.active({ state: 'cancelled' }); this.release(); void this.discard(); }
   private armPairSafetyTimer(): void {
@@ -425,12 +437,13 @@ export class ClientRuntime implements ClientModel {
     const token = this.generation;
     void this.connect(peer, false, message).catch(() => { if (token === this.generation) { if (pending?.resumable) this.interrupted(); else this.fail(); } });
   }
-  private summary(manifest: Manifest | undefined): TransferSummary {
+  private summary(manifest: Manifest | undefined, acceptedFileIndices?: readonly number[]): TransferSummary {
     const entries = manifest?.entries ?? [];
+    const files = entries.filter((entry) => entry.kind === 'file' && (!acceptedFileIndices || acceptedFileIndices.includes(entry.fileIndex)));
     return {
-      fileCount: manifest?.fileCount ?? 0, folderCount: entries.filter((entry) => entry.kind === 'directory').length,
+      fileCount: acceptedFileIndices ? files.length : manifest?.fileCount ?? 0, folderCount: entries.filter((entry) => entry.kind === 'directory' && (!acceptedFileIndices || files.some((file) => file.path.startsWith(`${entry.path}/`)))).length,
       ...(manifest && isTextManifest(manifest) ? { kind: 'text' as const } : {}),
-      primaryName: entries[0]?.path ?? '', totalBytes: (manifest?.totalBytes ?? 0n).toString()
+      primaryName: (acceptedFileIndices ? files[0] : entries[0])?.path ?? '', totalBytes: (acceptedFileIndices ? files.reduce((sum, entry) => sum + (entry.kind === 'file' ? BigInt(entry.size) : 0n), 0n) : manifest?.totalBytes ?? 0n).toString()
     };
   }
   private fail(): void { if (this.busy()) { this.active({ state: 'failed' }); this.patch({ problem: 'connectionFailed' }); this.release(); } }
@@ -448,6 +461,7 @@ export class ClientRuntime implements ClientModel {
     const files = createStorageAdapter();
     const text = new TextDestination();
     let textMode = false;
+    let receiveManifest: Manifest | undefined;
     const destination: WritableDestination = {
       get capabilities() { return textMode ? text.capabilities : files.destination.capabilities; },
       createDirectory: (path, signal) => (textMode ? text : files.destination).createDirectory(path, signal),
@@ -458,10 +472,11 @@ export class ClientRuntime implements ClientModel {
     const storage = {
       destination,
       async cleanup() { if (!completed && 'cleanup' in files) await files.cleanup(); },
-      async prepare(incoming: IncomingTransfer, automatic = false) {
+      async prepare(incoming: IncomingTransfer, automatic = false, acceptedFileIndices: readonly number[] | undefined = incoming.acceptedFileIndices) {
         if (textMode) { incoming.signal.throwIfAborted(); return; }
-        await files.prepare(incoming, automatic);
+        await files.prepare(incoming, automatic, acceptedFileIndices);
       },
+      async completedFiles() { return 'completedFiles' in files ? files.completedFiles() : []; },
       get text() { return text.text; },
       get downloadUrl() { return 'downloadUrl' in files ? files.downloadUrl : undefined; },
       get historyFile() { return 'historyFile' in files ? files.historyFile : undefined; },
@@ -478,13 +493,14 @@ export class ClientRuntime implements ClientModel {
       journal: this.journal, destination: storage.destination, consentTimeoutMs: 60_000, timeoutMs: 30_000, progressIntervalMs: 150,
       onIncoming: (incoming) => {
         if ((initiator && this.snapshot.active?.direction !== 'receive') || token !== this.generation) return false;
+        receiveManifest = incoming.manifest;
         textMode = isTextManifest(incoming.manifest);
         if (!textMode && incoming.manifest.entries.some((entry) => entry.kind === 'file' && entry.mime === TEXT_DROP_MIME)) return false;
         const active = this.snapshot.active;
-        if (active && active.direction === 'receive') this.patch({ active: { ...active, id: incoming.transferId, ...this.summary(incoming.manifest) } });
+        if (active && active.direction === 'receive') this.patch({ active: { ...active, id: incoming.transferId, ...this.summary(incoming.manifest, incoming.acceptedFileIndices), ...(incoming.acceptedFileIndices ? { acceptedFileIndices: incoming.acceptedFileIndices } : {}) } });
         if (incoming.resume) return this.journal.load(incoming.transferId).then(async (record) => {
           if (!record || record.peerIdentity !== device.id || record.manifest.hash !== incoming.manifest.hash) return false;
-          await storage.prepare(incoming, true); await this.beginNativeService(); return true;
+          await storage.prepare(incoming, true, record.acceptedFileIndices); await this.beginNativeService(); return true;
         });
         const verified = this.snapshot.devices.find((peer) => peer.id === device.id)?.trusted === true;
         if (shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, verified)) {
@@ -493,8 +509,8 @@ export class ClientRuntime implements ClientModel {
             return !incoming.signal.aborted && token === this.generation && this.snapshot.autoAcceptTrusted === true && this.snapshot.devices.find((peer) => peer.id === device.id)?.trusted === true;
           }).catch((error: unknown) => { if (token === this.generation) { if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else this.patch({ problem: 'unsupported' }); } return false; });
         }
-        return new Promise<boolean>((resolve) => {
-          const finish = (accepted: boolean) => { clearTimeout(timer); incoming.signal.removeEventListener('abort', aborted); if (this.consent === finish) { this.consent = undefined; this.patch({ incoming: null }); } resolve(accepted); };
+        return new Promise<boolean | { acceptedFileIndices: number[] }>((resolve) => {
+          const finish = (accepted: boolean | { acceptedFileIndices: number[] }) => { clearTimeout(timer); incoming.signal.removeEventListener('abort', aborted); if (this.consent === finish) { this.consent = undefined; this.patch({ incoming: null }); } resolve(accepted); };
           const aborted = () => finish(false);
           const timer = setTimeout(() => finish(false), 60_000);
           this.consent = finish; incoming.signal.addEventListener('abort', aborted, { once: true });
@@ -508,7 +524,9 @@ export class ClientRuntime implements ClientModel {
             clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer); this.resumeDeadline = 0;
             this.active({ reconnecting: false });
           }
-          this.active({ progress, state: progress.state });
+          const manifest = this.snapshot.active?.direction === 'send' ? this.sourceTree?.manifest : receiveManifest;
+          const indices = progress.acceptedFileIndices;
+          this.active({ progress, state: progress.state, ...(indices ? { acceptedFileIndices: indices, ...(manifest ? this.summary(manifest, indices) : {}), fileCount: progress.totalFiles, totalBytes: progress.totalBytes.toString() } : {}) });
           void this.transferService?.progress(progress).catch(() => undefined);
         }
       },
@@ -531,6 +549,11 @@ export class ClientRuntime implements ClientModel {
         const downloadUrl = 'downloadUrl' in storage ? storage.downloadUrl : undefined;
         const historyFile = 'historyFile' in storage ? storage.historyFile : undefined;
         this.active({ state: 'complete', verified: true, resumable: false, reconnecting: false, ...(textMode && storage.text !== undefined ? { kind: 'text', text: storage.text } : {}), ...(downloadUrl ? { downloadUrl } : {}), ...(historyFile ? { publishedUri: historyFile.uri, mimeType: historyFile.mime } : {}) });
+        if (!textMode && this.snapshot.active?.direction === 'receive') {
+          void storage.completedFiles().then((receivedFiles) => {
+            if (token === this.generation && this.snapshot.active?.id === event.result.transferId && this.snapshot.active.verified) this.active({ receivedFiles });
+          }).catch(() => { if (token === this.generation) this.patch({ problem: 'failed' }); });
+        }
         void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
         return;
       }
@@ -619,9 +642,14 @@ export class ClientRuntime implements ClientModel {
       const record = await this.journal.recover();
       if (!record || this.snapshot.active) return;
       const peer = this.snapshot.devices.find((device) => device.id === record.peerIdentity) ?? { id: record.peerIdentity, name: 'LanShare', type: 'unknown' as const, os: '' };
-      const bytes = record.files.reduce((sum, file) => sum + file.offset, 0n);
-      this.patch({ active: { ...this.summary(record.manifest), id: record.transferId, peer, direction: 'receive', state: 'interrupted', resumable: true, verified: false,
-        progress: { transferId: record.transferId, bytesTransferred: bytes, totalBytes: record.manifest.totalBytes, completedPercent: record.manifest.totalBytes ? Number(bytes * 100n / record.manifest.totalBytes) : 0, remainingPercent: 0, speedBytesPerSec: 0, etaSeconds: null, currentFileIndex: -1, totalFiles: record.manifest.fileCount, currentFileName: '', state: 'interrupted', verifiedFiles: record.files.filter((file) => file.status === 'committed').length } } });
+      const indices = record.acceptedFileIndices;
+      const summary = this.summary(record.manifest, indices);
+      const selectedRecords = record.files.filter((file) => !indices || indices.includes(file.fileIndex));
+      const bytes = selectedRecords.reduce((sum, file) => sum + file.offset, 0n);
+      const totalBytes = BigInt(summary.totalBytes);
+      const completedPercent = totalBytes ? Number(bytes * 100n / totalBytes) : 0;
+      this.patch({ active: { ...summary, ...(indices ? { acceptedFileIndices: indices } : {}), id: record.transferId, peer, direction: 'receive', state: 'interrupted', resumable: true, verified: false,
+        progress: { transferId: record.transferId, bytesTransferred: bytes, totalBytes, completedPercent, remainingPercent: 100 - completedPercent, speedBytesPerSec: 0, etaSeconds: null, currentFileIndex: -1, totalFiles: summary.fileCount, currentFileName: '', state: 'interrupted', verifiedFiles: selectedRecords.filter((file) => file.status === 'committed').length, ...(indices ? { acceptedFileIndices: indices } : {}) } } });
     } catch { /* A failed recovery must not prevent discovery. */ }
   }
   private armResumeDeadline(): void {

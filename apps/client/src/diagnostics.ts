@@ -10,7 +10,7 @@ export function safeDiagnosticUrl(value: string): string {
 }
 export function diagnosticSummary(state: ClientSnapshot, urls: readonly string[], webRtc: boolean, nativeIPs: readonly string[] = []) {
   return {
-    version: 'LanShare v1.0.3', status: state.status,
+    version: 'LanShare v1.0.4', status: state.status,
     preferLocalTcp: state.preferLocalTcp === true, lanRelayAvailable: state.lanRelayAvailable === true,
     transport: state.active?.transportKind === 'lan-tcp' ? 'LAN TCP' : state.active?.transportKind === 'p2p' ? 'P2P' : '—',
     lastTransportError: state.lastTransportError ?? null,

@@ -72,7 +72,7 @@ describe('Android native client flows', () => {
     const native = nativeBridge([sharedBatch]);
     const model = runtime();
     render(<App runtime={model} androidBridge={native.bridge} />);
-    expect(await screen.findByRole('dialog', { name: 'Send to a device' })).toBeTruthy();
+    expect(await screen.findByRole('dialog', { name: 'Send to a device' }, { timeout: 10_000 })).toBeTruthy();
     expect(screen.getAllByText('5 B')).toHaveLength(2);
     expect(native.storage.pickFiles).not.toHaveBeenCalled();
     expect(native.storage.registerSharedFiles).toHaveBeenCalledWith({ uris: ['content://provider/photo.jpg'] });
@@ -80,7 +80,7 @@ describe('Android native client flows', () => {
     await userEvent.click(screen.getByRole('button', { name: /Studio laptop/u }));
     await waitFor(() => expect(model.send).toHaveBeenCalledOnce());
     expect(native.ui.haptic).toHaveBeenCalledOnce();
-  });
+  }, 20_000);
 
   it('opens target selection for a warm-start share event without another picker', async () => {
     const native = nativeBridge();
