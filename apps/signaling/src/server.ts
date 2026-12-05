@@ -13,6 +13,7 @@ import { hasClient, serveClient } from './static.js';
 import { GuestDrops } from './drops.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import { LanStreamManager } from './lan-stream.js';
+import { cleanupTempFiles } from './temp-cleanup.js';
 
 export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string } = {}) {
   const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory);
@@ -103,14 +104,21 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
   const prune = setInterval(() => { admission.sweep(); httpLimits.sweep(); }, 60000);
   prune.unref();
 
+  const cleanTempFiles = () => cleanupTempFiles({ downloadsDirectories: options.downloadsDirectory ? [options.downloadsDirectory()] : [] });
+  const cleanupFailed = (error: unknown): void => { if (config.logLevel !== 'silent') process.stderr.write(`${JSON.stringify({ event: 'temp_cleanup_failed', message: error instanceof Error ? error.message : String(error) })}
+`); };
+  const cleanupTimer = setInterval(() => { void cleanTempFiles().catch(cleanupFailed); }, 60 * 60 * 1000);
+  cleanupTimer.unref();
+
   return {
-    http, hub, streams,
+    http, hub, streams, cleanTempFiles,
     async listen(): Promise<{ host: string; port: number; url: string }> {
       await new Promise<void>((resolve, rejectListen) => {
         const onError = (error: Error): void => { rejectListen(error); };
         http.once('error', onError);
         http.listen(config.port, config.host, () => { http.off('error', onError); resolve(); });
       });
+      await cleanTempFiles().catch(cleanupFailed);
       const address = http.address();
       if (address === null || typeof address === 'string') throw new Error('Expected a TCP listener');
       if (!config.disableMdns && config.nodeEnv !== 'test') {
@@ -125,7 +133,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     },
     close(): Promise<void> {
       if (closed !== undefined) return closed;
-      stopping = true; clearInterval(sweep); clearInterval(prune); hub.shutdown();
+      stopping = true; clearInterval(cleanupTimer); clearInterval(sweep); clearInterval(prune); hub.shutdown();
       const advertisement = bonjour; bonjour = undefined;
       if (advertisement) {
         const deadline = setTimeout(() => advertisement.destroy(), 1000); deadline.unref();

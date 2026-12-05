@@ -47,10 +47,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build workspace
+      - name: Verify workspace
         env:
           VITE_DEFAULT_CLOUD_WS_URL: ${{ vars.LANTERN_CLOUD_WS_URL }}
-        run: npm run build
+        run: npm run check
 
       - name: Sync Android
         working-directory: apps/client

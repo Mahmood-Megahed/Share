@@ -2,6 +2,9 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DesktopBridge } from '../../client/src/desktop-bridge.js';
 
 const bridge: DesktopBridge = {
+  getDiagnostics: () => ipcRenderer.invoke('desktop:diagnostics'),
+  copyFirewallFixCommand: () => ipcRenderer.invoke('desktop:copy-firewall'),
+  cleanTempFiles: () => ipcRenderer.invoke('desktop:clean-temp'),
   getSettings: () => ipcRenderer.invoke('desktop:settings'),
   pickDownloadsFolder: () => ipcRenderer.invoke('desktop:pick-folder'),
   showInFolder: (path) => ipcRenderer.invoke('desktop:reveal', path),

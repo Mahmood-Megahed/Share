@@ -1,13 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdtemp, rm, stat, statfs } from 'node:fs/promises';
+import { rm, stat, statfs } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIPv4, type AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { createDownloadPart, hashDiskFile, publishDownload } from './disk-storage.js';
+import { createDownloadPart, createStagingDirectory, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName } from './disk-storage.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import type { Config } from './config.js';
 
@@ -48,7 +47,7 @@ export class LanStreamManager {
     const token = randomBytes(24).toString('base64url');
     const urls = baseUrls(this.config, this.bound).map((base) => `${base}/api/lan-stream/${token}`);
     if (!urls.length) throw new Error('No direct LAN address');
-    const directory = await mkdtemp(join(tmpdir(), 'lantern-stream-'));
+    const directory = await createStagingDirectory('lantern-stream-');
     if (this.stopped) { await rm(directory, { recursive: true, force: true }); throw new Error('Stopped'); }
     this.sessions.set(token, { token, senderId, receiverId, sessionId, transferId, directory, expiresAt: Date.now() + 60_000, files: new Map(clean.map((file) => [file.fileIndex, { ...file, pathOnDisk: join(directory, `file-${file.fileIndex}`) }])), controller: new AbortController() });
     return { token, urls };
@@ -173,7 +172,7 @@ export class LanStreamManager {
   }
   private async download(request: IncomingMessage, response: ServerResponse, session: StreamSession, file: FileState): Promise<void> {
     if (!file.sha256) { this.json(response, 409, { error: 'stream_not_ready' }); return; }
-    const filename = Array.from(file.path.split('/').at(-1) ?? '').map((char) => char.charCodeAt(0) < 32 || [34, 59, 92, 127].includes(char.charCodeAt(0)) ? '_' : char).join('').slice(0, 180) || 'download';
+    const filename = safeDownloadName(file.path);
     const fallback = filename.replace(/[^\x20-\x7e]/gu, '_');
     const encoded = encodeURIComponent(filename).replace(/['()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
     const range = request.headers.range;
@@ -192,7 +191,7 @@ export class LanStreamManager {
   private async remove(session: StreamSession): Promise<void> {
     if (this.sessions.get(session.token) !== session) return;
     this.sessions.delete(session.token); session.controller.abort();
-    await Promise.all([...session.files.values()].filter((file) => file.saveDirectory && !file.savedPath && !file.external).map((file) => rm(file.pathOnDisk, { force: true, maxRetries: 10, retryDelay: 50 })));
+    await Promise.all([...session.files.values()].filter((file) => file.saveDirectory && !file.savedPath && !file.external).map(async (file) => { await rm(file.pathOnDisk, { force: true, maxRetries: 10, retryDelay: 50 }); await releaseDownloadPart(file.pathOnDisk); }));
     await rm(session.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
   private async sweep(): Promise<void> {

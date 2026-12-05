@@ -1,4 +1,13 @@
+export interface DesktopDiagnostics {
+  version: string;
+  port: number;
+  remoteReachability: 'not-tested';
+  addresses: Array<{ address: string; url: string; reachable: boolean }>;
+}
 export interface DesktopBridge {
+  getDiagnostics(): Promise<DesktopDiagnostics>;
+  copyFirewallFixCommand(): Promise<void>;
+  cleanTempFiles(): Promise<{ reclaimedBytes: number; removedFiles: number; failedFiles: number }>;
   getSettings(): Promise<{ downloadsFolder: string }>;
   pickDownloadsFolder(): Promise<{ downloadsFolder: string }>;
   showInFolder(path: string): Promise<void>;

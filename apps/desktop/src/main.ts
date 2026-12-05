@@ -1,5 +1,5 @@
-import type { startDesktopServer } from './server.js';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, shell, Tray, type IpcMainInvokeEvent } from 'electron';
+import type * as DesktopServer from './server.js';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, shell, Tray, type IpcMainInvokeEvent } from 'electron';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ const origin = 'http://127.0.0.1:8787';
 const here = fileURLToPath(new URL('.', import.meta.url));
 let window: BrowserWindow | undefined;
 let tray: Tray | undefined;
-let server: Awaited<ReturnType<typeof startDesktopServer>> | undefined;
+let server: Awaited<ReturnType<typeof DesktopServer.startDesktopServer>> | undefined;
 let quitting = false;
 let powerId: number | undefined;
 let downloads = '';
@@ -32,7 +32,10 @@ async function settings(): Promise<void> {
   try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
   await mkdir(downloads, { recursive: true }); downloads = await realpath(downloads);
 }
-function installBridge(): void {
+function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostics, firewallCommand: string): void {
+  handle('desktop:diagnostics', () => getDiagnostics());
+  handle('desktop:copy-firewall', () => { clipboard.writeText(firewallCommand); });
+  handle('desktop:clean-temp', () => { if (!server) throw new Error('Desktop server unavailable'); return server.cleanTempFiles(); });
   handle('desktop:settings', () => ({ downloadsFolder: downloads }));
   handle('desktop:pick-folder', async () => {
     if (operations.size || sources.size) throw new Error('Wait for active transfers before changing folders');
@@ -112,9 +115,14 @@ else {
     await settings();
     process.env['LANSHARE_CLIENT_DIR'] = app.isPackaged ? join(process.resourcesPath, 'client') : resolve(here, '../../client/dist');
     const modulePath = './server.mjs';
-    const bundled = await import(modulePath) as { startDesktopServer: typeof startDesktopServer };
-    server = await bundled.startDesktopServer({ downloadsDirectory: () => downloads });
-    installBridge();
+    const bundled = await import(modulePath) as typeof DesktopServer;
+    server = await bundled.startWithRecovery(() => bundled.startDesktopServer({ downloadsDirectory: () => downloads }), async (port) => {
+      const result = await dialog.showMessageBox({ type: 'warning', title: 'LanShare — Port conflict / تعارض المنفذ', message: `Port ${port} is already in use / المنفذ ${port} مستخدم بالفعل`, detail: `Close the older LanShare or Node process using port ${port}, then choose Retry. Use Task Manager to identify your old process; do not stop unfamiliar services.
+أغلق نسخة LanShare أو عملية Node القديمة التي تستخدم المنفذ ${port} ثم اضغط إعادة المحاولة.`, buttons: ['Retry / إعادة المحاولة', 'Exit / خروج'], defaultId: 0, cancelId: 1, noLink: true });
+      return result.response === 0 ? 'retry' : 'exit';
+    });
+    if (!server) { app.quit(); return; }
+    installBridge(bundled.getDesktopDiagnostics, bundled.FIREWALL_FIX_COMMAND);
     window = new BrowserWindow({ width: 1120, height: 800, minWidth: 720, minHeight: 560, title: 'LanShare', webPreferences: { preload: join(here, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event, url) => { if (new URL(url).origin !== origin) event.preventDefault(); });

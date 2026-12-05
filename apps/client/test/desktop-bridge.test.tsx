@@ -5,12 +5,12 @@ import type { SignalingClient, ServerMessage } from '@lantern/client-sdk';
 import { buildManifest } from '@lantern/transfer-core';
 import { App } from '../src/App';
 import { desktopBridge, type DesktopBridge } from '../src/desktop-bridge';
-import { DesktopSavedFile, DesktopSettings } from '../src/desktop-ui';
+import { DesktopDiagnostics, DesktopSavedFile, DesktopSettings } from '../src/desktop-ui';
 import { receiveLanHttp, type HttpDownload, type LanStreamOffer } from '../src/lan-stream';
 import type { ClientModel, ClientSnapshot } from '../src/runtime';
 
 function bridge(): DesktopBridge {
-  return { getSettings: vi.fn(async () => ({ downloadsFolder: 'C:\\Downloads\\LanShare' })), pickDownloadsFolder: vi.fn(async () => ({ downloadsFolder: 'D:\\Received' })), showInFolder: vi.fn(async () => {}), download: vi.fn(async () => ({ savedPath: 'D:\\Received\\hello.txt' })), registerSource: vi.fn(), cancel: vi.fn(async () => {}), onProgress: vi.fn(() => vi.fn()), setTransferActive: vi.fn(async () => {}), notifyIncoming: vi.fn(async () => {}) };
+  return { getDiagnostics: vi.fn(async () => ({ version: '1.2.1', port: 8787, remoteReachability: 'not-tested' as const, addresses: [{ address: '192.168.1.8', url: 'http://192.168.1.8:8787', reachable: true }] })), copyFirewallFixCommand: vi.fn(async () => {}), cleanTempFiles: vi.fn(async () => ({ reclaimedBytes: 2048, removedFiles: 2, failedFiles: 0 })), getSettings: vi.fn(async () => ({ downloadsFolder: 'C:\\Downloads\\LanShare' })), pickDownloadsFolder: vi.fn(async () => ({ downloadsFolder: 'D:\\Received' })), showInFolder: vi.fn(async () => {}), download: vi.fn(async () => ({ savedPath: 'D:\\Received\\hello.txt' })), registerSource: vi.fn(), cancel: vi.fn(async () => {}), onProgress: vi.fn(() => vi.fn()), setTransferActive: vi.fn(async () => {}), notifyIncoming: vi.fn(async () => {}) };
 }
 beforeEach(() => {
   localStorage.clear();
@@ -53,4 +53,17 @@ it.each([['en', 'Copy'], ['ar', 'نسخ']] as const)('copies received text exact
   const model = { getSnapshot: () => snapshot, subscribe: () => vi.fn(), start: vi.fn(), stop: vi.fn() } as unknown as ClientModel;
   render(<App runtime={model} />); fireEvent.click(screen.getByRole('button', { name: label }));
   await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith('مرحبا\nhello'));
+});
+
+it('shows desktop LAN reachability, copies the explicit firewall fix, and reports reclaimed bytes', async () => {
+  const desktop = bridge(); window.lanternDesktop = desktop;
+  render(<><DesktopSettings /><DesktopDiagnostics /></>);
+  expect(await screen.findByText('http://192.168.1.8:8787')).toBeTruthy();
+  expect(screen.getByText(/Reachable locally/)).toBeTruthy();
+  expect(screen.getByText(/not verified/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Copy Firewall Fix Command / نسخ أمر فتح الجدار الناري' }));
+  expect(await screen.findByText(/Command copied/)).toBeTruthy();
+  expect(desktop.copyFirewallFixCommand).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: 'Clean Temp Files / تنظيف الملفات المؤقتة' }));
+  expect(await screen.findByText(/2048 bytes/)).toBeTruthy();
 });

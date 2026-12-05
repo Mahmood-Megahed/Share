@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIPv4, type AddressInfo } from 'node:net';
-import { networkInterfaces, tmpdir } from 'node:os';
+import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Config } from './config.js';
+import { createStagingDirectory, safeDownloadName } from './disk-storage.js';
 
 export const MAX_DROP_BYTES = 512 * 1024 * 1024;
 export const DROP_TTL_MS = 10 * 60 * 1000;
@@ -128,7 +129,8 @@ export class GuestDrops {
       const raw = request.headers['x-filename'];
       if (typeof raw !== 'string' || raw.length > 4096) throw new Error();
       filename = decodeURIComponent(raw);
-      if (!filename || filename === '.' || filename === '..' || Buffer.byteLength(filename) > 255 || Array.from(filename).some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127 || character === '/' || character.charCodeAt(0) === 92)) throw new Error();
+      if (filename.includes('/') || filename.includes(String.fromCharCode(92))) throw new Error();
+      filename = safeDownloadName(filename);
     } catch { this.json(response, 400, { error: 'invalid_filename' }); return; }
     const once = request.headers['x-one-time'];
     if (once !== undefined && once !== 'true' && once !== 'false' || request.headers['content-type'] !== 'application/octet-stream') {
@@ -137,7 +139,7 @@ export class GuestDrops {
     const max = this.options.maxBytes ?? MAX_DROP_BYTES;
     const length = request.headers['content-length'];
     if (length !== undefined && Number(length) > max) { response.setHeader('Connection', 'close'); this.json(response, 413, { error: 'too_large' }); return; }
-    const directory = await mkdtemp(join(tmpdir(), 'lantern-drop-'));
+    const directory = await createStagingDirectory('lantern-drop-');
     this.directories.add(directory);
     const path = join(directory, 'payload');
     let size = 0;

@@ -1,14 +1,29 @@
 import { useEffect, useState } from 'react';
-import { desktopBridge } from './desktop-bridge';
+import { desktopBridge, type DesktopDiagnostics as Diagnostics } from './desktop-bridge';
 import type { ClientSnapshot } from './runtime';
 
 export function DesktopSettings() {
   const desktop = desktopBridge();
   const [folder, setFolder] = useState('');
+  const [cleanup, setCleanup] = useState('');
+  const [cleaning, setCleaning] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => { let mounted = true; void desktop?.getSettings().then((value) => { if (mounted) setFolder(value.downloadsFolder); }).catch(() => { if (mounted) setError('Could not load downloads folder'); }); return () => { mounted = false; }; }, [desktop]);
   if (!desktop) return null;
-  return <section><h2 className='settings-subtitle'>Downloads folder / مجلد التنزيلات</h2><p dir='auto'>{folder}</p><button className='quiet-button' onClick={() => { setError(''); void desktop.pickDownloadsFolder().then((value) => setFolder(value.downloadsFolder)).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not change downloads folder')); }}>Change save folder / تغيير مجلد الحفظ</button>{error && <p role='alert'>{error}</p>}</section>;
+  return <section><h2 className='settings-subtitle'>Downloads folder / مجلد التنزيلات</h2><p dir='auto'>{folder}</p><button className='quiet-button' onClick={() => { setError(''); void desktop.pickDownloadsFolder().then((value) => setFolder(value.downloadsFolder)).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not change downloads folder')); }}>Change save folder / تغيير مجلد الحفظ</button><button className='quiet-button' disabled={cleaning} onClick={() => { setCleaning(true); setError(''); void desktop.cleanTempFiles().then((value) => setCleanup(`${value.reclaimedBytes} bytes reclaimed / بايت تم تحريرها · ${value.removedFiles} files / ملفات${value.failedFiles ? ` · ${value.failedFiles} could not be cleaned / تعذر تنظيفها` : ''}`)).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Cleanup failed / تعذر التنظيف')).finally(() => setCleaning(false)); }}>Clean Temp Files / تنظيف الملفات المؤقتة</button><p role='status'>{cleanup}</p>{error && <p role='alert'>{error}</p>}</section>;
+}
+export function DesktopDiagnostics() {
+  const desktop = desktopBridge();
+  const [diagnostics, setDiagnostics] = useState<Diagnostics>();
+  const [status, setStatus] = useState('');
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    let mounted = true;
+    void desktop?.getDiagnostics().then((value) => { if (mounted) setDiagnostics(value); }).catch(() => { if (mounted) setStatus('LAN check failed / تعذر فحص الشبكة'); });
+    return () => { mounted = false; };
+  }, [desktop, refresh]);
+  if (!desktop) return null;
+  return <details className='diagnostics-card'><summary>Desktop Diagnostics / تشخيص سطح المكتب</summary><p dir='ltr'>LanShare v{diagnostics?.version ?? '1.2.1'} · TCP {diagnostics?.port ?? 8787}</p>{diagnostics && !diagnostics.addresses.length && <p>No active LAN IPv4 address / لا يوجد عنوان IPv4 للشبكة المحلية</p>}<ul>{diagnostics?.addresses.map((entry) => <li key={entry.address}><span dir='ltr'>{entry.url}</span> · {entry.reachable ? 'Reachable locally / متاح محلياً' : 'Not reachable locally / غير متاح محلياً'}</li>)}</ul><p>Reachability from other devices is not verified by this local check. / لا يؤكد هذا الفحص المحلي إمكانية الاتصال من الأجهزة الأخرى.</p><p>Copy the command, review it, then run it in PowerShell as Administrator to allow inbound TCP 8787 on Private networks from the local subnet. / انسخ الأمر وراجعه ثم شغّله في PowerShell كمسؤول للسماح بالمنفذ 8787 على الشبكات الخاصة من الشبكة المحلية.</p><div className='diagnostic-actions'><button className='quiet-button' onClick={() => { setStatus(''); setRefresh((value) => value + 1); }}>Check LAN / فحص الشبكة</button><button className='quiet-button' onClick={() => { void desktop.copyFirewallFixCommand().then(() => setStatus('Command copied / تم نسخ الأمر')).catch(() => setStatus('Copy failed / تعذر النسخ')); }}>Copy Firewall Fix Command / نسخ أمر فتح الجدار الناري</button></div><p role='status'>{status}</p></details>;
 }
 export function DesktopSavedFile({ path }: { path: string }) {
   const [error, setError] = useState(false);

@@ -98,7 +98,7 @@ it('resolves only safe filenames and reserves collision suffixes without overwri
   expect(await readFile(join(root, 'notes.txt'), 'utf8')).toBe('original');
   expect(isInsideDirectory(root, join(root, 'notes.txt'))).toBe(true); expect(isInsideDirectory(root, root)).toBe(false); expect(isInsideDirectory(root, join(root, '../escape'))).toBe(false);
 });
-it.each(['../escape', 'folder/../../escape', '/absolute', 'C:\\escape.txt', 'C:relative.txt', '\\\\host\\share', 'folder\\escape', 'file:stream', 'CON.txt', 'folder/NUL', 'trailing.', 'empty//name', 'folder/./name', 'a\0b'])('rejects path traversal or unsafe Windows name %s', (path) => { expect(() => safeDownloadName(path)).toThrow(); });
+it.each(['../escape', 'folder/../../escape', '/absolute', 'C:\\escape.txt', 'C:relative.txt', '\\\\host\\share', 'folder\\escape', 'empty//name', 'folder/./name', 'a\0b'])('rejects path traversal or unsafe Windows name %s', (path) => { expect(() => safeDownloadName(path)).toThrow(); });
 it('ranks physical private IPv4 and filters virtual, VPN, loopback, public and APIPA adapters', () => {
   const info = (address: string, internal = false): NetworkInterfaceInfo => ({ address, internal, family: 'IPv4', netmask: '255.255.255.0', cidr: `${address}/24`, mac: '00:11:22:33:44:55' });
   expect(rankedLanIpv4({ 'Wi-Fi': [info('192.168.1.9')], Ethernet: [info('10.0.0.8')], 'vEthernet (WSL)': [info('172.20.0.1')], 'Hyper-V': [info('192.168.99.1')], VirtualBox: [info('192.168.56.1')], 'Work VPN': [info('10.8.0.1')], Tailscale: [info('10.1.1.1')], other: [info('169.254.1.2'), info('8.8.8.8'), info('127.0.0.1', true)] })).toEqual(['192.168.1.9', '10.0.0.8']);

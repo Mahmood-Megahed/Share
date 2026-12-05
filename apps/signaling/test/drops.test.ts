@@ -70,7 +70,7 @@ describe('LAN guest drops', () => {
       expect(got.headers['content-type']).toBe('application/octet-stream');
       expect(got.headers['content-length']).toBe('4'); expect(got.headers['cache-control']).toBe('no-store');
       expect(got.headers['x-content-type-options']).toBe('nosniff');
-      expect(got.headers['content-disposition']).toContain("filename*=UTF-8''r%C3%A9sum%C3%A9%20%22x%22%3B%20%28a%29%27.txt");
+      expect(got.headers['content-disposition']).toContain("filename*=UTF-8''r%C3%A9sum%C3%A9%20_x_%3B%20%28a%29%27.txt");
       expect(got.headers['content-disposition']).toContain('filename="r_sum_ _x__ (a)\'.txt"');
     }
     await expect.poll(async () => (await send(`/api/drops/${upload.json.token}`, 'GET')).json.downloads).toBe(2);
@@ -108,8 +108,15 @@ describe('LAN guest drops', () => {
   it.each([undefined, 'null', 'https://evil.example', 'http://localhost:5173/', 'http://localhost:5173.evil.example', 'http://user@localhost:5173'])('rejects invalid API origin %s', async Origin => {
     const { send } = await setup(); expect((await send(undefined, undefined, '', { Origin })).status).toBe(403);
   });
-  it.each(['../a', 'a\\b', 'a\r\nb', '', '.', '..', 'a'.repeat(256)])('rejects unsafe filename %j', async name => {
+  it.each(['../a', 'a\\b', 'a\r\nb', '', '.', '..', 'a'.repeat(4097)])('rejects unsafe filename %j', async name => {
     const { send } = await setup(); expect((await send(undefined, undefined, '', { 'X-Filename': encodeURIComponent(name) })).status).toBe(400);
+  });
+  it.each([['CON.txt', '_CON.txt'], ['nul', '_nul'], ['file.. ', 'file'], [`${'a'.repeat(256)}.exe`, `${'a'.repeat(196)}.exe`]])('normalizes guest-download filename %s for Windows', async (name, safe) => {
+    const { send } = await setup(); const upload = await send(undefined, undefined, 'abcd', { 'X-Filename': encodeURIComponent(name) });
+    expect(upload.status).toBe(201);
+    const download = await send(`/drop/${upload.json.token}`, 'GET');
+    expect(download.status).toBe(200); expect(download.body.toString()).toBe('abcd');
+    expect(download.headers['content-disposition']).toContain(`filename=Q${safe}Q`.replaceAll('Q', String.fromCharCode(34)));
   });
   it('checks status, deletion and download origins and rejects malformed tokens/methods', async () => {
     const { send } = await setup(); const upload = await send(); const path = `/api/drops/${upload.json.token}`;

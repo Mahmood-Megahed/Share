@@ -5,7 +5,7 @@ import { isIPv4 } from 'node:net';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createDownloadPart, hashDiskFile, publishDownload } from '../../signaling/src/disk-storage.js';
+import { createDownloadPart, hashDiskFile, publishDownload, releaseDownloadPart } from '../../signaling/src/disk-storage.js';
 
 export interface DesktopDownload { operationId: string; url: string; path: string; size: string; sha256: string; }
 export function validateStreamUrl(value: string): URL {
@@ -51,5 +51,5 @@ export async function downloadToDisk(input: DesktopDownload, directory: string, 
     if (await hashDiskFile(part, signal) !== input.sha256) throw new Error('Download SHA-256 mismatch');
     signal.throwIfAborted();
     return await publishDownload(part, directory, input.path);
-  } finally { await rm(part, { force: true }); }
+  } finally { await rm(part, { force: true }); await releaseDownloadPart(part); }
 }
