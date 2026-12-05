@@ -42,7 +42,7 @@ class LanternDiscoveryPlugin : Plugin() {
             val scan = Scan(call)
             active = scan
             scan.timeout = Runnable { finish(scan) }
-            handler.postDelayed(scan.timeout, (call.getInt("timeoutMs") ?: 1800).coerceIn(250, 1800).toLong())
+            scan.timeout?.let { handler.postDelayed(it, (call.getInt("timeoutMs") ?: 1800).coerceIn(250, 1800).toLong()) }
             try {
                 val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
                 scan.lock = wifi.createMulticastLock("LanternDiscovery").apply { setReferenceCounted(false); acquire() }
