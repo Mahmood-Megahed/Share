@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import type * as FsModule from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import type * as FsPromisesModule from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -36,7 +36,7 @@ afterEach(async () => {
 });
 
 async function fixture() {
-  const directory = await mkdtemp(join(tmpdir(), 'lanshare-performance-')); directories.push(directory);
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-performance-'))); directories.push(directory);
   const uploads = join(directory, 'uploads'), downloads = join(directory, 'downloads');
   await Promise.all([mkdir(uploads), mkdir(downloads)]);
   const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', ALLOWED_ORIGINS: ORIGIN, DISABLE_MDNS: 'true', LOG_LEVEL: 'silent' }), { downloadsDirectory: () => uploads });

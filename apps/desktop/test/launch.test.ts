@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -11,7 +11,7 @@ describe('desktop launch files', () => {
     try {
       await writeFile(join(root, 'photo.png'), 'pixels'); await mkdir(join(root, 'folder'));
       const files = await parseFileArguments(['LanShare.exe', '--hidden', 'photo.png', 'missing', 'folder', 'photo.png'], root, true);
-      expect(files).toEqual([join(root, 'photo.png')]);
+      expect(files).toEqual([await realpath(join(root, 'photo.png'))]);
       const queue = new LaunchFileQueue(); queue.add(files);
       const forwarded: string[][] = []; queue.flush((paths) => forwarded.push(paths));
       queue.flush((paths) => forwarded.push(paths));
