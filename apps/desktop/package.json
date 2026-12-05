@@ -10,7 +10,7 @@
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "smoke": "node smoke.mjs",
-    "package:win": "electron-builder --win portable --x64"
+    "package:win": "electron-builder --win portable --x64 --publish never"
   },
   "build": {
     "appId": "com.lantern.desktop",
@@ -47,7 +47,7 @@
     }
   },
   "devDependencies": {
-    "electron": "^45.6.1",
+    "electron": "45.6.1",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2"
   }
