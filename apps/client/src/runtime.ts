@@ -1,3 +1,4 @@
+import { PeerPresence } from './peer-presence';
 import { TransferQueue, type QueuedTransfer } from './transfer-queue';
 import { readLanSavings, recordCompletedLanTransfer, resetLanSavings } from './history';
 import { ClientResumeJournal } from './resume-journal';
@@ -96,6 +97,7 @@ export class ClientRuntime implements ClientModel {
   private cleanupBarrier: Promise<unknown> = Promise.resolve();
   private readonly queue = new TransferQueue((tree, peer) => this.runSend(tree, peer), () => this.busy() || this.snapshot.active?.resumable === true || this.snapshot.status !== 'online', (queue) => this.patch({ queue }));
   private listeners = new Set<() => void>();
+  private readonly presence = new PeerPresence((devices) => this.patch({ devices }));
   private client: SignalingClient | undefined;
   private endpoint: string | undefined;
   private localLanUrl: string | undefined;
@@ -196,7 +198,7 @@ export class ClientRuntime implements ClientModel {
     return validateEndpoint(host.url);
   }
   hostOfflineRoom(): void {
-    if (!nativeAndroid()) return;
+    if (!nativeAndroid() || this.client?.connectionStatus === 'online') return;
     if (this.busy()) { this.patch({ problem: 'busy' }); return; }
     this.stop();
     savePreference('connectionMode', 'lan'); saveServerUrl('');
@@ -234,21 +236,21 @@ export class ClientRuntime implements ClientModel {
           this.selection = undefined; this.patch({ discovering: false, status: 'stopped', problem: 'connectionFailed' });
         }
       });
-    }, 4500);
+    }, 45_000);
   }
   private scheduleElection(client: SignalingClient): void {
     if (!this.snapshot.hostingOffline || !this.localLanUrl || this.electionTimer) return;
     this.electionTimer = setTimeout(() => {
       this.electionTimer = undefined;
       if (this.client !== client || !this.snapshot.hostingOffline || !this.localLanUrl) return;
-      if (this.busy() || this.snapshot.pairTicket || this.snapshot.pairRequest || this.snapshot.pairPending) { this.scheduleElection(client); return; }
+      if (this.client?.connectionStatus === 'online' && this.snapshot.devices.length > 0 || this.busy() || this.snapshot.pairTicket || this.snapshot.pairRequest || this.snapshot.pairPending) { this.scheduleElection(client); return; }
       const own = this.localLanUrl;
       const selection = new AbortController(); this.selection = selection;
       void discoverLan(selection.signal, [own]).then((lan) => {
         if (selection.signal.aborted || this.client !== client) return;
         this.selection = undefined;
         // Stable ordering merges simultaneous elections without both hosts yielding.
-        if (!this.busy() && !this.snapshot.pairTicket && !this.snapshot.pairRequest && !this.snapshot.pairPending && lan && lan.localeCompare(own, 'en', { numeric: true }) < 0) {
+        if (this.snapshot.devices.length === 0 && !this.busy() && !this.snapshot.pairTicket && !this.snapshot.pairRequest && !this.snapshot.pairPending && lan && lan.localeCompare(own, 'en', { numeric: true }) < 0) {
           this.stop(); this.patch({ problem: null }); this.connectSignaling(lan);
         } else this.scheduleElection(client);
       }).catch(() => { if (this.client === client && !selection.signal.aborted) { this.selection = undefined; this.scheduleElection(client); } });
@@ -259,7 +261,7 @@ export class ClientRuntime implements ClientModel {
       this.endpoint = endpoint; this.patch({ serverUrl: endpoint, connectionRoute: connectionRoute(endpoint) });
       const client = new SignalingClient({ endpoint, device: this.snapshot.profile, socketFactory: (url) => new WebSocket(url), visibility: this.snapshot.visibility });
       this.client = client;
-      this.unsubscribers = [client.onDevices((devices) => this.patch({ devices})), client.onStatus((status) => {
+      this.unsubscribers = [client.onDevices((devices) => this.presence.update(devices)), client.onStatus((status) => {
         this.patch({ status, ...(status === 'online' ? { problem: null } : {}) });
         if (status === 'online') { this.queue.kick(); clearTimeout(this.fallbackTimer); this.fallbackTimer = undefined; this.scheduleElection(client); }
         else this.armFallback(client);
@@ -269,7 +271,7 @@ export class ClientRuntime implements ClientModel {
     } catch { this.patch({ status: 'stopped', connectionRoute: null, problem: 'connectionFailed' }); }
   }
   stop(): void {
-    this.queue.clear();
+    this.queue.clear(); this.presence.clear();
     clearInterval(this.expiryTimer); clearTimeout(this.retryTimer);
     if (this.busy()) this.active({ state: 'interrupted', resumable: true, reconnecting: false });
     this.selection?.abort(); this.selection = undefined; this.release(this.snapshot.active?.resumable === true);
@@ -291,7 +293,7 @@ export class ClientRuntime implements ClientModel {
     if (this.busy()) { this.patch({ problem: 'busy' }); return; }
     this.stop(); savePreference('connectionMode', connectionMode); this.patch({ connectionMode, problem: null }); this.start();
   }
-  rescanLan(): void { if (this.busy()) { this.patch({ problem: 'busy' }); return; } this.stop(); this.start(); }
+  rescanLan(): void { if (this.client?.connectionStatus === 'online') return; if (this.busy()) { this.patch({ problem: 'busy' }); return; } this.stop(); this.start(); }
   rename(value: string): void {
     const name = value.trim();
     if (!name || name.length > 48 || Array.from(name).some((c) => { const n = c.charCodeAt(0); return n < 32 || n === 127 || n >= 0x202a && n <= 0x202e || n >= 0x2066 && n <= 0x2069; })) return;

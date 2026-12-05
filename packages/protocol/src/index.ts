@@ -2,8 +2,8 @@ import { z } from "zod";
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_MESSAGE_BYTES = 16_384;
-export const HEARTBEAT_INTERVAL_MS = 1_000;
-export const PRESENCE_TIMEOUT_MS = 1_800;
+export const HEARTBEAT_INTERVAL_MS = 15_000;
+export const PRESENCE_TIMEOUT_MS = 45_000;
 export const PAIR_TTL_MS = 60_000;
 export const PAIR_REQUEST_TTL_MS = 15_000;
 
@@ -78,6 +78,7 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ ...envelope, type: z.literal("trusted.set"), trustedTokens: TrustedTokensSchema }),
   z.strictObject({ ...envelope, type: z.literal("visibility.set"), visibility: VisibilitySchema }),
   z.strictObject({ ...envelope, type: z.literal("heartbeat") }),
+  z.strictObject({ ...envelope, ...outboundSession, type: z.literal("relay.open") }),
   z.strictObject({ ...envelope, type: z.literal("rename"), name: DeviceNameSchema }),
   z.strictObject({ ...envelope, type: z.literal("pair.create") }),
   z
@@ -124,12 +125,15 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 export const ServerMessageSchema = z.discriminatedUnion("type", [
+  z.strictObject({ ...envelope, ...inboundSession, type: z.literal("relay.open") }),
+  z.strictObject({ ...envelope, ...inboundSession, type: z.literal("relay.ready") }),
   z.strictObject({
     ...envelope,
     type: z.literal("welcome"),
     self: DeviceSchema,
     heartbeatIntervalMs: PositiveIntegerSchema,
     presenceTimeoutMs: PositiveIntegerSchema,
+    lanRelay: z.boolean().optional(),
   }),
   z.strictObject({
     ...envelope,

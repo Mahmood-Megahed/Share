@@ -10,7 +10,7 @@ export function safeDiagnosticUrl(value: string): string {
 }
 export function diagnosticSummary(state: ClientSnapshot, urls: readonly string[], webRtc: boolean, nativeIPs: readonly string[] = []) {
   return {
-    version: 'LanShare v1.0.0', status: state.status,
+    version: 'LanShare v1.0.1', status: state.status,
     route: state.hostingOffline ? 'Hosting Offline' : state.connectionRoute === 'lan' ? 'LAN Local' : state.connectionRoute === 'cloud' ? 'Cloud Signaling' : '—',
     websocket: safeDiagnosticUrl(state.serverUrl),
     lanUrls: [...new Set(urls.map(safeDiagnosticUrl).filter(Boolean))],

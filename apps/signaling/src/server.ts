@@ -65,7 +65,7 @@ export function createSignalingServer(config: Config) {
     socket.once('close', () => connections.delete(socket));
   });
   const sockets = new WebSocketServer({
-    noServer: true, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false, clientTracking: true,
+    noServer: true, maxPayload: Math.max(MAX_MESSAGE_BYTES, 65_573), perMessageDeflate: false, clientTracking: true,
   });
 
   function reject(socket: Duplex, status: 400 | 403 | 404 | 429 | 503): void {

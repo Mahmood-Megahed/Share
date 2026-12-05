@@ -4,6 +4,8 @@ import type { TransferChannel, TransferTransport } from './types.js';
 export interface PeerSignaling {
   send(message: ClientMessage): void;
   subscribe(listener: (message: ServerMessage) => void): () => void;
+  readonly lanRelayAvailable?: boolean;
+  openRelay?(peerId: string, sessionId: string, signal?: AbortSignal): Promise<TransferTransport>;
 }
 export interface LanPeerOptions {
   signaling: PeerSignaling;
@@ -112,6 +114,7 @@ export class LanPeerConnection {
     const receiveSignal = (message: ServerMessage) => {
       if ('sessionId' in message && message.sessionId !== sessionId) return;
       if ('from' in message && message.from !== options.peerId) return;
+      if (message.type === 'relay.open') { fail('The peer requested the local TCP transport'); return; }
       if (message.type === 'signal.ice') {
         if (message.candidate === null) return;
         if (!isAllowedHostCandidate(message.candidate.candidate)) return;
@@ -241,7 +244,7 @@ export function isAllowedHostCandidate(candidate: string): boolean {
   if (foundation === undefined || !/^candidate:[a-zA-Z0-9+/]{1,32}$/u.test(foundation)) return false;
   if (component !== '1' || !['udp', 'tcp'].includes(transport?.toLowerCase() ?? '')) return false;
   if (priority === undefined || !/^\d+$/u.test(priority) || Number(priority) > 4_294_967_295) return false;
-  if (address === undefined || !(isLocalAddress(address) || M_MDNS.test(address))) return false;
+  if (address === undefined || !(isLocalAddress(address) || address.length <= 253 && M_MDNS.test(address))) return false;
   if (port === undefined || !/^\d+$/u.test(port) || Number(port) < 1 || Number(port) > 65_535) return false;
   if (typ !== 'typ' || kind !== 'host' || (parts.length - 8) % 2 !== 0) return false;
   const seen = new Set<string>();

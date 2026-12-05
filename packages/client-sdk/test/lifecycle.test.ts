@@ -49,7 +49,7 @@ afterEach(() => { for (const client of clients) client.stop(); clients.length = 
 describe('signaling SDK deadlines and lifecycle', () => {
   it('expires an unacknowledged heartbeat even while new heartbeats continue', async () => {
     const { online } = setup(); const socket = await online();
-    await vi.advanceTimersByTimeAsync(3201);
+    await vi.advanceTimersByTimeAsync(46_001);
     expect(socket.closes).toContainEqual({ code: 4001, reason: 'Heartbeat acknowledgement timeout' });
     expect(socket.listenerCount).toBe(0);
   });

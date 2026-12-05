@@ -6,6 +6,7 @@ import org.java_websocket.WebSocketImpl
 import org.java_websocket.drafts.Draft
 import org.java_websocket.drafts.Draft_6455
 import org.java_websocket.exceptions.InvalidDataException
+import org.java_websocket.framing.Framedata
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.handshake.ServerHandshakeBuilder
 import org.java_websocket.server.WebSocketServer
@@ -22,7 +23,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class LanternLocalSignalingServer(port: Int) : WebSocketServer(
-    InetSocketAddress("0.0.0.0", port), 1, listOf(Draft_6455(emptyList(), 65536)),
+    InetSocketAddress("0.0.0.0", port), 1, listOf(Draft_6455(emptyList(), 65573)),
 ) {
     private class Peer(val socket: WebSocket) {
         val id = UUID.randomUUID().toString()
@@ -41,7 +42,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
     }
     private data class Ticket(val owner: String, val code: String, val token: String, val expiresAt: Long)
     private data class Pending(val id: String, val ticket: Ticket, val joiner: String, val expiresAt: Long)
-    private data class Session(val id: String, val initiator: String, val receiver: String, var answered: Boolean = false, var updatedAt: Long = System.currentTimeMillis()) {
+    private data class Session(val id: String, val initiator: String, val receiver: String, var answered: Boolean = false, var updatedAt: Long = System.currentTimeMillis(), val relayPeers: MutableSet<String> = mutableSetOf()) {
         fun matches(a: String, b: String) = initiator == a && receiver == b || initiator == b && receiver == a
     }
     private val ready = CountDownLatch(1)
@@ -56,7 +57,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
     @Volatile var advertisedUrl = ""
     @Volatile private var stopping = false
 
-    init { setReuseAddr(true); setConnectionLostTimeout(0) }
+    init { setReuseAddr(true); connectionLostTimeout = 45 }
     @Throws(InvalidDataException::class)
     override fun onWebsocketHandshakeReceivedAsServer(conn: WebSocket?, draft: Draft?, request: ClientHandshake?): ServerHandshakeBuilder {
         if (stopping || conn == null || draft == null || request == null || request.resourceDescriptor != "/ws" ||
@@ -82,7 +83,28 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         if (ready.count > 0) { startupError = ex ?: IllegalStateException("WebSocket bind failed"); ready.countDown() }
         conn?.let { peers[it]?.let(::remove) }
     }
-    @Synchronized override fun onMessage(conn: WebSocket?, message: ByteBuffer?) { conn?.close(1003, "Text signaling JSON required") }
+    @Synchronized override fun onWebsocketPong(conn: WebSocket?, frame: Framedata?) {
+        val socket = conn ?: return
+        val pong = frame ?: return
+        super.onWebsocketPong(socket, pong)
+        peers[socket]?.lastSeen = System.currentTimeMillis()
+    }
+    @Synchronized override fun onMessage(conn: WebSocket?, message: ByteBuffer?) {
+        val peer = conn?.let { peers[it] } ?: return
+        val frame = message?.duplicate() ?: return
+        if (frame.remaining() !in 38..65573) { evict(peer, "Invalid relay frame"); return }
+        val bytes = ByteArray(frame.remaining()); frame.get(bytes)
+        if (bytes[36].toInt() !in 0..1) { evict(peer, "Invalid relay channel"); return }
+        val session = sessions[String(bytes, 0, 36, Charsets.US_ASCII)]
+        val other = session?.let { find(if (it.initiator == peer.id) it.receiver else it.initiator) }
+        if (session == null || other == null || peer.id !in session.relayPeers || session.relayPeers.size != 2 || !canReach(peer, other)) { evict(peer, "Unauthorized relay session"); return }
+        if (other.socket.hasBufferedData()) {
+            // Bound the library's asynchronous write queue; the engine also applies receive credit.
+            if (other.socket is WebSocketImpl && other.socket.outQueue.size > 64) { evict(peer, "Slow relay consumer"); return }
+        }
+        session.updatedAt = System.currentTimeMillis(); peer.lastSeen = session.updatedAt
+        runCatching { other.socket.send(bytes) }.onFailure { evict(other, "Relay write failed") }
+    }
     @Synchronized override fun onMessage(conn: WebSocket?, message: String?) {
         val peer = conn?.let { peers[it] } ?: return
         val text = message ?: return
@@ -99,7 +121,9 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         val type = json.getString("type")
         if (type == "register") { register(peer, json); return }
         if (peer.device == null) { fail(peer, "NOT_REGISTERED", "Register before sending messages"); return }
+        peer.lastSeen = now
         when (type) {
+            "relay.open" -> openRelay(peer, json)
             "heartbeat" -> { peer.lastSeen = now; send(peer, envelope("heartbeat.ack").put("serverTime", now)) }
             "rename" -> peer.device?.let { it.put("name", json.getString("name").trim()); send(peer, envelope("device.upsert").put("device", it)); publish() }
             "visibility.set" -> { peer.visibility = json.getString("visibility"); publish() }
@@ -162,7 +186,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         peer.tokens = tokens(json)
         peer.lastSeen = System.currentTimeMillis()
         restoreLinks(peer)
-        peer.device?.let { send(peer, envelope("welcome").put("self", it).put("heartbeatIntervalMs", 1000).put("presenceTimeoutMs", 1800)) }
+        peer.device?.let { send(peer, envelope("welcome").put("self", it).put("heartbeatIntervalMs", 15000).put("presenceTimeoutMs", 90000).put("lanRelay", true)) }
         val devices = JSONArray()
         val snapshot = envelope("presence").put("devices", devices)
         peers.values.toList().filter { canReach(peer, it) }.forEach { other ->
@@ -280,11 +304,23 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         if (type == "signal.ice") relay.put("candidate", json.get("candidate")) else relay.put("sdp", json.getString("sdp"))
         send(other, relay)
     }
+    private fun openRelay(peer: Peer, json: JSONObject) {
+        val id = json.getString("sessionId")
+        val other = find(json.getString("to"))
+        val session = sessions[id]
+        if (other == null || session == null || !session.matches(peer.id, other.id) || !canReach(peer, other)) { fail(peer, "SESSION_UNAVAILABLE", "Local relay requires a LAN negotiation"); return }
+        session.relayPeers.add(peer.id); session.updatedAt = System.currentTimeMillis()
+        send(other, envelope("relay.open").put("from", peer.id).put("sessionId", id))
+        if (session.relayPeers.size == 2) {
+            send(peer, envelope("relay.ready").put("from", other.id).put("sessionId", id))
+            send(other, envelope("relay.ready").put("from", peer.id).put("sessionId", id))
+        }
+    }
     private fun sweep() {
         val now = System.currentTimeMillis()
-        peers.values.toList().filter { now - it.lastSeen > if (it.device == null) 5000 else 1800 }.forEach { evict(it, "Presence heartbeat expired") }
+        peers.values.toList().filter { now - it.lastSeen > if (it.device == null) 5000 else 90000 }.forEach { evict(it, "Presence heartbeat expired") }
         tickets.values.toList().filter { ticket -> ticket.expiresAt <= now || pending.values.any { it.ticket == ticket && it.expiresAt <= now } }.forEach { cancelPairs(it.owner, "pair.expired") }
-        sessions.values.toList().filter { now - it.updatedAt > 90000 }.forEach { session ->
+        sessions.values.toList().filter { it.relayPeers.isEmpty() && now - it.updatedAt > 90000 }.forEach { session ->
             sessions.remove(session.id)
             listOf(session.initiator to session.receiver, session.receiver to session.initiator).forEach { (target, from) -> find(target)?.let { send(it, envelope("session.closed").put("from", from).put("sessionId", session.id)) } }
         }
@@ -335,7 +371,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
             "visibility.set" -> shape("visibility") && json.optString("visibility") in setOf("network", "trusted")
             "pair.join" -> keys(json, base, setOf("code", "token")) && (json.has("code") xor json.has("token")) && if (json.has("code")) (json.opt("code") as? String)?.matches(Regex("[0-9]{4}")) == true else (json.opt("token") as? String)?.matches(Regex("[A-Za-z0-9_-]{43}")) == true
             "pair.respond" -> shape("requestId", "accept") && uuid(json, "requestId") && json.opt("accept") is Boolean
-            "session.close" -> shape("to", "sessionId") && uuid(json, "to") && uuid(json, "sessionId")
+            "session.close", "relay.open" -> shape("to", "sessionId") && uuid(json, "to") && uuid(json, "sessionId")
             "signal.offer", "signal.answer" -> shape("to", "sessionId", "sdp") && uuid(json, "to") && uuid(json, "sessionId") && string(json, "sdp", 1, 12000)
             "signal.ice" -> shape("to", "sessionId", "candidate") && uuid(json, "to") && uuid(json, "sessionId") && (json.isNull("candidate") || json.optJSONObject("candidate")?.let { candidate ->
                 keys(candidate, setOf("candidate", "sdpMid", "sdpMLineIndex"), setOf("usernameFragment")) && string(candidate, "candidate", 1, 1024) && (candidate.isNull("sdpMid") || string(candidate, "sdpMid", 0, 32)) && (candidate.isNull("sdpMLineIndex") || (candidate.opt("sdpMLineIndex") as? Number)?.toDouble()?.let { it in 0.0..16.0 && it % 1.0 == 0.0 } == true) && (!candidate.has("usernameFragment") || string(candidate, "usernameFragment", 1, 256))
@@ -369,7 +405,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         if (parts.size < 8 || (parts.size - 8) % 2 != 0) return false
         if (!parts[0].matches(Regex("candidate:[a-zA-Z0-9+/]{1,32}")) || parts[1] != "1" || parts[2].lowercase() !in setOf("udp", "tcp")) return false
         if (!parts[3].matches(Regex("[0-9]+")) || (parts[3].toLongOrNull() ?: return false) > 4294967295L) return false
-        if (!localAddress(parts[4]) && !parts[4].matches(Regex("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.){1,4}local\\.?", RegexOption.IGNORE_CASE))) return false
+        if (!localAddress(parts[4]) && !(parts[4].length <= 253 && parts[4].matches(Regex("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.){1,4}local\\.?", RegexOption.IGNORE_CASE)))) return false
         if (!parts[5].matches(Regex("[0-9]+")) || (parts[5].toIntOrNull() ?: return false) !in 1..65535 || parts[6] != "typ" || parts[7] != "host") return false
         val seen = mutableSetOf<String>()
         for (index in 8 until parts.size step 2) {

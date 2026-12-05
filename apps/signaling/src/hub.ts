@@ -7,7 +7,7 @@ import {
   type ClientMessage, type Device, type ServerMessage,
 } from '@lantern/protocol';
 import type { Config } from './config.js';
-import { discoveryRoom } from './network.js';
+import { discoveryRoom, isLocalAddress } from './network.js';
 import { validDataChannelSdp, validHostCandidate } from './ice.js';
 import { RateLimiter } from './rate-limit.js';
 
@@ -20,7 +20,7 @@ interface Peer {
 }
 interface Ticket { ownerId: string; code: string; token: string; expiresAt: number; }
 interface PendingPair { id: string; ticket: Ticket; joinerId: string; expiresAt: number; }
-interface Session { id: string; initiator: string; receiver: string; answered: boolean; updatedAt: number; }
+interface Session { id: string; initiator: string; receiver: string; answered: boolean; updatedAt: number; relayPeers?: Set<string>; }
 
 const tokenHash = (token: string): string => createHash('sha256').update(token).digest('hex');
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -38,6 +38,10 @@ export class SignalingHub {
   private lastLimiterSweep = 0;
 
   constructor(private readonly config: Config) {}
+
+  private relayAllowed(peer: Peer): boolean {
+    return this.config.discoveryMode === 'lan' && isLocalAddress(peer.address) && (new URL(this.config.publicWsUrl).hostname === 'localhost' || isLocalAddress(new URL(this.config.publicWsUrl).hostname.replace(/^\[|\]$/gu, '')));
+  }
 
   get size(): number { return this.peers.size; }
 
@@ -59,7 +63,7 @@ export class SignalingHub {
     socket.on('error', () => this.remove(peer));
     socket.on('pong', () => {
       if (!peer.limiter.take('messages')) { this.evict(peer, 1008, 'Rate limited'); return; }
-      peer.awaitingPong = false;
+      peer.awaitingPong = false; peer.lastSeen = Date.now();
     });
     socket.on('ping', () => { if (!peer.limiter.take('messages')) this.evict(peer, 1008, 'Rate limited'); });
   }
@@ -101,8 +105,8 @@ export class SignalingHub {
   private receive(peer: Peer, data: RawData, binary: boolean): void {
     if (!this.peers.has(peer.id)) return;
     if (this.stopping) { this.fail(peer, 'SERVER_SHUTDOWN', 'Server is restarting'); return; }
+    if (binary) { this.relayBinary(peer, data); return; }
     if (!peer.limiter.take('messages')) { this.evict(peer, 1008, 'Rate limited'); return; }
-    if (binary) { this.evict(peer, 1003, 'Only signaling JSON is supported'); return; }
     const bytes = Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? Buffer.from(data) : data;
     if (bytes.byteLength > MAX_MESSAGE_BYTES) { this.evict(peer, 1009, 'Message too large'); return; }
     let json: unknown;
@@ -110,6 +114,7 @@ export class SignalingHub {
     catch { this.invalid(peer); return; }
     const parsed = ClientMessageSchema.safeParse(json);
     if (!parsed.success) { this.invalid(peer); return; }
+    peer.lastSeen = Date.now();
     const message = parsed.data;
     if (message.type === 'register') { this.register(peer, message); return; }
     if (peer.device === undefined) { this.fail(peer, 'NOT_REGISTERED', 'Register before sending messages'); return; }
@@ -130,6 +135,7 @@ export class SignalingHub {
       case 'trusted.set': this.setTrustedTokens(peer, message.trustedTokens); break;
       case 'visibility.set': this.setVisibility(peer, message.visibility); break;
       case 'signal.offer': case 'signal.answer': case 'signal.ice': this.signal(peer, message); break;
+      case 'relay.open': this.openRelay(peer, message.to, message.sessionId); break;
       case 'session.close': this.closeSession(peer, message.to, message.sessionId); break;
     }
   }
@@ -158,7 +164,7 @@ export class SignalingHub {
       members.add(peer.id);
     }
     this.restoreTrustedLinks(peer);
-    this.send(peer, { version: 1, type: 'welcome', self: peer.device, heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS, presenceTimeoutMs: PRESENCE_TIMEOUT_MS });
+    this.send(peer, { version: 1, type: 'welcome', self: peer.device, heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS, presenceTimeoutMs: PRESENCE_TIMEOUT_MS, lanRelay: this.relayAllowed(peer) });
     const devices = this.visible(peer).flatMap((entry) => entry.device === undefined ? [] : [entry.device]);
     this.sendPresence(peer, devices);
     this.broadcastDevice(peer);
@@ -387,6 +393,30 @@ export class SignalingHub {
     session.updatedAt = Date.now();
   }
 
+  private openRelay(peer: Peer, to: string, sessionId: string): void {
+    const other = this.peers.get(to), session = this.sessions.get(sessionId);
+    if (!this.relayAllowed(peer) || !other || !this.relayAllowed(other) || !this.canReach(peer, other) || !session || !(session.initiator === peer.id && session.receiver === to || session.receiver === peer.id && session.initiator === to)) {
+      this.fail(peer, 'SESSION_UNAVAILABLE', 'Local relay requires an authorized LAN negotiation'); return;
+    }
+    session.relayPeers ??= new Set(); session.relayPeers.add(peer.id); session.updatedAt = Date.now();
+    this.send(other, { version: 1, type: 'relay.open', from: peer.id, sessionId });
+    if (session.relayPeers.size === 2) {
+      this.send(peer, { version: 1, type: 'relay.ready', from: to, sessionId });
+      this.send(other, { version: 1, type: 'relay.ready', from: peer.id, sessionId });
+    }
+  }
+
+  private relayBinary(peer: Peer, raw: RawData): void {
+    const bytes = Array.isArray(raw) ? Buffer.concat(raw) : raw instanceof ArrayBuffer ? Buffer.from(raw) : raw;
+    if (!this.relayAllowed(peer) || bytes.length <= 37 || bytes.length > 65_573 || bytes[36] === undefined || bytes[36] > 1) { this.evict(peer, 1003, 'Invalid local relay frame'); return; }
+    const session = this.sessions.get(bytes.toString('ascii', 0, 36));
+    const other = session && this.peers.get(session.initiator === peer.id ? session.receiver : session.initiator);
+    if (!session || !session.relayPeers?.has(peer.id) || session.relayPeers.size !== 2 || !other || !this.relayAllowed(other) || !this.canReach(peer, other)) { this.evict(peer, 1008, 'Unauthorized relay session'); return; }
+    if (other.socket.bufferedAmount + bytes.length > 4 * 1024 * 1024) { this.evict(peer, 1013, 'Slow relay consumer'); return; }
+    session.updatedAt = peer.lastSeen = Date.now();
+    other.socket.send(bytes, { binary: true }, (error) => { if (error) this.evict(other, 1011, 'Relay write failed'); });
+  }
+
   private closeSession(peer: Peer, to: string, sessionId: string): void {
     const session = this.sessions.get(sessionId);
     if (session === undefined || !(session.initiator === peer.id && session.receiver === to || session.receiver === peer.id && session.initiator === to)) {
@@ -402,8 +432,7 @@ export class SignalingHub {
       if (peer.device === undefined ? now - peer.joinedAt > 5000 : now - peer.lastSeen > PRESENCE_TIMEOUT_MS) {
         this.evict(peer, 1001, 'Presence heartbeat expired'); continue;
       }
-      if (now - peer.lastPing > 1000) {
-        if (peer.awaitingPong) { this.evict(peer, 1001, 'Ping timeout'); continue; }
+      if (now - peer.lastPing >= HEARTBEAT_INTERVAL_MS) {
         peer.awaitingPong = true; peer.lastPing = now;
         if (peer.socket.readyState === WebSocket.OPEN) peer.socket.ping();
       }
@@ -413,7 +442,7 @@ export class SignalingHub {
       if (now >= ticket.expiresAt || pending !== undefined && now >= pending.expiresAt) this.cancelPeerPairs(ticket.ownerId, 'pair.expired');
     }
     for (const session of this.sessions.values()) {
-      if (now - session.updatedAt > 90000) {
+      if (!session.relayPeers?.size && now - session.updatedAt > 90000) {
         this.sessions.delete(session.id);
         for (const [targetId, from] of [[session.initiator, session.receiver], [session.receiver, session.initiator]] as const) {
           const target = this.peers.get(targetId);

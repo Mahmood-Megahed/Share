@@ -10,7 +10,7 @@ export function validHostCandidate(candidate: string): boolean {
   if (foundation === undefined || !/^candidate:[a-zA-Z0-9+/]{1,32}$/.test(foundation)) return false;
   if (component !== '1' || !['udp', 'tcp'].includes(transport?.toLowerCase() ?? '')) return false;
   if (priority === undefined || !decimal.test(priority) || Number(priority) > 4294967295) return false;
-  if (address === undefined || !(isLocalAddress(address) || mdns.test(address))) return false;
+  if (address === undefined || !(isLocalAddress(address) || address.length <= 253 && mdns.test(address))) return false;
   if (port === undefined || !decimal.test(port) || Number(port) < 1 || Number(port) > 65535) return false;
   if (typ !== 'typ' || kind !== 'host' || (parts.length - 8) % 2 !== 0) return false;
   const seen = new Set<string>();

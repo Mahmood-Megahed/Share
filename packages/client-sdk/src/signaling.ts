@@ -1,3 +1,4 @@
+import { openRelay, type RelayTransport } from './relay.js';
 import { ClientMessageSchema, MAX_MESSAGE_BYTES, ServerMessageSchema, type ClientMessage, type Device, type DeviceProfile, type ServerMessage } from '@lantern/protocol';
 
 export interface SignalingPort {
@@ -6,7 +7,9 @@ export interface SignalingPort {
 }
 export interface SocketLike {
   readonly readyState: number;
-  send(data: string): void;
+  readonly bufferedAmount?: number;
+  binaryType?: string;
+  send(data: string | ArrayBuffer): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: string, listener: EventListener): void;
   removeEventListener(type: string, listener: EventListener): void;
@@ -105,6 +108,14 @@ export class SignalingClient implements SignalingPort {
   private readonly store: TrustedPeerStore;
   private readonly endpoint: string;
   private self: Device | undefined;
+  private relayEnabled = false;
+  private readonly binarySubscribers = new Set<Callback<ArrayBuffer>>();
+  get lanRelayAvailable(): boolean { return this.relayEnabled && this.status === 'online'; }
+  openRelay(peerId: string, sessionId: string, signal?: AbortSignal): Promise<RelayTransport> {
+    const socket = this.socket;
+    if (!this.lanRelayAvailable || !socket) return Promise.reject(new Error('TCP relay is available only on a local LAN host'));
+    return openRelay(socket, peerId, sessionId, (listener) => this.subscribe(listener), (listener) => this.add(this.binarySubscribers, listener), (message) => this.send(message), signal);
+  }
 
   constructor(private readonly options: ClientOptions) {
     this.endpoint = validateEndpoint(options.endpoint);
@@ -198,7 +209,7 @@ export class SignalingClient implements SignalingPort {
     try { socket = this.options.socketFactory(this.endpoint); }
     catch (error) { this.report(error); if (!this.stopped && generation === this.generation) this.scheduleReconnect(); return; }
     if (this.stopped || generation !== this.generation) { this.closeSocket(socket, 1000, 'Client stopped'); return; }
-    this.socket = socket;
+    this.socket = socket; socket.binaryType = 'arraybuffer';
     const open: EventListener = () => {
       if (!this.current(socket, generation) || this.status === 'registering' || this.status === 'online') return;
       this.setStatus('registering');
@@ -217,6 +228,7 @@ export class SignalingClient implements SignalingPort {
   }
   private receive(socket: SocketLike, event: MessageEvent): void {
     if (!this.current(socket)) return;
+    if (this.lanRelayAvailable && event.data instanceof ArrayBuffer) { for (const listener of this.binarySubscribers) listener(event.data); return; }
     if (typeof event.data !== 'string') { this.report(new Error('Signaling server sent a non-text frame')); this.disconnect(socket, 4003, 'Text frames required'); return; }
     if (event.data.length > MAX_MESSAGE_BYTES || encoder.encode(event.data).byteLength > MAX_MESSAGE_BYTES) { this.report(new Error('Signaling server message exceeds 16384 byte limit')); this.disconnect(socket, 4009, 'Message too large'); return; }
     let raw: unknown;
@@ -224,8 +236,11 @@ export class SignalingClient implements SignalingPort {
     const result = ServerMessageSchema.safeParse(raw);
     if (!result.success) { this.report(new Error(`Invalid signaling server message: ${result.error.message}`)); this.disconnect(socket, 4002, 'Invalid message'); return; }
     const message = result.data;
+    clearTimeout(this.ackTimer); this.ackTimer = undefined;
     if (message.type === 'welcome') {
       if (this.status !== 'registering') return;
+      const host = new URL(this.endpoint).hostname;
+      this.relayEnabled = message.lanRelay === true && (isLocalhost(host) || isPrivateLanIp(host));
       this.self = message.self; this.profile = { name: message.self.name, type: message.self.type, os: message.self.os }; this.attempts = 0;
       clearTimeout(this.registrationTimer); this.registrationTimer = undefined;
       // Trust may have changed while the registration reply was in flight.
@@ -261,7 +276,7 @@ export class SignalingClient implements SignalingPort {
   private async remember(token: string): Promise<void> { if (!this.tokens.includes(token)) await this.updateTokens([...this.tokens, token]); }
   private armAckWatchdog(socket: SocketLike): void {
     if (this.ackTimer !== undefined) return;
-    this.ackTimer = setTimeout(() => { if (this.current(socket)) this.disconnect(socket, 4001, 'Heartbeat acknowledgement timeout'); }, 2200);
+    this.ackTimer = setTimeout(() => { if (this.current(socket)) this.disconnect(socket, 4001, 'Heartbeat acknowledgement timeout'); }, 45_000);
   }
   private disconnect(socket: SocketLike, code?: number, reason?: string): void {
     if (socket !== this.socket) return;

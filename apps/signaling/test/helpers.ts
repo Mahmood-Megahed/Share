@@ -78,8 +78,8 @@ export class TestClient {
     this.send({ version: 1, type: 'register', device: { name, type: 'laptop', os: 'Test OS' }, ...(discoveryKey === undefined ? {} : { discoveryKey }) });
     const welcome = await this.wait('welcome');
     expect(welcome.self.name).toBe(name);
-    expect(welcome.heartbeatIntervalMs).toBe(1000);
-    expect(welcome.presenceTimeoutMs).toBe(1800);
+    expect(welcome.heartbeatIntervalMs).toBe(15000);
+    expect(welcome.presenceTimeoutMs).toBe(45000);
     this.heartbeat = setInterval(() => {
       if (this.socket.readyState === WebSocket.OPEN) this.send({ version: 1, type: 'heartbeat' });
     }, 1000);

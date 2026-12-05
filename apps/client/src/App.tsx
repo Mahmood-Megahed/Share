@@ -250,7 +250,7 @@ function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; 
     <h2 className='settings-subtitle'>{language === 'ar' ? 'البيانات المنقولة محليًا' : 'Offline transfers'}</h2>
     <p className='muted settings-empty' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
     <button className='quiet-button' onClick={() => runtime.resetLanBytesSaved?.()}>{language === 'ar' ? 'إعادة تعيين العداد' : 'Reset data-saved counter'}</button>
-    <small className='settings-version' dir='ltr'>LanShare v1.0.0</small>
+    <small className='settings-version' dir='ltr'>LanShare v1.0.1</small>
   </Sheet>;
 }
 function HistorySection({ history, runtime, t, language, adapter, android, busy, onForward }: { history: readonly TransferHistoryEntry[]; runtime: ClientModel; t: Text; language: Language; adapter?: PlatformAdapter | undefined; android: boolean; busy: boolean; onForward: (entry: TransferHistoryEntry) => Promise<void> }) {
@@ -358,7 +358,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       const current = runtime.getSnapshot();
       const active = current.active && !['complete', 'declined', 'cancelled', 'interrupted', 'partial-failure', 'failed'].includes(current.active.state);
       if (active || current.incoming || current.pairTicket || current.pairRequest || current.pairPending || current.discovering) return;
-      if (current.status !== 'online' || current.hostingOffline && current.devices.length === 0) runtime.rescanLan?.();
+      if (current.status === 'stopped' || current.status === 'reconnecting') runtime.rescanLan?.();
     };
     window.addEventListener('online', recover);
     const listener = isNativeAndroid() ? LanternNativeUi.addListener('resume', recover) : undefined;

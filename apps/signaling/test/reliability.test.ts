@@ -2,7 +2,7 @@ import { EventEmitter, once } from 'node:events';
 import { createConnection, type Socket } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { WebSocket } from 'ws';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MAX_MESSAGE_BYTES, ServerMessageSchema, type ClientMessage, type Device, type ServerMessage } from '@lantern/protocol';
 import { loadConfig } from '../src/config.js';
 import { SignalingHub } from '../src/hub.js';
@@ -54,6 +54,7 @@ class MemorySocket extends EventEmitter implements Pick<WebSocket, 'send' | 'clo
     queueMicrotask(() => this.emit('close', code, Buffer.from(reason)));
   }
 
+  ping(): void {}
   terminate(): void { this.close(1006); }
 
   receive(message: ClientMessage): void { this.emit('message', Buffer.from(JSON.stringify(message)), false); }
@@ -98,6 +99,18 @@ afterEach(async () => {
 });
 
 describe('reviewed reliability regressions', () => {
+  it('keeps timer-throttled clients alive on native pongs and expires only after 45 seconds of silence', () => {
+    const origin = Date.now(); let now = origin;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const { hub, add } = memoryHub(); const { socket } = add('Background WebView');
+      now = origin + 16_000; hub.sweep(now); expect(hub.size).toBe(1);
+      now = origin + 40_000; socket.emit('pong');
+      now = origin + 70_000; hub.sweep(now); expect(hub.size).toBe(1);
+      now = origin + 85_001; hub.sweep(now); expect(hub.size).toBe(0);
+    } finally { clock.mockRestore(); }
+  });
+
   it('accepts and forwards Firefox SDP origin and compact WMS wildcard semantics', async () => {
     const firefoxSdp = sdp()
       .replace('o=- 1 1 IN IP4 127.0.0.1', 'o=mozilla...THIS_IS_SDPARTA-99.0 1 1 IN IP4 0.0.0.0')
