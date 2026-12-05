@@ -7,7 +7,10 @@ coverage/
 *.log
 *.tsbuildinfo
 *.jks
+*.p12
 *.keystore
+keystore-base64.txt
+README-KEEP-PRIVATE.txt
 *.apk
 *.aab
 .DS_Store

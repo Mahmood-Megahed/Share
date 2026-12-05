@@ -6,10 +6,11 @@ def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
 def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
-def releaseStoreFile = System.getenv('LANTERN_RELEASE_STORE_FILE')
-def releaseStorePassword = System.getenv('LANTERN_RELEASE_STORE_PASSWORD')
-def releaseKeyAlias = System.getenv('LANTERN_RELEASE_KEY_ALIAS')
-def releaseKeyPassword = System.getenv('LANTERN_RELEASE_KEY_PASSWORD')
+def releaseStoreFile = System.getenv('LANSHARE_KEYSTORE_PATH')
+def releaseStorePassword = System.getenv('LANSHARE_KEYSTORE_PASSWORD')
+def releaseKeyAlias = System.getenv('LANSHARE_KEY_ALIAS')
+def releaseKeyPassword = System.getenv('LANSHARE_KEY_PASSWORD')
+def hasReleaseSigning = [releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword].every { it?.trim() }
 
 android {
     namespace = "com.lantern.app"
@@ -27,17 +28,20 @@ android {
         }
     }
     signingConfigs {
-        release {
-            if (releaseStoreFile) storeFile file(releaseStoreFile)
-            storePassword releaseStorePassword ?: ''
-            keyAlias releaseKeyAlias ?: ''
-            keyPassword releaseKeyPassword ?: ''
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(releaseStoreFile)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
         }
     }
     buildTypes {
         release {
-            signingConfig signingConfigs.release
+            if (hasReleaseSigning) signingConfig signingConfigs.release
             minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
