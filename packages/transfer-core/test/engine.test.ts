@@ -267,7 +267,7 @@ describe('durable exact-offset recovery', () => {
   }
 
   it('retains a dropped prefix, seeks to its exact offset, and sends only remaining bytes with full integrity', async () => {
-    const size = 512 * 1024;
+    const size = 2 * 1024 * 1024;
     const source = syntheticSource(BigInt(size)).source;
     const close = vi.spyOn(source, 'close');
     const manifest = buildManifest([{ kind: 'file', fileIndex: 0, path: 'file.bin', size: String(size), mime: '' }]);

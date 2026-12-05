@@ -3,6 +3,8 @@ import { normalizeRelativePath, type CommitReceipt, type FileResumeRecord, type 
 import { LanternStorage, type AndroidStoragePlugin, type NativeSourceEntry } from './android-plugins';
 
 const MAX_CHUNK_BYTES = 262_144;
+const RECEIVE_BATCH_BYTES = 262_144;
+const RECEIVE_FLUSH_MS = 150;
 const MAX_FILE_SIZE = 1n << 40n;
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -80,29 +82,90 @@ interface NativeDestination { handle: string; path: string; }
 
 class AndroidWritableSink implements WritableSink {
   readonly id: string;
-  private accepted = 0n;
+  private accepted: bigint;
+  private pending: Uint8Array[] = [];
+  private pendingBytes = 0;
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private io: Promise<void> = Promise.resolve();
+  private failure: Error | undefined;
   private state: 'open' | 'committing' | 'committed' | 'aborted' = 'open';
   private operation: Promise<CommitReceipt> | undefined;
 
-  constructor(target: NativeDestination, private readonly size: bigint, private readonly mime: string, private readonly plugin: AndroidStoragePlugin, private readonly receiptPath: string, private readonly onPublished: (file: { uri: string; mime: string }) => void) {
+  constructor(target: NativeDestination, private readonly size: bigint, private readonly mime: string, private readonly plugin: AndroidStoragePlugin, private readonly receiptPath: string, private readonly onPublished: (file: { uri: string; mime: string }) => void, startOffset = 0n) {
     this.id = target.handle;
+    this.accepted = startOffset;
+  }
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.io.then(() => {
+      if (this.failure) throw this.failure;
+      return operation();
+    });
+    this.io = result.then(() => undefined, (error: unknown) => { this.failure ??= error instanceof Error ? error : new Error(String(error)); });
+    return result;
+  }
+
+  private clearFlushTimer(): void {
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
   }
 
   async write(offset: bigint, bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
     throwIfAborted(signal);
+    if (this.failure) throw this.failure;
     if (this.state !== 'open' || offset !== this.accepted || bytes.byteLength === 0 || bytes.byteLength > MAX_CHUNK_BYTES || offset + BigInt(bytes.byteLength) > this.size) throw new Error('Invalid native destination write');
+    const flushing: Promise<void>[] = [];
+    if (this.pendingBytes + bytes.byteLength > RECEIVE_BATCH_BYTES) flushing.push(this.flush());
+    // The engine may reuse a chunk once write resolves; keep our own bounded copy.
+    this.pending.push(bytes.slice());
+    this.pendingBytes += bytes.byteLength;
     this.accepted += BigInt(bytes.byteLength);
-    await this.plugin.writeChunk({ handle: this.id, offset: offset.toString(), data: toBase64(bytes) });
+    if (this.pendingBytes >= RECEIVE_BATCH_BYTES) flushing.push(this.flush());
+    else if (this.flushTimer === undefined) {
+      this.flushTimer = setTimeout(() => { void this.flush().catch(() => undefined); }, RECEIVE_FLUSH_MS);
+    }
+    await Promise.all(flushing);
     throwIfAborted(signal);
+  }
+
+  async flush(): Promise<void> {
+    this.clearFlushTimer();
+    if (!this.pendingBytes) {
+      await this.io;
+      if (this.failure) throw this.failure;
+      return;
+    }
+    const bytes = new Uint8Array(this.pendingBytes);
+    let position = 0;
+    for (const chunk of this.pending) { bytes.set(chunk, position); position += chunk.byteLength; }
+    const offset = this.accepted - BigInt(bytes.byteLength);
+    this.pending = [];
+    this.pendingBytes = 0;
+    await this.enqueue(() => this.plugin.writeChunk({ handle: this.id, offset: offset.toString(), data: toBase64(bytes) }));
   }
 
   async read(offset: bigint, length: number, signal?: AbortSignal): Promise<Uint8Array> {
     throwIfAborted(signal);
-    return fromBase64((await this.plugin.readDestination({ handle: this.id, offset: offset.toString(), length })).data);
+    await this.flush();
+    const result = await this.enqueue(() => this.plugin.readDestination({ handle: this.id, offset: offset.toString(), length }));
+    throwIfAborted(signal);
+    return fromBase64(result.data);
   }
-  async checkpoint(): Promise<bigint> { return BigInt((await this.plugin.checkpointDestination({ handle: this.id })).offset); }
+  async checkpoint(): Promise<bigint> { return this.persistCheckpoint(false); }
+  private async persistCheckpoint(close: boolean): Promise<bigint> {
+    await this.flush();
+    return this.enqueue(async () => {
+      const options = close ? { handle: this.id, close: true } : { handle: this.id };
+      const offset = BigInt((await this.plugin.checkpointDestination(options)).offset);
+      if (offset !== this.accepted) throw new Error('Native destination returned an invalid checkpoint offset');
+      return offset;
+    });
+  }
   async truncate(offset: bigint): Promise<void> {
-    await this.plugin.reopenDestination({ handle: this.id, offset: offset.toString() }); this.accepted = offset;
+    if (this.state !== 'open' || offset < 0n || offset > this.accepted) throw new Error('Invalid native destination truncate');
+    await this.checkpoint();
+    await this.enqueue(() => this.plugin.reopenDestination({ handle: this.id, offset: offset.toString() }));
+    this.accepted = offset;
   }
   async commit(expected: { size: bigint; sha256: string }, signal?: AbortSignal): Promise<CommitReceipt> {
     throwIfAborted(signal);
@@ -110,7 +173,8 @@ class AndroidWritableSink implements WritableSink {
     this.state = 'committing';
     this.operation = (async () => {
       try {
-        const receipt = await this.plugin.commitDestination({ handle: this.id, size: expected.size.toString(), sha256: expected.sha256 });
+        await this.flush();
+        const receipt = await this.enqueue(() => this.plugin.commitDestination({ handle: this.id, size: expected.size.toString(), sha256: expected.sha256 }));
         throwIfAborted(signal);
         if (!receipt.path || receipt.size !== expected.size.toString() || receipt.sha256 !== expected.sha256) throw new Error('Native destination returned an invalid commit receipt');
         this.state = 'committed';
@@ -127,9 +191,17 @@ class AndroidWritableSink implements WritableSink {
 
   async abort(options: { preserveCheckpoint: boolean }): Promise<void> {
     if (this.state === 'committed' || this.state === 'aborted') return;
-    if (options.preserveCheckpoint) { await this.checkpoint(); return; }
+    if (options.preserveCheckpoint) {
+      this.state = 'aborted';
+      await this.persistCheckpoint(true);
+      return;
+    }
     this.state = 'aborted';
+    this.clearFlushTimer();
+    this.pending = [];
+    this.pendingBytes = 0;
     await this.operation?.catch(() => undefined);
+    await this.io;
     await this.plugin.abortDestination({ handle: this.id });
   }
 }
@@ -164,8 +236,7 @@ export class AndroidStorageAdapter implements WritableDestination {
     const path = normalizeRelativePath(entry.path);
     const target = context.resume ? await this.plugin.reopenDestination({ handle: context.resume.sinkId, offset: context.startOffset.toString() }) : await this.plugin.createDestination({ path, size: entry.size, mime: entry.mime });
     if (!target.handle || !target.path) throw new Error('Native destination handle is missing');
-    const sink = new AndroidWritableSink(target, BigInt(entry.size), entry.mime, this.plugin, path, (file) => { this.historyFile ??= file; });
-    if (context.resume) await sink.truncate(context.startOffset);
+    const sink = new AndroidWritableSink(target, BigInt(entry.size), entry.mime, this.plugin, path, (file) => { this.historyFile ??= file; }, context.startOffset);
     if (signal?.aborted) {
       await sink.abort({ preserveCheckpoint: false });
       throwIfAborted(signal);

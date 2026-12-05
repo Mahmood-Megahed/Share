@@ -118,6 +118,7 @@ export class ClientRuntime implements ClientModel {
   private generation = 0;
   private sourceTree: SourceTree | undefined;
   private resumeDeadline = 0;
+  private resumeTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private expiryTimer: ReturnType<typeof setTimeout> | undefined;
   private resuming = false;
@@ -272,15 +273,19 @@ export class ClientRuntime implements ClientModel {
         this.patch({ status, lanRelayAvailable: client.lanRelayAvailable, ...(status === 'online' ? { problem: null } : {}) });
         if (status === 'online') { this.queue.kick(); clearTimeout(this.fallbackTimer); this.fallbackTimer = undefined; this.scheduleElection(client); }
         else this.armFallback(client);
-      }), client.onError(() => this.patch({ problem: 'connectionFailed' })), client.subscribe((message) => this.message(message))];
+      }), client.onError((error) => {
+        if (this.negotiation && client.lanRelayAvailable) this.patch({ lastTransportError: sanitizeTransportError(error) });
+        else this.patch({ problem: 'connectionFailed' });
+      }), client.subscribe((message) => this.message(message))];
       this.armFallback(client);
       void client.start().catch(() => { if (this.client === client) this.patch({ problem: 'connectionFailed' }); });
     } catch { this.patch({ status: 'stopped', connectionRoute: null, problem: 'connectionFailed' }); }
   }
   stop(): void {
     this.queue.clear(); this.presence.clear(); this.localTcpPeers.clear();
-    clearInterval(this.expiryTimer); clearTimeout(this.retryTimer);
-    if (this.busy()) this.active({ state: 'interrupted', resumable: true, reconnecting: false });
+    clearInterval(this.expiryTimer); clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer);
+    this.resumeDeadline = 0; this.resuming = false;
+    if (this.snapshot.active?.resumable || this.busy()) this.active({ state: 'interrupted', resumable: true, reconnecting: false });
     this.selection?.abort(); this.selection = undefined; this.release(this.snapshot.active?.resumable === true);
     clearTimeout(this.pairSafetyTimer); this.pairSafetyTimer = undefined;
     clearTimeout(this.fallbackTimer); this.fallbackTimer = undefined;
@@ -405,6 +410,7 @@ export class ClientRuntime implements ClientModel {
       const tree = this.sourceTree;
       this.release(true); this.journal.setRole('send');
       this.active({ state: 'connecting', reconnecting: true });
+      this.armResumeDeadline();
       const token = this.generation;
       void this.connect(peer, false, message).then((connection) => connection.engine.sendTree(tree, { transferId: pending.id, resume: true })).catch(() => { if (token === this.generation) this.interrupted(); });
       return;
@@ -412,9 +418,12 @@ export class ClientRuntime implements ClientModel {
     this.release(this.snapshot.active?.resumable === true);
     this.journal.setRole('receive');
     const summary = this.summary(this.snapshot.incoming?.offer.manifest);
-    this.patch({ active: { ...summary, id: message.sessionId, peer, direction: 'receive', state: 'connecting', progress: null, verified: false }, problem: null });
+    this.patch({ active: pending?.resumable
+      ? { ...pending, state: 'connecting', reconnecting: true }
+      : { ...summary, id: message.sessionId, peer, direction: 'receive', state: 'connecting', progress: null, verified: false }, problem: null });
+    if (pending?.resumable) this.armResumeDeadline();
     const token = this.generation;
-    void this.connect(peer, false, message).catch(() => { if (token === this.generation) this.fail(); });
+    void this.connect(peer, false, message).catch(() => { if (token === this.generation) { if (pending?.resumable) this.interrupted(); else this.fail(); } });
   }
   private summary(manifest: Manifest | undefined): TransferSummary {
     const entries = manifest?.entries ?? [];
@@ -460,7 +469,11 @@ export class ClientRuntime implements ClientModel {
     this.storage = storage;
     const peer = await connectTransferPeer({ signaling: client, peerId: device.id, initiator, sessionId, ...(offer ? { offer } : {}), signal: controller.signal, timeoutMs: 25_000,
       preferLocalTcp: incoming?.type === 'relay.open' || !window.isSecureContext || typeof RTCPeerConnection === 'undefined' || this.snapshot.preferLocalTcp === true || this.localTcpPeers.has(device.id),
-      onTransportError: (reason) => { if (token === this.generation) this.patch({ lastTransportError: reason }); },
+      onTransportError: (reason) => {
+        if (token !== this.generation) return;
+        if (client.lanRelayAvailable) this.localTcpPeers.add(device.id);
+        this.patch({ lastTransportError: reason });
+      },
       engine: {
       journal: this.journal, destination: storage.destination, consentTimeoutMs: 60_000, timeoutMs: 30_000, progressIntervalMs: 150,
       onIncoming: (incoming) => {
@@ -491,6 +504,10 @@ export class ClientRuntime implements ClientModel {
       },
       onProgress: (progress) => {
         if (token === this.generation && this.busy()) {
+          if (progress.state === 'transferring' && this.snapshot.active?.reconnecting && progress.bytesTransferred > (this.snapshot.active.progress?.bytesTransferred ?? 0n)) {
+            clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer); this.resumeDeadline = 0;
+            this.active({ reconnecting: false });
+          }
           this.active({ progress, state: progress.state });
           void this.transferService?.progress(progress).catch(() => undefined);
         }
@@ -502,12 +519,13 @@ export class ClientRuntime implements ClientModel {
     if (token !== this.generation) { await peer.close(); throw new Error('Cancelled'); }
     this.peer = peer;
     if (peer.transportKind === 'lan-tcp') this.localTcpPeers.add(device.id);
+    this.patch({ problem: null });
     this.active({ transportKind: peer.transportKind });
     peer.engine.subscribe((event) => {
       if (token !== this.generation) return;
       if (event.type === 'result') {
         completed = true;
-        clearTimeout(this.retryTimer); this.resumeDeadline = 0;
+        clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer); this.resumeDeadline = 0;
         void this.journal.remove(event.result.transferId);
         void this.sourceTree?.close(); this.sourceTree = undefined;
         const downloadUrl = 'downloadUrl' in storage ? storage.downloadUrl : undefined;
@@ -570,6 +588,7 @@ export class ClientRuntime implements ClientModel {
   }
   private release(preserve = false): void {
     this.generation++;
+    this.resuming = false;
     this.consent?.(false);
     this.consent = undefined;
     const controller = this.controller;
@@ -588,8 +607,11 @@ export class ClientRuntime implements ClientModel {
     await this.journal.prune();
     const active = this.snapshot.active;
     if (active?.resumable && !await this.journal.load(active.id)) {
-      clearTimeout(this.retryTimer); await this.sourceTree?.close(); this.sourceTree = undefined;
+      clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer); this.resumeDeadline = 0;
+      this.release();
+      const tree = this.sourceTree; this.sourceTree = undefined;
       this.active({ state: 'cancelled', resumable: false, reconnecting: false });
+      await tree?.close();
     }
   }
   private async restoreResume(): Promise<void> {
@@ -602,10 +624,21 @@ export class ClientRuntime implements ClientModel {
         progress: { transferId: record.transferId, bytesTransferred: bytes, totalBytes: record.manifest.totalBytes, completedPercent: record.manifest.totalBytes ? Number(bytes * 100n / record.manifest.totalBytes) : 0, remainingPercent: 0, speedBytesPerSec: 0, etaSeconds: null, currentFileIndex: -1, totalFiles: record.manifest.fileCount, currentFileName: '', state: 'interrupted', verifiedFiles: record.files.filter((file) => file.status === 'committed').length } } });
     } catch { /* A failed recovery must not prevent discovery. */ }
   }
+  private armResumeDeadline(): void {
+    if (!this.resumeDeadline) this.resumeDeadline = Date.now() + 25_000;
+    clearTimeout(this.resumeTimer);
+    this.resumeTimer = setTimeout(() => {
+      if (!this.snapshot.active?.resumable || !this.snapshot.active.reconnecting) return;
+      clearTimeout(this.retryTimer);
+      this.active({ state: 'interrupted', reconnecting: false });
+      this.release(true);
+      this.resuming = false;
+    }, Math.max(0, this.resumeDeadline - Date.now()));
+  }
   private interrupted(): void {
     this.active({ state: 'interrupted', resumable: true, reconnecting: true });
     this.release(true);
-    if (!this.resumeDeadline) this.resumeDeadline = Date.now() + 25_000;
+    this.armResumeDeadline();
     this.scheduleResume(500);
   }
   private scheduleResume(delay: number): void {
@@ -622,29 +655,40 @@ export class ClientRuntime implements ClientModel {
     if (!active?.resumable || this.resuming) return;
     if (active.direction === 'receive') {
       // The sender owns the original sources and initiates RESUME_QUERY.
+      this.resuming = true;
       this.resumeDeadline = Date.now() + 25_000; this.active({ reconnecting: true });
-      this.release(true); this.journal.setRole('receive');
-      try { await this.connect(active.peer, true); } catch { this.active({ state: 'interrupted', reconnecting: false }); }
-      this.scheduleResume(500); return;
+      this.armResumeDeadline();
+      this.release(true); this.journal.setRole('receive'); this.resuming = true;
+      const token = this.generation;
+      try { await this.connect(active.peer, true); }
+      catch { if (token === this.generation) this.active({ state: 'interrupted', reconnecting: false }); }
+      finally { if (token === this.generation) this.resuming = false; }
+      if (token === this.generation) this.scheduleResume(500);
+      return;
     }
     const tree = this.sourceTree;
-    if (!tree) return;
+    if (!tree) { this.active({ state: 'interrupted', reconnecting: false }); return; }
     this.resuming = true;
     if (!this.resumeDeadline || Date.now() >= this.resumeDeadline) this.resumeDeadline = Date.now() + 25_000;
     this.active({ reconnecting: true, state: 'connecting' });
+    this.armResumeDeadline();
+    this.release(true); this.journal.setRole('send'); this.resuming = true;
+    const token = this.generation;
     try {
-      this.release(true); this.journal.setRole('send');
       const peer = await this.connect(active.peer, true);
       await this.beginNativeService();
+      if (token !== this.generation) return;
       await peer.engine.sendTree(tree, { transferId: active.id, resume: true });
     } catch {
+      if (token !== this.generation) return;
       this.active({ state: 'interrupted', resumable: true, reconnecting: Date.now() < this.resumeDeadline });
       this.release(true);
+      this.resuming = false;
       if (Date.now() < this.resumeDeadline) this.scheduleResume(2000);
-    } finally { this.resuming = false; }
+    } finally { if (token === this.generation) this.resuming = false; }
   }
   async discard(): Promise<void> {
-    clearTimeout(this.retryTimer); this.resumeDeadline = 0;
+    clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer); this.resumeDeadline = 0; this.resuming = false;
     const active = this.snapshot.active;
     if (!active) return;
     this.release();

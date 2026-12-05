@@ -32,7 +32,8 @@ export async function connectTransferPeer(options: TransferPeerOptions): Promise
     try {
       connection = await LanPeerConnection.connect({ ...options, timeoutMs: relay ? Math.min(options.timeoutMs ?? 4000, 4000) : options.timeoutMs ?? 30_000 });
     } catch (error) {
-      options.onTransportError?.(sanitizeTransportError(error));
+      // Diagnostics must not prevent an otherwise healthy local TCP fallback.
+      try { options.onTransportError?.(sanitizeTransportError(error)); } catch { /* Best-effort diagnostic callback. */ }
       if (!relay || options.signal?.aborted) throw error;
       connection = await openLocalTcp();
     }

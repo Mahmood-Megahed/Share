@@ -37,7 +37,21 @@ describe('transport settings and indicator', () => {
     expect(toggle.checked).toBe(false);
     await userEvent.click(toggle);
     expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
-    expect(screen.getByText('LanShare v1.0.2')).toBeTruthy();
+    expect(screen.getByText('LanShare v1.0.3')).toBeTruthy();
+  });
+
+  it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {
+    localStorage.setItem('lantern.language', 'en');
+    const active: TransferView = { id: 'active', peer: device, direction: 'receive', state: 'interrupted', primaryName: 'file', fileCount: 1, folderCount: 0, totalBytes: '1000', verified: false, progress: null, transportKind: 'lan-tcp', resumable: true, reconnecting: true };
+    const pending = model({ active }); pending.resume = vi.fn(async () => {});
+    const view = render(<App runtime={pending} />);
+    expect((screen.getByRole('button', { name: 'Resume from 0%' }) as HTMLButtonElement).disabled).toBe(true);
+    const expired = model({ active: { ...active, reconnecting: false } }); expired.resume = vi.fn(async () => {});
+    view.rerender(<App runtime={expired} />);
+    const resume = screen.getByRole('button', { name: 'Resume from 0%' }) as HTMLButtonElement;
+    expect(resume.disabled).toBe(false);
+    await userEvent.click(resume);
+    expect(expired.resume).toHaveBeenCalledOnce();
   });
 
   it.each([['p2p', 'P2P'], ['lan-tcp', 'LAN TCP']] as const)('shows the actual %s transport on the active transfer', (transportKind, label) => {

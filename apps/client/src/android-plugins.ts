@@ -10,7 +10,7 @@ export interface NativeSourceEntry {
 
 export interface AndroidStoragePlugin {
   getAvailableStorageBytes(): Promise<{ bytes: string }>;
-  checkpointDestination(options: { handle: string }): Promise<{ offset: string }>;
+  checkpointDestination(options: { handle: string; close?: boolean }): Promise<{ offset: string }>;
   readDestination(options: { handle: string; offset: string; length: number }): Promise<{ data: string }>;
   reopenDestination(options: { handle: string; offset: string }): Promise<{ handle: string; path: string }>;
   verifyDestination(options: { handle: string; size: string; sha256: string }): Promise<{ verified: boolean }>;

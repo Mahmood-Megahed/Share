@@ -17,6 +17,7 @@ interface Peer {
   device: Device | undefined; room: string | undefined; links: Set<string>; trustHashes: Set<string>; visibility: 'network' | 'trusted';
   visibleIds: Set<string>;
   limiter: RateLimiter; violations: number; awaitingPong: boolean; lastPing: number;
+  relayPendingBytes: number; relaySources: Set<Peer>; relayBlockedBy: Set<Peer>;
 }
 interface Ticket { ownerId: string; code: string; token: string; expiresAt: number; }
 interface PendingPair { id: string; ticket: Ticket; joinerId: string; expiresAt: number; }
@@ -35,6 +36,7 @@ export class SignalingHub {
   private readonly tokens = new Map<string, Ticket>();
   private readonly pending = new Map<string, PendingPair>();
   private readonly sessions = new Map<string, Session>();
+  private readonly closedRelays = new Map<string, { members: Set<string>; expiresAt: number }>();
   private readonly joins = new RateLimiter(5, 60000);
   private readonly creates = new RateLimiter(3, 60000);
   private stopping = false;
@@ -59,6 +61,7 @@ export class SignalingHub {
     const peer: Peer = {
       id: randomUUID(), socket, address, joinedAt: now, lastSeen: now, device: undefined, room: undefined,
       links: new Set(), trustHashes: new Set(), visibleIds: new Set(), visibility: 'network', limiter: new RateLimiter(80, 1000, 1), violations: 0, awaitingPong: false, lastPing: now,
+      relayPendingBytes: 0, relaySources: new Set(), relayBlockedBy: new Set(),
     };
     this.peers.set(peer.id, peer);
     socket.on('message', (data, binary) => this.receive(peer, data, binary));
@@ -85,7 +88,8 @@ export class SignalingHub {
     const text = JSON.stringify(message);
     const bytes = Buffer.byteLength(text);
     if (bytes > MAX_MESSAGE_BYTES) { this.evict(peer, 1011, 'Server message exceeds protocol limit'); return false; }
-    if (peer.socket.bufferedAmount + bytes > this.config.maxOutboundBytes) {
+    // Relay data shares this socket, but has its own bounded, paced queue.
+    if (Math.max(0, peer.socket.bufferedAmount - peer.relayPendingBytes) + bytes > this.config.maxOutboundBytes) {
       this.evict(peer, 1013, 'Slow consumer');
       return false;
     }
@@ -426,12 +430,48 @@ export class SignalingHub {
   private relayBinary(peer: Peer, raw: RawData): void {
     const bytes = Array.isArray(raw) ? Buffer.concat(raw) : raw instanceof ArrayBuffer ? Buffer.from(raw) : raw;
     if (!this.relayAllowed(peer) || bytes.length <= RELAY_HEADER_BYTES || bytes.length > RELAY_MAX_FRAME_BYTES || bytes[36] === undefined || bytes[36] > 1) { this.evict(peer, 1003, 'Invalid local relay frame'); return; }
-    const session = this.sessions.get(bytes.toString('ascii', 0, 36));
+    const sessionId = bytes.toString('ascii', 0, 36);
+    const session = this.sessions.get(sessionId);
+    // A peer's final in-flight ACK/checkpoint may cross session.close on the
+    // other TCP connection. Discard only frames from that closed relay's members.
+    const closed = this.closedRelays.get(sessionId);
+    if (!session && closed && closed.expiresAt > Date.now() && closed.members.has(peer.id)) return;
     const other = session && this.peers.get(session.initiator === peer.id ? session.receiver : session.initiator);
     if (!session || !session.relayPeers?.has(peer.id) || session.relayPeers.size !== 2 || !other || !this.relayAllowed(other) || !this.canReach(peer, other)) { this.evict(peer, 1008, 'Unauthorized relay session'); return; }
-    if (other.socket.bufferedAmount + bytes.length > 4 * 1024 * 1024) { this.evict(peer, 1013, 'Slow relay consumer'); return; }
+    if (other.relayPendingBytes + bytes.length > 4 * 1024 * 1024) { this.evict(peer, 1013, 'Relay capacity exceeded'); return; }
     session.updatedAt = peer.lastSeen = Date.now();
-    other.socket.send(bytes, { binary: true }, (error) => { if (error) this.evict(other, 1011, 'Relay write failed'); });
+    other.relayPendingBytes += bytes.length;
+    if (other.relayPendingBytes >= 256 * 1024) {
+      other.relaySources.add(peer);
+      peer.relayBlockedBy.add(other);
+      peer.socket.pause();
+    }
+    other.socket.send(bytes, { binary: true }, (error) => {
+      other.relayPendingBytes -= bytes.length;
+      if (other.relayPendingBytes <= 64 * 1024) this.resumeRelaySources(other);
+      if (error) this.evict(other, 1011, 'Relay write failed');
+    });
+  }
+
+  private resumeRelaySources(destination: Peer): void {
+    for (const source of destination.relaySources) {
+      source.relayBlockedBy.delete(destination);
+      if (source.relayBlockedBy.size === 0 && this.peers.has(source.id) && source.socket.readyState === WebSocket.OPEN) source.socket.resume();
+    }
+    destination.relaySources.clear();
+  }
+
+  private rememberClosedRelay(session: Session): void {
+    const now = Date.now();
+    for (const [id, relay] of this.closedRelays) if (relay.expiresAt <= now) this.closedRelays.delete(id);
+    if (session.relayPeers?.size) {
+      this.closedRelays.set(session.id, { members: new Set(session.relayPeers), expiresAt: now + 10_000 });
+      while (this.closedRelays.size > 256) {
+        const oldest = this.closedRelays.keys().next().value;
+        if (oldest === undefined) break;
+        this.closedRelays.delete(oldest);
+      }
+    }
   }
 
   private closeSession(peer: Peer, to: string, sessionId: string): void {
@@ -439,6 +479,7 @@ export class SignalingHub {
     if (session === undefined || !(session.initiator === peer.id && session.receiver === to || session.receiver === peer.id && session.initiator === to)) {
       this.fail(peer, 'SESSION_UNAVAILABLE', 'No matching negotiation exists'); return;
     }
+    this.rememberClosedRelay(session);
     this.sessions.delete(sessionId);
     const other = this.peers.get(to);
     if (other !== undefined) this.send(other, { version: 1, type: 'session.closed', from: peer.id, sessionId });
@@ -483,6 +524,9 @@ export class SignalingHub {
   private remove(peer: Peer): void {
     if (!this.peers.has(peer.id)) return;
     this.peers.delete(peer.id);
+    this.resumeRelaySources(peer);
+    for (const destination of peer.relayBlockedBy) destination.relaySources.delete(peer);
+    peer.relayBlockedBy.clear();
     this.cancelPeerPairs(peer.id, 'pair.cancelled');
     if (peer.room !== undefined) {
       const members = this.rooms.get(peer.room); members?.delete(peer.id);
@@ -494,6 +538,7 @@ export class SignalingHub {
     }
     for (const session of this.sessions.values()) {
       if (session.initiator === peer.id || session.receiver === peer.id) {
+        this.rememberClosedRelay(session);
         this.sessions.delete(session.id);
         const other = this.peers.get(session.initiator === peer.id ? session.receiver : session.initiator);
         if (other !== undefined) this.send(other, { version: 1, type: 'session.closed', from: peer.id, sessionId: session.id });

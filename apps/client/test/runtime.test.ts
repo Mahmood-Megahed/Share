@@ -107,6 +107,20 @@ describe('client transport preference and session ownership', () => {
     expect(connectPeer.mock.calls[2]?.[0].preferLocalTcp).toBe(false);
   });
 
+  it('remembers RTC failure even when the first relay attempt fails, then clears a stale banner on TCP success', async () => {
+    const { value } = online();
+    connectPeer.mockImplementationOnce(async (options) => { options.onTransportError?.('RTC timed out'); throw new Error('relay unavailable'); });
+    deliver(value, offer());
+    await vi.waitFor(() => expect(value.getSnapshot().active?.state).toBe('failed'));
+    expect(value.getSnapshot().problem).toBe('connectionFailed');
+    connectPeer.mockResolvedValue(connected('lan-tcp'));
+    deliver(value, offer('32345678-1234-4123-8123-123456789012'));
+    await vi.waitFor(() => expect(connectPeer).toHaveBeenCalledTimes(2));
+    expect(connectPeer.mock.calls[1]?.[0].preferLocalTcp).toBe(true);
+    await vi.waitFor(() => expect(value.getSnapshot().active?.transportKind).toBe('lan-tcp'));
+    expect(value.getSnapshot().problem).toBeNull();
+  });
+
   it.each(['relay.open', 'signal.offer'] as const)('connects real core after %s even when RTC construction fails before any local offer', async (type) => {
     vi.useFakeTimers();
     vi.stubGlobal('isSecureContext', true);
@@ -183,6 +197,74 @@ describe('client transport preference and session ownership', () => {
     abandoned.reject(new Error('abandoned send')); await sending;
     expect(next.close).not.toHaveBeenCalled();
     expect(value.getSnapshot().active?.transportKind).toBe('lan-tcp');
+  });
+});
+
+describe('LAN TCP resume deadlines', () => {
+  function interrupted(direction: 'send' | 'receive') {
+    const { value } = online();
+    const tree = { manifest: { entries: [], fileCount: 1, totalBytes: 1000n }, close: vi.fn(async () => {}) } as unknown as SourceTree;
+    Object.assign(value, {
+      sourceTree: direction === 'send' ? tree : undefined,
+      localTcpPeers: new Set([device.id]),
+      snapshot: { ...value.getSnapshot(), active: { id: sessionId, peer: device, direction, state: 'interrupted', resumable: true, reconnecting: false,
+        fileCount: 1, folderCount: 0, primaryName: 'app.apk', totalBytes: '1000', verified: false,
+        progress: { completedPercent: 37, bytesTransferred: 370n, totalBytes: 1000n, state: 'interrupted' } } },
+    });
+    return value;
+  }
+
+  it.each(['send', 'receive'] as const)('re-enables manual %s resume when an established TCP retry never makes progress', async (direction) => {
+    vi.useFakeTimers();
+    const value = interrupted(direction);
+    const stalled = connected('lan-tcp');
+    vi.mocked(stalled.engine.sendTree).mockReturnValue(new Promise(() => {}));
+    connectPeer.mockResolvedValue(stalled);
+    void value.resume();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(value.getSnapshot().active?.reconnecting).toBe(true);
+    expect(connectPeer.mock.calls[0]?.[0].preferLocalTcp).toBe(true);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(value.getSnapshot().active).toMatchObject({ state: 'interrupted', resumable: true, reconnecting: false, progress: { completedPercent: 37 } });
+    expect(stalled.close).toHaveBeenCalled();
+    void value.resume();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(connectPeer).toHaveBeenCalledTimes(2);
+  });
+
+  it('expires a hanging negotiation and ignores its late failure after a fresh manual retry', async () => {
+    vi.useFakeTimers();
+    const value = interrupted('send');
+    const abandoned = deferred<Awaited<ReturnType<typeof connectTransferPeer>>>();
+    const next = deferred<Awaited<ReturnType<typeof connectTransferPeer>>>();
+    connectPeer.mockReturnValueOnce(abandoned.promise).mockReturnValueOnce(next.promise);
+    void value.resume(); await vi.advanceTimersByTimeAsync(25_000);
+    expect(value.getSnapshot().active?.reconnecting).toBe(false);
+    void value.resume(); await vi.advanceTimersByTimeAsync(1);
+    abandoned.reject(new Error('expired negotiation'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(value.getSnapshot().active).toMatchObject({ state: 'connecting', reconnecting: true });
+    expect(connectPeer).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidates a pending reconnect when its journal expires', async () => {
+    vi.useFakeTimers();
+    const value = interrupted('send');
+    const pending = deferred<Awaited<ReturnType<typeof connectTransferPeer>>>();
+    connectPeer.mockReturnValue(pending.promise);
+    void value.resume(); await vi.advanceTimersByTimeAsync(1);
+    await (value as unknown as { expireResume(): Promise<void> }).expireResume();
+    pending.reject(new Error('late connection failure'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(value.getSnapshot().active).toMatchObject({ state: 'cancelled', resumable: false, reconnecting: false });
+  });
+
+  it('preserves the transfer ID and receiver offset across a new relay session', async () => {
+    const value = interrupted('receive');
+    connectPeer.mockResolvedValue(connected('lan-tcp'));
+    deliver(value, relay('32345678-1234-4123-8123-123456789012'));
+    await vi.waitFor(() => expect(connectPeer).toHaveBeenCalledOnce());
+    expect(value.getSnapshot().active).toMatchObject({ id: sessionId, resumable: true, reconnecting: true, progress: { completedPercent: 37, bytesTransferred: 370n } });
   });
 });
 

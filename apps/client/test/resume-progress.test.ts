@@ -17,6 +17,52 @@ describe('receive checkpoint lifetime', () => {
     const journal = new ClientResumeJournal(async () => {});
     await expect(journal.save(record())).rejects.toThrow('Unable to persist a durable resume checkpoint');
   });
+  it('deduplicates unchanged checkpoints within 500 ms but persists advancing offsets immediately', async () => {
+    vi.useFakeTimers();
+    const setItem = vi.spyOn(Storage.prototype, 'setItem');
+    const journal = new ClientResumeJournal(async () => {});
+    const checkpoint = record();
+    await journal.save(checkpoint);
+    await journal.save(checkpoint);
+    await vi.advanceTimersByTimeAsync(499);
+    await journal.save({ ...checkpoint, updatedAt: Date.now() });
+    expect(setItem).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    await journal.save({ ...checkpoint, updatedAt: Date.now() });
+    expect(setItem).toHaveBeenCalledTimes(2);
+    checkpoint.files[0]!.offset = 8n;
+    await journal.save({ ...checkpoint, updatedAt: Date.now() });
+    expect(setItem).toHaveBeenCalledTimes(3);
+    expect((await new ClientResumeJournal(async () => {}).load(id))?.files[0]?.offset).toBe(8n);
+  });
+  it('persists file completion and role changes even inside the deduplication window', async () => {
+    vi.useFakeTimers();
+    const setItem = vi.spyOn(Storage.prototype, 'setItem');
+    const dispose = vi.fn(async () => {});
+    const journal = new ClientResumeJournal(dispose);
+    const checkpoint = record();
+    await journal.save(checkpoint);
+    const file = checkpoint.files[0]!;
+    file.status = 'committed'; file.offset = file.size; file.sha256 = 'a'.repeat(64);
+    file.receipt = { path: 'file', size: file.size, sha256: file.sha256 };
+    await journal.save(checkpoint);
+    expect(setItem).toHaveBeenCalledTimes(2);
+    expect((await new ClientResumeJournal(dispose).load(id))?.files[0]?.status).toBe('committed');
+    journal.setRole('send');
+    await journal.save(checkpoint);
+    expect(setItem).toHaveBeenCalledTimes(3);
+    await journal.discard(id);
+    expect(dispose).not.toHaveBeenCalled();
+  });
+  it('does not suppress a changed checkpoint when persistence fails', async () => {
+    const journal = new ClientResumeJournal(async () => {});
+    const checkpoint = record();
+    await journal.save(checkpoint);
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Quota exceeded'); });
+    checkpoint.files[0]!.offset = 8n;
+    await expect(journal.save(checkpoint)).rejects.toThrow('Unable to persist a durable resume checkpoint');
+    expect((await new ClientResumeJournal(async () => {}).load(id))?.files[0]?.offset).toBe(4n);
+  });
   it('survives a new runtime journal, then discards staging explicitly', async () => {
     const remove = vi.fn(async () => {}); const journal = new ClientResumeJournal(remove);
     await journal.save(record());

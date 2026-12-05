@@ -13,15 +13,16 @@ import type {
   TransferTransport, WritableSink,
 } from './types.js';
 
-const MiB = 1024 * 1024;
 const KiB = 1024;
 const CONTROL_HIGH_WATER = 32 * KiB;
 const CONTROL_LOW_WATER = 8 * KiB;
-const DATA_HIGH_WATER = MiB;
-const DATA_LOW_WATER = 256 * KiB;
-const DEFAULT_WINDOW = MiB;
+const DATA_HIGH_WATER = 512 * KiB;
+const DATA_LOW_WATER = 128 * KiB;
+const DEFAULT_WINDOW = 256 * KiB;
 const MIN_WINDOW = 64 * KiB;
-const MAX_WINDOW = 2 * MiB;
+const MAX_WINDOW = 512 * KiB;
+const ACK_BATCH_BYTES = 256 * KiB;
+const ACK_BATCH_MS = 150;
 const MAX_TOTAL_FRAME = 256 * KiB;
 const MAX_HELLO_FRAME = 16 * KiB;
 const DEFAULT_IO_TIMEOUT = 30_000;
@@ -120,6 +121,7 @@ interface ReceiveFileState {
   lastFlowAckOffset: bigint;
   lastFlowAckAt: number;
   checkpointOffset: bigint;
+  checkpointAt: number;
 }
 interface ReceiverTransfer extends BaseTransfer {
   kind: 'receive';
@@ -793,7 +795,7 @@ export class TransferEngine {
     const active: ReceiveFileState = {
       entry, attempt: payload.attempt, mismatchRetries, startOffset, acceptedOffset: startOffset, writtenOffset: startOffset, durableOffset: startOffset,
       nextSequence: 0, queuedBytes: 0, queue: [], sink, hash, changed: deferred<void>(), writerTask: undefined, finalizing: false,
-      lastFlowAckOffset: startOffset, lastFlowAckAt: Date.now(), checkpointOffset: startOffset,
+      lastFlowAckOffset: startOffset, lastFlowAckAt: Date.now(), checkpointOffset: startOffset, checkpointAt: Date.now(),
     };
     tx.currentFile = active;
     if (this.options.journal) {
@@ -832,7 +834,7 @@ export class TransferEngine {
       const fileSize = BigInt(file.entry.size);
       if (frame.fileIndex !== file.entry.fileIndex || frame.offset !== file.acceptedOffset || frame.sequence !== file.nextSequence || file.nextSequence >= 0xffffffff || length > tx.negotiated.chunkBytes || end > fileSize || end > MAX_FILE_BYTES) throw new TransferError('INVALID_FRAME', 'CHUNK offset, sequence or extent is invalid');
       if (end < fileSize && length < KiB) throw new TransferError('INVALID_FRAME', 'A nonfinal CHUNK is smaller than 1 KiB');
-      if (end - file.writtenOffset > BigInt(tx.negotiated.windowBytes)) throw new TransferError('FLOW_CONTROL', 'Peer exceeded the receive byte window');
+      if (end - file.lastFlowAckOffset > BigInt(tx.negotiated.windowBytes)) throw new TransferError('FLOW_CONTROL', 'Peer exceeded the receive byte window');
       file.queue.push({ offset: frame.offset, bytes: frame.payload });
       file.queuedBytes += length;
       if (file.queuedBytes > tx.negotiated.windowBytes) throw new TransferError('FLOW_CONTROL', 'Receive writer queue exceeded its bound');
@@ -848,24 +850,36 @@ export class TransferEngine {
 
   private async writeReceiveQueue(tx: ReceiverTransfer, file: ReceiveFileState): Promise<void> {
     try {
-      while (file.queue.length && this.active === tx) {
+      while (this.active === tx && (file.queue.length || file.writtenOffset > file.lastFlowAckOffset)) {
         throwIfAborted(tx.controller.signal);
-        const item = file.queue.shift()!;
-        await withTimeout(file.sink.write(item.offset, item.bytes, tx.controller.signal), this.ioTimeoutMs, tx.controller.signal);
-        file.hash.update(item.bytes);
-        file.writtenOffset += BigInt(item.bytes.byteLength);
-        file.queuedBytes -= item.bytes.byteLength;
-        tx.progressBytes = file.writtenOffset + tx.receipts.reduce((total, receipt) => total + receipt.size, 0n);
-        this.updateProgress(tx, file.entry);
-        this.wakeFile(file);
-        const now = Date.now();
-        const windowDrained = file.queue.length === 0;
-        if (this.options.destination?.capabilities.durableCheckpoint || file.writtenOffset - file.lastFlowAckOffset >= 256 * KiB || now - file.lastFlowAckAt >= 250 || windowDrained) {
+        const item = file.queue.shift();
+        if (item) {
+          await withTimeout(file.sink.write(item.offset, item.bytes, tx.controller.signal), this.ioTimeoutMs, tx.controller.signal);
+          file.hash.update(item.bytes);
+          file.writtenOffset += BigInt(item.bytes.byteLength);
+          file.queuedBytes -= item.bytes.byteLength;
+          this.wakeFile(file);
+        }
+        const pending = file.writtenOffset - file.lastFlowAckOffset;
+        const elapsed = Date.now() - file.lastFlowAckAt;
+        // Leave room for the minimum legal chunk: adaptive sizing can leave <1 KiB credit.
+        const batchBytes = Math.min(ACK_BATCH_BYTES, tx.negotiated.windowBytes - KiB);
+        if (pending >= BigInt(batchBytes) || elapsed >= ACK_BATCH_MS || file.writtenOffset === BigInt(file.entry.size)) {
+          if (file.sink.flush) await withTimeout(file.sink.flush(), this.ioTimeoutMs, tx.controller.signal);
+          tx.progressBytes = file.writtenOffset + tx.receipts.reduce((total, receipt) => total + receipt.size, 0n);
+          this.updateProgress(tx, file.entry);
           await this.sendControl(FrameType.FLOW_ACK, tx.id, file.entry.fileIndex, file.writtenOffset, 'FLOW_ACK', { attempt: file.attempt, receiveWindowBytes: tx.negotiated.windowBytes }, tx.controller.signal);
           file.lastFlowAckOffset = file.writtenOffset;
-          file.lastFlowAckAt = now;
+          file.lastFlowAckAt = Date.now();
+          await this.maybeCheckpoint(tx, file);
+        } else if (!file.queue.length) {
+          // Coalesce short writes without issuing one native bridge flush per CHUNK.
+          const changed = file.changed;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await withTimeout(Promise.race([changed.promise, new Promise<void>((resolve) => { timer = setTimeout(resolve, ACK_BATCH_MS - elapsed); })]), this.ioTimeoutMs, tx.controller.signal);
+          } finally { if (timer) clearTimeout(timer); }
         }
-        await this.maybeCheckpoint(tx, file);
       }
     } finally {
       file.writerTask = undefined;
@@ -972,6 +986,8 @@ export class TransferEngine {
     const payload = decodeControl('FLOW_ACK', frame.payload, this.getNegotiated().controlBytes);
     if (frame.fileIndex !== file.entry.fileIndex || payload.attempt !== file.attempt || payload.receiveWindowBytes !== file.windowBytes || frame.offset < file.peerWrittenOffset || frame.offset > file.offset) throw new TransferError('FLOW_CONTROL', 'FLOW_ACK offset, attempt or window is invalid');
     file.peerWrittenOffset = frame.offset;
+    tx.progressBytes = frame.offset + tx.receipts.reduce((total, receipt) => total + receipt.size, 0n);
+    this.updateProgress(tx, file.entry);
     this.wakeCredit(tx);
   }
 
@@ -997,9 +1013,11 @@ export class TransferEngine {
     const destination = this.options.destination;
     if (!destination?.capabilities.durableCheckpoint || !destination.capabilities.resume || !this.options.journal || !file.sink.checkpoint || !file.sink.read || !file.sink.truncate) return;
     if (file.writtenOffset <= file.checkpointOffset) return;
+    if (file.writtenOffset - file.checkpointOffset < 512n * 1024n && Date.now() - file.checkpointAt < 500) return;
     const checkpoint = await withTimeout(file.sink.checkpoint(), this.ioTimeoutMs, tx.controller.signal);
     if (checkpoint < file.checkpointOffset || checkpoint > file.writtenOffset) throw new TransferError('WRITE_FAILED', 'Sink returned an invalid durable checkpoint');
     file.checkpointOffset = checkpoint;
+    file.checkpointAt = Date.now();
     file.durableOffset = checkpoint;
     tx.records.set(file.entry.fileIndex, {
       fileIndex: file.entry.fileIndex, status: 'partial', offset: checkpoint, size: BigInt(file.entry.size), sha256: null,
@@ -1100,7 +1118,9 @@ export class TransferEngine {
         if (credit < 0) throw new TransferError('FLOW_CONTROL', 'Receiver credit became negative');
         let target = sizer.nextSize(remaining, credit);
         if (target === 0) {
-          await this.waitForCredit(tx, sendFile, remaining < BigInt(KiB) ? 1 : KiB);
+          // A sub-KiB final chunk needs credit for the entire tail; waiting for
+          // one byte would spin forever when only part of that tail fits.
+          await this.waitForCredit(tx, sendFile, remaining < BigInt(KiB) ? Number(remaining) : KiB);
           continue;
         }
         if (remaining > BigInt(target) && target < KiB) throw new TransferError('FLOW_CONTROL', 'No legal nonfinal chunk fits receiver credit');
@@ -1116,10 +1136,11 @@ export class TransferEngine {
         hash.update(bytes);
         sendFile.offset += BigInt(bytes.byteLength);
         sendFile.sequence++;
-        tx.progressBytes = sendFile.offset + tx.receipts.reduce((sum, receipt) => sum + receipt.size, 0n);
-        this.updateProgress(tx, entry);
         sizer.observe({ bufferedAmount: this.transport.data.bufferedAmount, waitedMs: waited, creditStalled: credit < target });
       }
+      // The commit deadline starts only once the receiver has finished all data writes.
+      // A slow destination must not spend that deadline draining locally buffered chunks.
+      while (sendFile.peerWrittenOffset < size) await this.waitForCredit(tx, sendFile, sendFile.windowBytes);
       const digest = hash.digestHex();
       if (sendFile.checkpointSave) await sendFile.checkpointSave;
       const response = this.waitFrame([FrameType.FILE_VERIFIED_ACK, FrameType.RETRY_FILE], tx.id, entry.fileIndex, tx.controller.signal, this.commitTimeoutMs);
@@ -1244,9 +1265,10 @@ export class TransferEngine {
         const offset = await file.sink.checkpoint();
         file.durableOffset = offset;
         tx.records.set(file.entry.fileIndex, { fileIndex: file.entry.fileIndex, status: 'partial', offset, size: BigInt(file.entry.size), sha256: null, sinkId: file.sink.id, attempt: file.attempt, mismatchRetries: file.mismatchRetries });
-        await this.saveReceiverRecord(tx);
       }
       await file.sink.abort({ preserveCheckpoint: preserveCheckpoint && file.durableOffset > 0n }).catch((error: unknown) => { throw asTransferError(error, 'CLEANUP_FAILED'); });
+      // Preserving abort closes/syncs the staging file before publishing its resume offset.
+      if (preserveCheckpoint && file.durableOffset > 0n) await this.saveReceiverRecord(tx);
       tx.currentFile = undefined;
     }
     if (tx.preparedResume) {

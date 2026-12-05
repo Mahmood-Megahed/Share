@@ -12,7 +12,7 @@ export class AndroidTransferServiceAdapter {
 
   async start(onCancel: () => void): Promise<void> {
     if (this.active) return;
-    await this.plugin.requestNotificationPermission();
+    void this.plugin.requestNotificationPermission().catch(() => undefined);
     this.cancelTransfer = onCancel;
     this.listener = await this.plugin.addListener('cancel', () => this.cancelTransfer?.());
     try {

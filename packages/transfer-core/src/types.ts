@@ -38,7 +38,10 @@ export interface ResumeJournal {
 
 export interface WritableSink {
   readonly id: string;
+  /** Resolves after the write, or bounded staging when flush is implemented. */
   write(offset: bigint, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
+  /** Completes every staged write before receiver credit or progress is acknowledged. */
+  flush?(): Promise<void>;
   read?(offset: bigint, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array>;
   checkpoint?(): Promise<bigint>;
   truncate?(offset: bigint): Promise<void>;

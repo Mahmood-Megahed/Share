@@ -19,7 +19,13 @@ export class ClientResumeJournal implements ResumeJournal {
     load: async (id) => read().find((item) => item.record.transferId === id)?.record,
     list: async () => read().map((item) => item.record),
     save: async (record) => {
-      const serialized = stringify([...read().filter((item) => item.record.transferId !== record.transferId), { record, role: this.role, expiresAt: record.updatedAt + RESUME_JOURNAL_TTL_MS }]);
+      const items = read();
+      const previous = items.find((item) => item.record.transferId === record.transferId);
+      // Repeated flow updates may carry the same checkpoint. Preserve immediate
+      // writes for changed offsets/status and refresh unchanged records at 500 ms.
+      if (previous?.role === this.role && record.updatedAt - previous.record.updatedAt < 500 &&
+          stringify({ ...record, updatedAt: previous.record.updatedAt }) === stringify(previous.record)) return;
+      const serialized = stringify([...items.filter((item) => item.record.transferId !== record.transferId), { record, role: this.role, expiresAt: record.updatedAt + RESUME_JOURNAL_TTL_MS }]);
       savePreference(KEY, serialized);
       if (readPreference(KEY) !== serialized) throw new Error('Unable to persist a durable resume checkpoint');
     },

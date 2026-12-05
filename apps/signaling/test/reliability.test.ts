@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { createConnection, type Socket } from 'node:net';
 import { performance } from 'node:perf_hooks';
@@ -19,6 +20,10 @@ class MemorySocket extends EventEmitter implements Pick<WebSocket, 'send' | 'clo
   readonly messages: ServerMessage[] = [];
   readonly wireBytes: number[] = [];
   readonly callbacks: (() => void)[] = [];
+  readonly binaryFrames: Buffer[] = [];
+  pauseCount = 0;
+  resumeCount = 0;
+  holdBinary = false;
   closeCode: number | undefined;
   blocked = false;
   holdFrom: ServerMessage['type'] | undefined;
@@ -32,7 +37,15 @@ class MemorySocket extends EventEmitter implements Pick<WebSocket, 'send' | 'clo
   get bufferedAmount(): number { return this.blocked ? this.outboundLimit : this.queuedBytes; }
 
   send(data: SendData, optionsOrCallback?: SendOptions | SendCallback, callback?: SendCallback): void {
-    if (typeof data !== 'string') throw new Error('The signaling hub must send JSON text');
+    if (typeof data !== 'string') {
+      if (!Buffer.isBuffer(data)) throw new Error('Expected a bounded binary relay buffer');
+      this.binaryFrames.push(Buffer.from(data));
+      this.queuedBytes += data.length;
+      const onSent = typeof optionsOrCallback === 'function' ? optionsOrCallback : callback;
+      const complete = () => { this.queuedBytes -= data.length; onSent?.(); };
+      if (this.holdBinary) this.callbacks.push(complete); else complete();
+      return;
+    }
     const json: unknown = JSON.parse(data);
     const message = ServerMessageSchema.parse(json);
     const bytes = Buffer.byteLength(data);
@@ -54,6 +67,8 @@ class MemorySocket extends EventEmitter implements Pick<WebSocket, 'send' | 'clo
     queueMicrotask(() => this.emit('close', code, Buffer.from(reason)));
   }
 
+  pause(): void { this.pauseCount++; }
+  resume(): void { this.resumeCount++; }
   ping(): void {}
   terminate(): void { this.close(1006); }
 
@@ -99,6 +114,35 @@ afterEach(async () => {
 });
 
 describe('reviewed reliability regressions', () => {
+  it('pauses relay source reads until destination writes drain without charging data to the signaling queue', async () => {
+    const { hub, add } = memoryHub({ HOST: '127.0.0.1' });
+    const sender = add('Relay sender'), receiver = add('Slow relay receiver');
+    const sessionId = randomUUID();
+    sender.socket.receive({ version: 1, type: 'relay.open', to: receiver.device.id, sessionId });
+    receiver.socket.receive({ version: 1, type: 'relay.open', to: sender.device.id, sessionId });
+    receiver.socket.holdBinary = true;
+    const frame = Buffer.alloc(37 + 131_072, 1);
+    frame.write(sessionId, 0, 'ascii'); frame[36] = 1;
+    sender.socket.emit('message', frame, true);
+    sender.socket.emit('message', frame, true);
+    expect(sender.socket.pauseCount).toBe(1);
+    expect(sender.socket.resumeCount).toBe(0);
+    receiver.socket.receive({ version: 1, type: 'heartbeat' });
+    expect(receiver.socket.last('heartbeat.ack')).toBeDefined();
+    expect(hub.size).toBe(2);
+    receiver.socket.acknowledge();
+    expect(sender.socket.resumeCount).toBe(0);
+    receiver.socket.acknowledge();
+    expect(sender.socket.resumeCount).toBe(1);
+    expect(receiver.socket.binaryFrames).toEqual([frame, frame]);
+    sender.socket.emit('message', frame, true);
+    sender.socket.emit('message', frame, true);
+    expect(sender.socket.pauseCount).toBe(2);
+    receiver.socket.close(); await Promise.resolve();
+    expect(sender.socket.resumeCount).toBe(2);
+    expect(hub.size).toBe(1);
+  });
+
   it('keeps timer-throttled clients alive on native pongs and expires only after 45 seconds of silence', () => {
     const origin = Date.now(); let now = origin;
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);

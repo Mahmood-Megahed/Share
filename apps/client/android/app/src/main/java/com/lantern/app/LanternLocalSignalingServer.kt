@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit
 private const val RELAY_HEADER_BYTES = 37
 private const val RELAY_MAX_PAYLOAD_BYTES = 131_072
 private const val RELAY_MAX_FRAME_BYTES = RELAY_HEADER_BYTES + RELAY_MAX_PAYLOAD_BYTES
+private const val RELAY_QUEUE_BYTES = 512 * 1024
 
 class LanternLocalSignalingServer(port: Int) : WebSocketServer(
     InetSocketAddress("0.0.0.0", port), 1, listOf(Draft_6455(emptyList(), RELAY_MAX_FRAME_BYTES)),
@@ -93,22 +94,34 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
         super.onWebsocketPong(socket, pong)
         peers[socket]?.lastSeen = System.currentTimeMillis()
     }
-    @Synchronized override fun onMessage(conn: WebSocket?, message: ByteBuffer?) {
-        val peer = conn?.let { peers[it] } ?: return
+    override fun onMessage(conn: WebSocket?, message: ByteBuffer?) {
         val frame = message?.duplicate() ?: return
-        if (frame.remaining() !in (RELAY_HEADER_BYTES + 1)..RELAY_MAX_FRAME_BYTES) { evict(peer, "Invalid relay frame"); return }
-        val bytes = ByteArray(frame.remaining()); frame.get(bytes)
-        if (bytes[36].toInt() !in 0..1) { evict(peer, "Invalid relay channel"); return }
-        val session = sessions[String(bytes, 0, 36, Charsets.US_ASCII)]
-        val other = session?.let { find(if (it.initiator == peer.id) it.receiver else it.initiator) }
-        if (session == null || other == null || peer.id !in session.relayPeers || session.relayPeers.size != 2 || !canReach(peer, other)) { evict(peer, "Unauthorized relay session"); return }
-        if (other.socket.hasBufferedData()) {
-            // Bound the library's asynchronous write queue; the engine also applies receive credit.
-            if (other.socket is WebSocketImpl && other.socket.outQueue.size > 64) { evict(peer, "Slow relay consumer"); return }
+        val target = synchronized(this) {
+            val peer = conn?.let { peers[it] } ?: return
+            if (frame.remaining() !in (RELAY_HEADER_BYTES + 1)..RELAY_MAX_FRAME_BYTES) { evict(peer, "Invalid relay frame"); return }
+            val bytes = ByteArray(frame.remaining()); frame.get(bytes)
+            if (bytes[36].toInt() !in 0..1) { evict(peer, "Invalid relay channel"); return }
+            val session = sessions[String(bytes, 0, 36, Charsets.US_ASCII)]
+            val other = session?.let { find(if (it.initiator == peer.id) it.receiver else it.initiator) }
+            if (session == null || other == null || peer.id !in session.relayPeers || session.relayPeers.size != 2 || !canReach(peer, other)) { evict(peer, "Unauthorized relay session"); return }
+            Triple(peer, other, bytes)
         }
-        session.updatedAt = System.currentTimeMillis(); peer.lastSeen = session.updatedAt
-        runCatching { other.socket.send(bytes) }.onFailure { evict(other, "Relay write failed") }
+        val (peer, other, bytes) = target
+        // Java-WebSocket's selector drains outQueue independently of this decoder worker.
+        // Wait outside the hub lock so slow TCP consumers apply bounded backpressure while
+        // close, heartbeat sweeping and shutdown remain able to run. Count bytes, not frames.
+        while (!stopping && peer.socket.isOpen && other.socket.isOpen && queuedBytes(other) + bytes.size > RELAY_QUEUE_BYTES) {
+            try { Thread.sleep(5) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); return }
+        }
+        synchronized(this) {
+            if (stopping || peers[peer.socket] !== peer || peers[other.socket] !== other) return
+            val session = sessions[String(bytes, 0, 36, Charsets.US_ASCII)] ?: return
+            if (peer.id !in session.relayPeers || other.id !in session.relayPeers || !canReach(peer, other)) return
+            session.updatedAt = System.currentTimeMillis(); peer.lastSeen = session.updatedAt
+            runCatching { other.socket.send(bytes) }.onFailure { evict(other, "Relay write failed") }
+        }
     }
+    private fun queuedBytes(peer: Peer): Long = (peer.socket as? WebSocketImpl)?.outQueue?.sumOf { it.remaining().toLong() } ?: 0L
     @Synchronized override fun onMessage(conn: WebSocket?, message: String?) {
         val peer = conn?.let { peers[it] } ?: return
         val text = message ?: return
@@ -160,7 +173,7 @@ class LanternLocalSignalingServer(port: Int) : WebSocketServer(
             "pair.linked" -> outgoing.optJSONObject("peer")?.let { outgoing.put("peer", annotate(it)) }
         }
         val text = outgoing.toString()
-        if (text.toByteArray(Charsets.UTF_8).size > 16384 || ((peer.socket as? WebSocketImpl)?.outQueue?.sumOf { it.remaining().toLong() } ?: 0L) > 262144L) {
+        if (text.toByteArray(Charsets.UTF_8).size > 16384 || queuedBytes(peer) > RELAY_QUEUE_BYTES + 262144L) {
             evict(peer, "Slow consumer or oversized message"); return
         }
         runCatching { peer.socket.send(text) }.onFailure { remove(peer) }

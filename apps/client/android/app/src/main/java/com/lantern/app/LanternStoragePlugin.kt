@@ -44,6 +44,10 @@ class LanternStoragePlugin : Plugin() {
     private var destroyed = false
     @Volatile private var guestDrop: LanternGuestDropServer? = null
     private val destinations = ConcurrentHashMap<String, DestinationHandle>()
+    // Accessed on the single storage executor; checkpoint offsets describe
+    // completed writes. Sync is reserved for interruption close and publication.
+    private val staging = mutableMapOf<String, StagingHandle>()
+    private class StagingHandle(val metadata: JSONObject, val file: RandomAccessFile)
 
     private data class Metadata(val name: String, val size: Long, val mime: String)
 
@@ -104,6 +108,7 @@ class LanternStoragePlugin : Plugin() {
         synchronized(guestLock) { destroyed = true; guestDrop?.close(); guestDrop = null }
         io.execute {
             sources.values.forEach { runCatching { it.close() } }
+            staging.keys.toList().forEach { runCatching { closeStaging(it) } }
             destinations.values.forEach { runCatching { deleteDestination(it) } }
             sources.clear()
             destinations.clear()
@@ -374,10 +379,26 @@ class LanternStoragePlugin : Plugin() {
         return metadata
     }
 
+    private fun openStaging(handle: String): StagingHandle {
+        staging[handle]?.let {
+            if (it.metadata.getLong("expiresAt") <= System.currentTimeMillis()) throw IllegalStateException("Checkpoint expired")
+            return it
+        }
+        val metadata = stagingMetadata(handle)
+        if (metadata.has("publishedUri")) throw IllegalStateException("Destination already published")
+        val file = RandomAccessFile(stagingFile(handle, "part"), "rw")
+        return StagingHandle(metadata, file).also { staging[handle] = it }
+    }
+
+    private fun closeStaging(handle: String, sync: Boolean = true) {
+        val target = staging.remove(handle) ?: return
+        try { if (sync) target.file.fd.sync() } finally { target.file.close() }
+    }
+
     private fun saveStaging(handle: String, metadata: JSONObject) {
         val target = stagingFile(handle, "json")
         val temporary = stagingFile(handle, "new")
-        FileOutputStream(temporary).use { output -> output.write(metadata.toString().toByteArray(Charsets.UTF_8)); output.fd.sync() }
+        FileOutputStream(temporary).use { output -> output.write(metadata.toString().toByteArray(Charsets.UTF_8)) }
         if (!temporary.renameTo(target)) throw IllegalStateException("Could not save checkpoint metadata")
     }
 
@@ -386,6 +407,7 @@ class LanternStoragePlugin : Plugin() {
         stagingRoot().listFiles()?.filter { it.extension == "json" }?.forEach { file ->
             val expired = runCatching { JSONObject(file.readText()).getLong("expiresAt") <= now }.getOrDefault(true)
             if (expired) {
+                closeStaging(file.nameWithoutExtension, sync = false)
                 stagingFile(file.nameWithoutExtension, "part").delete()
                 file.delete()
             }
@@ -413,10 +435,15 @@ class LanternStoragePlugin : Plugin() {
         io.execute {
             try {
                 val handle = UUID.randomUUID().toString()
-                val metadata = JSONObject().put("path", path).put("size", size).put("mime", mime)
+                val metadata = JSONObject().put("path", path).put("size", size).put("mime", mime).put("checkpointOffset", 0L)
                     .put("expiresAt", System.currentTimeMillis() + 20 * 60 * 1000L)
-                RandomAccessFile(stagingFile(handle, "part"), "rw").use { it.fd.sync() }
-                saveStaging(handle, metadata)
+                val target = StagingHandle(metadata, RandomAccessFile(stagingFile(handle, "part"), "rw"))
+                staging[handle] = target
+                try { saveStaging(handle, metadata) } catch (error: Exception) {
+                    closeStaging(handle, sync = false)
+                    stagingFile(handle, "part").delete()
+                    throw error
+                }
                 call.resolve(JSObject().put("handle", handle).put("path", path))
             } catch (error: Exception) { call.reject("Could not prepare staging destination", error) }
         }
@@ -429,13 +456,13 @@ class LanternStoragePlugin : Plugin() {
         val encoded = call.getString("data") ?: return call.reject("Missing destination chunk")
         io.execute {
             try {
-                val metadata = stagingMetadata(handle)
+                val target = openStaging(handle)
+                if (encoded.length > ((MAX_CHUNK_BYTES + 2) / 3) * 4) throw IllegalArgumentException("Destination chunk exceeds limit")
                 val bytes = Base64.decode(encoded, Base64.NO_WRAP)
-                if (bytes.isEmpty() || bytes.size > MAX_CHUNK_BYTES || offset < 0 || offset + bytes.size > metadata.getLong("size")) throw IllegalArgumentException("Invalid destination write range")
-                RandomAccessFile(stagingFile(handle, "part"), "rw").use { file ->
-                    if (file.length() != offset) throw IllegalArgumentException("Nonsequential destination write")
-                    file.seek(offset); file.write(bytes); file.fd.sync()
-                }
+                if (bytes.isEmpty() || bytes.size > MAX_CHUNK_BYTES || offset < 0 || offset + bytes.size > target.metadata.getLong("size")) throw IllegalArgumentException("Invalid destination write range")
+                if (target.file.length() != offset) throw IllegalArgumentException("Nonsequential destination write")
+                target.file.seek(offset)
+                target.file.write(bytes)
                 call.resolve()
             } catch (error: Exception) { call.reject("Could not write destination chunk", error) }
         }
@@ -446,9 +473,14 @@ class LanternStoragePlugin : Plugin() {
         val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
         io.execute {
             try {
-                val metadata = stagingMetadata(handle).put("expiresAt", System.currentTimeMillis() + 20 * 60 * 1000L)
+                val target = openStaging(handle)
+                val offset = target.file.length()
+                val metadata = JSONObject(target.metadata.toString()).put("checkpointOffset", offset)
+                    .put("expiresAt", System.currentTimeMillis() + 20 * 60 * 1000L)
+                if (call.getBoolean("close") == true) closeStaging(handle)
                 saveStaging(handle, metadata)
-                call.resolve(JSObject().put("offset", stagingFile(handle, "part").length().toString()))
+                target.metadata.put("checkpointOffset", offset).put("expiresAt", metadata.getLong("expiresAt"))
+                call.resolve(JSObject().put("offset", offset.toString()))
             } catch (error: Exception) { call.reject("Could not checkpoint destination", error) }
         }
     }
@@ -461,9 +493,11 @@ class LanternStoragePlugin : Plugin() {
         if (offset < 0 || length < 1 || length > MAX_CHUNK_BYTES) return call.reject("Invalid destination read")
         io.execute {
             try {
-                stagingMetadata(handle)
+                val target = openStaging(handle)
+                if (offset + length > target.file.length()) throw IllegalArgumentException("Read exceeds written prefix")
                 val bytes = ByteArray(length)
-                RandomAccessFile(stagingFile(handle, "part"), "r").use { file -> file.seek(offset); file.readFully(bytes) }
+                target.file.seek(offset)
+                target.file.readFully(bytes)
                 call.resolve(JSObject().put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)))
             } catch (error: Exception) { call.reject("Could not read checkpoint prefix", error) }
         }
@@ -475,11 +509,15 @@ class LanternStoragePlugin : Plugin() {
         val offset = call.getString("offset")?.toLongOrNull() ?: return call.reject("Invalid destination offset")
         io.execute {
             try {
-                val metadata = stagingMetadata(handle)
-                RandomAccessFile(stagingFile(handle, "part"), "rw").use { file ->
-                    if (offset < 0 || offset > file.length() || offset > metadata.getLong("size")) throw IllegalArgumentException("Invalid checkpoint offset")
-                    file.setLength(offset); file.fd.sync()
-                }
+                val target = openStaging(handle)
+                val metadata = target.metadata
+                val checkpointOffset = metadata.optLong("checkpointOffset", target.file.length())
+                if (offset < 0 || offset > target.file.length() || offset > checkpointOffset || offset > metadata.getLong("size")) throw IllegalArgumentException("Invalid checkpoint offset")
+                target.file.setLength(offset)
+                target.file.seek(offset)
+                val updated = JSONObject(metadata.toString()).put("checkpointOffset", offset)
+                saveStaging(handle, updated)
+                metadata.put("checkpointOffset", offset)
                 call.resolve(JSObject().put("handle", handle).put("path", metadata.getString("path")))
             } catch (error: Exception) { call.reject("Could not reopen checkpoint", error) }
         }
@@ -515,12 +553,15 @@ class LanternStoragePlugin : Plugin() {
             var pending: DestinationHandle? = null
             try {
                 val metadata = stagingMetadata(handle)
+                closeStaging(handle)
                 val staged = stagingFile(handle, "part")
                 if (size != metadata.getLong("size") || staged.length() != size || staged.inputStream().use { hashInput(it) } != expectedHash) throw SecurityException("SHA-256 verification failed")
                 val target = createPending(metadata.getString("path"), size, metadata.getString("mime"))
                 pending = target
                 staged.inputStream().use { input -> input.copyTo(target.output, 65536) }
-                target.output.flush(); target.output.close(); target.closed = true
+                target.output.flush()
+                if (target.output is FileOutputStream) target.output.fd.sync()
+                target.output.close(); target.closed = true
                 if (target.uri != null) {
                     val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                     if (context.contentResolver.update(target.uri, values, null, null) != 1) throw IllegalStateException("Could not publish verified file")
@@ -547,6 +588,7 @@ class LanternStoragePlugin : Plugin() {
         val handle = call.getString("handle") ?: return call.reject("Missing destination handle")
         io.execute {
             try {
+                closeStaging(handle, sync = false)
                 for (extension in listOf("part", "json", "new")) {
                     val file = stagingFile(handle, extension)
                     if (file.exists() && !file.delete()) throw IllegalStateException("Could not delete staging file")
