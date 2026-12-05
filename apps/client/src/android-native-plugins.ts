@@ -26,3 +26,9 @@ export interface AndroidNativeUiPlugin {
 
 export const LanternShare = registerPlugin<AndroidSharePlugin>('LanternShare');
 export const LanternNativeUi = registerPlugin<AndroidNativeUiPlugin>('LanternNativeUi');
+
+export interface AndroidDiscoveryPlugin {
+  scan(options: { timeoutMs: number }): Promise<{ urls: string[] }>;
+  cancel(): Promise<void>;
+}
+export const LanternDiscovery = registerPlugin<AndroidDiscoveryPlugin>('LanternDiscovery');

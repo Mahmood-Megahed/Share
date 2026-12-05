@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(LanternDiscoveryPlugin.class);
         registerPlugin(LanternStoragePlugin.class);
         registerPlugin(LanternTransferServicePlugin.class);
         registerPlugin(LanternSharePlugin.class);

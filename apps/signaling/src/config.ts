@@ -6,7 +6,8 @@ const integer = (fallback: number, min: number, max: number) =>
 
 const EnvironmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  HOST: z.string().min(1).default('127.0.0.1'),
+  HOST: z.string().min(1).default('0.0.0.0'),
+  DISABLE_MDNS: z.enum(['true', 'false']).default('false'),
   PORT: integer(8787, 0, 65535),
   PUBLIC_WS_URL: z.string().url().default('ws://localhost:8787/ws'),
   ALLOWED_ORIGINS: z.string().default('http://localhost:5173,http://127.0.0.1:5173,https://localhost,http://localhost'),
@@ -27,6 +28,7 @@ const EnvironmentSchema = z.object({
 
 export interface Config {
   nodeEnv: 'development' | 'test' | 'production';
+  disableMdns: boolean;
   host: string;
   port: number;
   publicWsUrl: string;
@@ -65,13 +67,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const trustedProxies = list(parsed.TRUSTED_PROXIES);
   for (const cidr of trustedProxies) ipaddr.parseCIDR(cidr);
   if (parsed.NODE_ENV === 'production') {
-    if (endpoint.protocol !== 'wss:') throw new Error('Production requires PUBLIC_WS_URL=wss://.../ws');
-    if ([...allowedOrigins].some((origin) => !origin.startsWith('https://'))) {
+    const local = (url: URL): boolean => url.hostname === 'localhost' || ipaddr.isValid(url.hostname) && ['private', 'loopback', 'linkLocal'].includes(ipaddr.parse(url.hostname).range());
+    if (endpoint.protocol !== 'wss:' && !local(endpoint)) throw new Error('Production public endpoints require WSS');
+    if ([...allowedOrigins].some((origin) => !origin.startsWith('https://') && !local(new URL(origin)))) {
       throw new Error('Production requires HTTPS origins');
     }
   }
   return {
-    nodeEnv: parsed.NODE_ENV, host: parsed.HOST, port: parsed.PORT,
+    nodeEnv: parsed.NODE_ENV, host: parsed.HOST, port: parsed.PORT, disableMdns: parsed.DISABLE_MDNS === 'true',
     publicWsUrl: endpoint.toString(), allowedOrigins, trustedProxies,
     allowMissingOrigin: parsed.ALLOW_MISSING_ORIGIN === 'true',
     discoveryMode: parsed.DISCOVERY_MODE, ipv4Prefix: parsed.DISCOVERY_IPV4_PREFIX,

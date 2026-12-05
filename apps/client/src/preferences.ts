@@ -43,13 +43,13 @@ export const words = {
     approvePair: 'Allow this device to pair?', pairRequester: 'A device wants to pair with this device.', approve: 'Approve', reject: 'Reject',
     scanningQr: 'Scan a pairing QR code', cameraUnavailable: 'Camera scanning is unavailable in this browser.', stopScan: 'Stop camera',
     settings: 'Settings & privacy', visibility: 'Discovery visibility', everyone: 'Everyone on this Wi-Fi', trustedOnly: 'Trusted Devices Only',
-    serverUrl: 'Signaling server URL', serverUrlHint: 'Use a trusted WSS address reachable from this device.', saveServerUrl: 'Save server URL', serverUrlSaved: 'Server URL saved. Reconnecting…', invalidServerUrl: 'Enter a valid ws(s) URL ending in /ws.',
+    serverUrl: 'Signaling server URL', serverUrlHint: 'Optional override. Use ws:// for a local IP or wss:// for cloud. Leave empty for automatic discovery.', saveServerUrl: 'Save server URL', serverUrlSaved: 'Server URL saved. Reconnecting…', invalidServerUrl: 'Enter a valid ws(s) URL ending in /ws.',
     trustedDevices: 'Trusted devices', noTrustedDevices: 'No trusted devices yet. Paired devices are remembered here.',
     revoke: 'Remove trust', trust: 'Remember device', recentTransfers: 'Recent transfers', clearHistory: 'Clear history',
     sent: 'Sent', received: 'Received', transferStatus: 'Status', timestamp: 'Time', totalSize: 'Total size', primaryName: 'Name',
     verifiedBadge: 'SHA-256 verified', statusComplete: 'Completed', statusCancelled: 'Cancelled', statusFailed: 'Failed', statusDeclined: 'Declined', statusInterrupted: 'Interrupted',
     noHistory: 'Completed and interrupted transfers will appear here.', openFile: 'Open file', showInFolder: 'Show in folder',
-    folderCount: 'folders', transferCount: 'files'
+    connectionMode: 'Connection mode', modeAuto: 'Automatic (default)', modeLan: 'LAN only', modeCloud: 'Cloud', connectionModeHint: 'Automatic checks your local network first on Android, then uses cloud signaling. Files transfer directly between devices.', scanningLan: 'Finding a local Lantern server…', rescanLan: 'Rescan LAN', lanLocal: 'LAN Local', cloudSignaling: 'Cloud Signaling', noServerFound: 'No local server found and no cloud fallback is available.', cloudUnavailable: 'Cloud mode needs a WSS server URL.', folderCount: 'folders', transferCount: 'files'
   },
   ar: {
     nearby: 'قريب منك، في لحظة.', intro: 'مسافة أقل. سرعة أكبر.', description: 'أرسل ملفاتك بأي حجم مباشرة إلى أجهزتك القريبة. بلا حسابات. بلا سحابة. لك وحدك.',
@@ -78,12 +78,12 @@ export const words = {
     approvePair: 'السماح بربط هذا الجهاز؟', pairRequester: 'يريد جهاز ربط نفسه بهذا الجهاز.', approve: 'موافقة', reject: 'رفض',
     scanningQr: 'امسح رمز QR للربط', cameraUnavailable: 'مسح الرموز بالكاميرا غير متاح في هذا المتصفح.', stopScan: 'إيقاف الكاميرا',
     settings: 'الإعدادات والخصوصية', visibility: 'إمكانية الظهور', everyone: 'الكل على نفس الشبكة', trustedOnly: 'الأجهزة الموثوقة فقط',
-    serverUrl: 'عنوان خادم الإشارة', serverUrlHint: 'استخدم عنوان WSS موثوقاً يمكن لهذا الجهاز الوصول إليه.', saveServerUrl: 'حفظ عنوان الخادم', serverUrlSaved: 'تم حفظ العنوان. جارٍ إعادة الاتصال…', invalidServerUrl: 'أدخل عنوان ws(s) صالحاً ينتهي بـ /ws.',
+    serverUrl: 'عنوان خادم الإشارة', serverUrlHint: 'عنوان اختياري. استخدم ws:// لعنوان محلي أو wss:// للسحابة. اتركه فارغاً للاكتشاف التلقائي.', saveServerUrl: 'حفظ عنوان الخادم', serverUrlSaved: 'تم حفظ العنوان. جارٍ إعادة الاتصال…', invalidServerUrl: 'أدخل عنوان ws(s) صالحاً ينتهي بـ /ws.',
     trustedDevices: 'الأجهزة الموثوقة', noTrustedDevices: 'لا توجد أجهزة موثوقة بعد. ستظهر الأجهزة المرتبطة هنا.',
     revoke: 'إلغاء الثقة', trust: 'تذكّر الجهاز', recentTransfers: 'عمليات النقل الأخيرة', clearHistory: 'مسح السجل',
     sent: 'تم الإرسال', received: 'تم الاستلام', transferStatus: 'الحالة', timestamp: 'الوقت', totalSize: 'الحجم الإجمالي', primaryName: 'الاسم',
     verifiedBadge: 'تم التحقق بـ SHA-256', statusComplete: 'اكتمل', statusCancelled: 'أُلغي', statusFailed: 'فشل', statusDeclined: 'مرفوض', statusInterrupted: 'انقطع',
     noHistory: 'ستظهر هنا عمليات النقل المكتملة والمنقطعة.', openFile: 'فتح الملف', showInFolder: 'إظهار في المجلد',
-    folderCount: 'مجلدات', transferCount: 'ملفات'
+    connectionMode: 'وضع الاتصال', modeAuto: 'تلقائي (الافتراضي)', modeLan: 'الشبكة المحلية فقط', modeCloud: 'السحابي', connectionModeHint: 'يبحث الوضع التلقائي في الشبكة المحلية أولاً على أندرويد ثم يستخدم خادم الإشارة السحابي. تُنقل الملفات مباشرة بين الأجهزة.', scanningLan: 'جارٍ البحث عن خادم Lantern محلي…', rescanLan: 'إعادة فحص الشبكة', lanLocal: 'اتصال محلي', cloudSignaling: 'إشارة سحابية', noServerFound: 'لم يُعثر على خادم محلي ولا يوجد عنوان سحابي بديل.', cloudUnavailable: 'يحتاج الوضع السحابي إلى عنوان خادم WSS.', folderCount: 'مجلدات', transferCount: 'ملفات'
   }
 } as const;

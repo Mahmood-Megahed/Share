@@ -141,17 +141,25 @@ function PairRequestSheet({ request, runtime, t, now }: { request: NonNullable<C
 }
 
 function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; runtime: ClientModel; t: Text; onClose: () => void }) {
-  const [serverUrl, setServerUrl] = useState(state.serverUrl);
+  const [serverUrl, setServerUrl] = useState(state.serverOverride ?? '');
+  const transferBusy = !!state.active && !['complete', 'declined', 'cancelled', 'interrupted', 'partial-failure', 'failed'].includes(state.active.state);
   const [serverUrlStatus, setServerUrlStatus] = useState('');
   return <Sheet title={t.settings} onClose={onClose}>
+    <label className='input-label' htmlFor='connection-mode'>{t.connectionMode}</label>
+    <select id='connection-mode' className='name-input' value={state.connectionMode ?? 'auto'} disabled={transferBusy} onChange={(event) => runtime.setConnectionMode?.(event.target.value as 'auto' | 'lan' | 'cloud')}>
+      <option value='auto'>{t.modeAuto}</option><option value='lan'>{t.modeLan}</option><option value='cloud'>{t.modeCloud}</option>
+    </select>
+    <p className='muted settings-empty'>{t.connectionModeHint}</p>
+    {state.connectionMode !== 'cloud' && <button className='secondary-button' disabled={transferBusy || state.discovering} onClick={() => runtime.rescanLan?.()}>{state.discovering ? t.scanningLan : t.rescanLan}</button>}
+    {state.status === 'online' && state.connectionRoute && <p className='pair-notice' role='status'>{state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling}</p>}
     <h2 className='settings-subtitle'>{t.serverUrl}</h2>
     <p className='muted settings-empty'>{t.serverUrlHint}</p>
     <label className='input-label' htmlFor='server-url'>{t.serverUrl}</label>
     <input id='server-url' className='name-input' type='url' dir='ltr' autoCapitalize='none' spellCheck={false} value={serverUrl} onChange={(event) => setServerUrl(event.target.value)} />
-    <button className='secondary-button' onClick={() => {
+    <button className='secondary-button' disabled={transferBusy} onClick={() => {
       const saved = runtime.setServerUrl(serverUrl);
       setServerUrlStatus(saved ? t.serverUrlSaved : t.invalidServerUrl);
-      if (saved) setServerUrl(runtime.getSnapshot().serverUrl);
+      if (saved) setServerUrl(runtime.getSnapshot().serverOverride ?? '');
     }}>{t.saveServerUrl}</button>
     {serverUrlStatus && <p className='pair-notice' role='status'>{serverUrlStatus}</p>}
     <h2 className='settings-subtitle'>{t.visibility}</h2>
@@ -265,7 +273,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     <header className='site-header'><a className='wordmark' href='/' aria-label='Lantern'><span className='logo-mark'><Radio size={23} /></span>lantern<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
     <main>
       <AnimatePresence>{(state.problem || localError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
-      <section className='hero'><span className='network-pill'><span className={state.status === 'online' ? 'live-dot' : 'status-dot'} />{state.status === 'online' ? t.scanning : t[state.status]}</span><h1>{t.nearby}</h1><p className='hero-intro'>{t.intro}</p><p className='hero-description'>{t.description}</p>
+      <section className='hero'><span className='network-pill'><span className={state.status === 'online' ? 'live-dot' : 'status-dot'} />{state.discovering ? t.scanningLan : state.status === 'online' && state.connectionRoute ? state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling : t[state.status]}</span><h1>{t.nearby}</h1><p className='hero-intro'>{t.intro}</p><p className='hero-description'>{t.description}</p>
         <div className='radar' aria-hidden='true'><i /><i /><i /><div className='radar-orbit orbit-one'><Smartphone size={19} /></div><div className='radar-orbit orbit-two'><Laptop size={21} /></div><div className='radar-center'><Radio size={43} strokeWidth={1.2} /></div><span className='radar-spark' /></div>
         <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()} disabled={busy}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()} disabled={busy}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'><button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
         <input ref={files} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.browse} data-testid='files-input' onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} /><input ref={folders} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.folders} onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} />

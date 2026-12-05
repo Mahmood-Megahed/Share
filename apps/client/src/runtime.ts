@@ -2,7 +2,8 @@ import { SignalingClient, validateEndpoint, type ConnectionStatus, type Device, 
 import { connectTransferPeer, type IncomingTransfer, type Manifest, type ProgressSnapshot, type SourceTree, type TransferState } from '@lantern/transfer-core';
 import { createStorageAdapter } from './platform';
 import { createTransferService, type AndroidTransferServiceAdapter } from './android-transfer-service';
-import { readServerUrl, saveServerUrl } from './server-url';
+import { cloudServerUrl, connectionRoute, defaultServerUrl, nativeAndroid, readConnectionMode, readServerOverride, saveServerUrl, type ConnectionMode, type ConnectionRoute } from './server-url';
+import { discoverLan } from './discovery';
 import { readPreference, savePreference, type words } from './preferences';
 
 export type ProblemKey = keyof typeof words.en;
@@ -13,7 +14,7 @@ export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
 export interface TransferHistoryEntry extends TransferSummary { id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
 export interface ClientSnapshot {
-  devices: readonly Device[]; status: ConnectionStatus; profile: DeviceProfile; serverUrl: string; active: TransferView | null; incoming: IncomingView | null; problem: ProblemKey | null;
+  devices: readonly Device[]; status: ConnectionStatus; profile: DeviceProfile; serverUrl: string; connectionMode?: ConnectionMode; connectionRoute?: ConnectionRoute | null; serverOverride?: string; discovering?: boolean; active: TransferView | null; incoming: IncomingView | null; problem: ProblemKey | null;
   pairTicket: { code: string; expiresAt: number; qrPayload: string } | null;
   pairRequest: { requestId: string; from: Device; expiresAt: number } | null;
   pairPending: { requestId: string; expiresAt: number } | null;
@@ -24,6 +25,7 @@ export interface ClientModel {
   subscribe(listener: () => void): () => void; getSnapshot(): ClientSnapshot; start(): void; stop(): void;
   send(tree: SourceTree, peer: Device): Promise<void>; accept(): Promise<void>; decline(): void; cancel(): void; rename(name: string): void; dismiss(): void;
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
+  setConnectionMode?(value: ConnectionMode): void; rescanLan?(): void;
   setVisibility(value: 'network' | 'trusted'): void; setServerUrl(value: string): boolean; forgetTrusted(token: string): void; clearHistory(): void;
 }
 export interface PlatformAdapter {
@@ -66,13 +68,14 @@ export function historyEntryFromTransfer(transfer: TransferView, timestamp = Dat
 }
 export class ClientRuntime implements ClientModel {
   private snapshot: ClientSnapshot = {
-    devices: [], status: 'stopped', profile: profile(), serverUrl: readServerUrl(), active: null, incoming: null, problem: null,
+    devices: [], status: 'stopped', profile: profile(), serverUrl: '', connectionMode: readConnectionMode(), connectionRoute: null, serverOverride: readServerOverride(), discovering: false, active: null, incoming: null, problem: null,
     pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null,
     visibility: readPreference('visibility') === 'trusted' ? 'trusted' : 'network', trustedPeers: readTrustedPeers(), history: readHistory()
   };
   private listeners = new Set<() => void>();
   private client: SignalingClient | undefined;
   private endpoint: string | undefined;
+  private selection: AbortController | undefined;
   private unsubscribers: Array<() => void> = [];
   private controller: AbortController | undefined;
   private peer: Awaited<ReturnType<typeof connectTransferPeer>> | undefined;
@@ -103,43 +106,57 @@ export class ClientRuntime implements ClientModel {
   private busy(): boolean { return !!this.snapshot.active && !terminal.has(this.snapshot.active.state as HistoryStatus); }
 
   start(): void {
-    if (this.client) return;
+    if (this.client || this.selection) return;
     if (!window.isSecureContext || typeof RTCPeerConnection === 'undefined') { this.patch({ problem: 'insecure' }); return; }
+    const selection = new AbortController(); this.selection = selection;
+    this.patch({ status: 'connecting', problem: null });
+    void this.selectEndpoint(selection.signal).then((endpoint) => {
+      if (selection.signal.aborted || this.selection !== selection) return;
+      this.selection = undefined; this.patch({ discovering: false });
+      if (!endpoint) { this.patch({ status: 'stopped', problem: this.snapshot.connectionMode === 'cloud' ? 'cloudUnavailable' : 'noServerFound' }); return; }
+      this.connectSignaling(endpoint);
+    }).catch(() => { if (this.selection === selection && !selection.signal.aborted) { this.selection = undefined; this.patch({ status: 'stopped', discovering: false, problem: 'connectionFailed' }); } });
+  }
+  private async selectEndpoint(signal: AbortSignal): Promise<string> {
+    const { connectionMode: mode, serverOverride: override } = this.snapshot;
+    if (override) {
+      if (mode === 'cloud' && (!override.startsWith('wss://') || connectionRoute(override) !== 'cloud')) return '';
+      if (mode === 'lan' && connectionRoute(override) !== 'lan') return '';
+      return override;
+    }
+    if (mode === 'cloud') return cloudServerUrl();
+    if (nativeAndroid()) {
+      this.patch({ discovering: true }); const lan = await discoverLan(signal);
+      if (signal.aborted) return ''; if (lan) return lan;
+      return mode === 'auto' ? cloudServerUrl() : '';
+    }
+    const endpoint = defaultServerUrl('web'); return mode === 'lan' && connectionRoute(endpoint) !== 'lan' ? '' : endpoint;
+  }
+  private connectSignaling(endpoint: string): void {
     try {
-      const endpoint = this.snapshot.serverUrl;
-      this.endpoint = endpoint;
-      const client = new SignalingClient({
-        endpoint, device: this.snapshot.profile, socketFactory: (url) => new WebSocket(url),
-        visibility: this.snapshot.visibility
-      });
+      this.endpoint = endpoint; this.patch({ serverUrl: endpoint, connectionRoute: connectionRoute(endpoint) });
+      const client = new SignalingClient({ endpoint, device: this.snapshot.profile, socketFactory: (url) => new WebSocket(url), visibility: this.snapshot.visibility });
       this.client = client;
-      this.unsubscribers = [
-        client.onDevices((devices) => this.patch({ devices })),
-        client.onStatus((status) => this.patch({ status })),
-        client.onError(() => this.patch({ problem: 'connectionFailed' })),
-        client.subscribe((message) => this.message(message))
-      ];
-      void client.start().catch(() => this.patch({ problem: 'connectionFailed' }));
-    } catch { this.patch({ problem: 'connectionFailed' }); }
+      this.unsubscribers = [client.onDevices((devices) => this.patch({ devices})), client.onStatus((status) => this.patch({ status, ...(status === 'online' ? { problem: null } : {}) })), client.onError(() => this.patch({ problem: 'connectionFailed' })), client.subscribe((message) => this.message(message))];
+      void client.start().catch(() => { if (this.client === client) this.patch({ problem: 'connectionFailed' }); });
+    } catch { this.patch({ status: 'stopped', connectionRoute: null, problem: 'connectionFailed' }); }
   }
   stop(): void {
-    this.release();
-    for (const unsubscribe of this.unsubscribers) unsubscribe();
-    this.unsubscribers = [];
-    this.client?.stop();
-    this.client = undefined;
+    this.selection?.abort(); this.selection = undefined; this.release();
+    for (const unsubscribe of this.unsubscribers) unsubscribe(); this.unsubscribers = [];
+    this.client?.stop(); this.client = undefined; this.endpoint = undefined;
+    this.patch({ status: 'stopped', devices: [], discovering: false, connectionRoute: null, serverUrl: '', pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null });
   }
   setServerUrl(value: string): boolean {
-    if (this.busy()) return false;
-    try {
-      const serverUrl = saveServerUrl(value);
-      if (serverUrl === this.snapshot.serverUrl) return true;
-      this.stop();
-      this.patch({ serverUrl });
-      this.start();
-      return true;
-    } catch { return false; }
+    if (this.busy()) { this.patch({ problem: 'busy' }); return false; }
+    try { const serverOverride = saveServerUrl(value); this.stop(); this.patch({ serverOverride, problem: null }); this.start(); return true; } catch { return false; }
   }
+  setConnectionMode(connectionMode: ConnectionMode): void {
+    if (!['auto', 'lan', 'cloud'].includes(connectionMode)) return;
+    if (this.busy()) { this.patch({ problem: 'busy' }); return; }
+    this.stop(); savePreference('connectionMode', connectionMode); this.patch({ connectionMode, problem: null }); this.start();
+  }
+  rescanLan(): void { if (this.busy()) { this.patch({ problem: 'busy' }); return; } this.stop(); this.start(); }
   rename(value: string): void {
     const name = value.trim();
     if (!name || name.length > 48 || Array.from(name).some((c) => { const n = c.charCodeAt(0); return n < 32 || n === 127 || n >= 0x202a && n <= 0x202e || n >= 0x2066 && n <= 0x2069; })) return;

@@ -31,6 +31,8 @@ jobs:
         run: npm ci
 
       - name: Build workspace
+        env:
+          VITE_DEFAULT_CLOUD_WS_URL: ${{ vars.LANTERN_CLOUD_WS_URL }}
         run: npm run build
 
       - name: Sync Android
