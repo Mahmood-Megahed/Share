@@ -32,6 +32,7 @@ export class AndroidTransferServiceAdapter {
       transferred: snapshot.bytesTransferred.toString(),
       total: snapshot.totalBytes.toString(),
       speedBytesPerSec: snapshot.speedBytesPerSec,
+      ...(snapshot.currentFileName ? { name: snapshot.currentFileName } : {}),
     });
   }
 

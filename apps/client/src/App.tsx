@@ -1,8 +1,10 @@
+import { copyText, safeHttpLink, openReceivedLink } from './text-ux';
+export { safeHttpLink } from './text-ux';
 import { desktopBridge } from './desktop-bridge';
 import { preflightNativeStorage } from './storage-preflight';
 import { InsufficientStorageError } from './transfer-presentation';
 import { watchDesktopLaunchFiles } from './desktop-sources';
-import { DesktopLifecycle, DesktopSavedFile, DesktopSettings, DesktopDiagnostics, AutoAcceptedNotice } from './desktop-ui';
+import { DesktopLifecycle, DesktopSavedFile, DesktopSettings, DesktopDiagnostics, AutoAcceptedNotice, ClipboardNotice } from './desktop-ui';
 import { TrustedDeviceSettings } from './trusted-device-settings';
 import { APP_VERSION, UpdateSettings } from './updates';
 import { createGuestDrop, type DropSession } from './guest-drop';
@@ -132,28 +134,13 @@ function QrDisplay({ payload, label }: { payload: string; label: string }) {
   return svg ? <div className='qr-frame' role='img' aria-label={label} dangerouslySetInnerHTML={{ __html: svg }} /> : <div className='qr-frame qr-placeholder' aria-label={label}><LoaderCircle className='spin' /></div>;
 }
 
-export function safeHttpLink(text: string): string | undefined {
-  const value = text.trim();
-  if (!/^https?:\/\//iu.test(value) || Array.from(value).some((character) => {
-    const code = character.codePointAt(0) ?? 0;
-    return code <= 0x20 || code === 0x7f;
-  })) return undefined;
-  try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : undefined; } catch { return undefined; }
-}
-async function copyText(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) { try { await navigator.clipboard.writeText(text); return; } catch { /* Older browsers can copy through a selection. */ } }
-  const input = document.createElement('textarea'); input.value = text; input.className = 'copy-buffer';
-  const parent = document.querySelector('dialog[open]') ?? document.body;
-  parent.append(input); input.select();
-  try { if (!document.execCommand('copy')) throw new Error('Copy unavailable'); } finally { input.remove(); }
-}
 function CopyButton({ value, t }: { value: string; t: Text }) {
   const [status, setStatus] = useState('');
   return <><button className='quiet-button' onClick={() => { void copyText(value).then(() => setStatus(t.copied)).catch(() => setStatus(t.copyFailed)); }}>{t.copy}</button><span className='copy-status' role='status'>{status}</span></>;
 }
 export function TextCard({ text, t }: { text: string; t: Text }) {
   const link = safeHttpLink(text);
-  return <div className='text-drop-card'><p dir='auto'>{text}</p><div className='history-actions'><CopyButton value={text} t={t} />{link && <a className='quiet-button text-link' href={link} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer'>{t.openLink}</a>}</div>{link && <a className='link-preview bidi-isolate' href={link} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer' dir='ltr'>{link}</a>}<small className='muted'>{t.textSession}</small></div>;
+  return <div className='text-drop-card'><p dir='auto'>{text}</p><div className='history-actions'><CopyButton value={text} t={t} />{link && <a className='quiet-button text-link' href={link} onClick={(event) => { event.preventDefault(); void openReceivedLink(link).catch(() => undefined); }} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer'>{t.openLink}</a>}</div>{link && <a className='link-preview bidi-isolate' href={link} onClick={(event) => { event.preventDefault(); void openReceivedLink(link).catch(() => undefined); }} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer' dir='ltr'>{link}</a>}<small className='muted'>{t.textSession}</small></div>;
 }
 function PhoneJoinSheet({ urls, t, onClose }: { urls: readonly string[]; t: Text; onClose: () => void }) {
   const [selected, setSelected] = useState(urls[0] ?? '');
@@ -291,6 +278,7 @@ function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; 
     {serverUrlStatus && <p className='pair-notice' role='status'>{serverUrlStatus}</p>}
     <h2 className='settings-subtitle'>{t.visibility}</h2>
     <label className='visibility-toggle'><span><strong>{t.visibility}</strong><small>{state.visibility === 'trusted' ? t.trustedOnly : t.everyone}</small></span><input type='checkbox' role='switch' aria-label={t.trustedOnly} checked={state.visibility === 'trusted'} onChange={(event) => runtime.setVisibility(event.target.checked ? 'trusted' : 'network')} /></label>
+    <label className='visibility-toggle'><span><strong>Auto-copy text from Trusted Devices / نسخ النصوص تلقائيًا من الأجهزة الموثوقة</strong><small>{t.autoAcceptHint}</small></span><input type='checkbox' role='switch' aria-label='Auto-copy text from Trusted Devices / نسخ النصوص تلقائيًا من الأجهزة الموثوقة' checked={state.autoCopyTrustedText ?? false} onChange={(event) => runtime.setAutoCopyTrustedText?.(event.target.checked)} /></label>
     <h2 className='settings-subtitle'>{t.autoAcceptTrusted}</h2>
     <label className='visibility-toggle'><span><strong>{t.autoAcceptTrusted}</strong><small>{t.autoAcceptHint}</small></span><input type='checkbox' role='switch' aria-label={t.autoAcceptTrusted} checked={state.autoAcceptTrusted ?? false} onChange={(event) => runtime.setAutoAcceptTrusted?.(event.target.checked)} /></label>
     <DiagnosticsCard state={state} runtime={runtime} language={language} copy={copyText} />
@@ -538,7 +526,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   }}>{language === 'ar' ? `إرسال إلى ${selectedPeers.length} أجهزة` : `Send to ${selectedPeers.length} devices`}</button></div>}</>;
   const peerPicker = <select className='name-input' title='Ctrl / ⌘ + Enter' aria-label={t.choose} value={selectedPeer} onChange={(event) => setSelectedPeer(event.target.value)}><option value=''>{t.choose}</option>{state.devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select>;
   const incoming = state.incoming;
-  return <><DesktopLifecycle state={state} /><AutoAcceptedNotice state={state} language={language} /><MotionConfig reducedMotion='user'><div className='app-shell'>
+  return <><DesktopLifecycle state={state} /><AutoAcceptedNotice state={state} language={language} /><ClipboardNotice state={state} language={language} /><MotionConfig reducedMotion='user'><div className='app-shell'>
     <header className='site-header'><a className='wordmark' href='/' aria-label='LanShare'><span className='logo-mark'><Radio size={23} /></span>LanShare<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
     <main>
       <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>

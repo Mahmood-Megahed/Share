@@ -56,6 +56,7 @@ function nativeBridge(pending: SharedFileBatch[] = []) {
     addListener: vi.fn(async (_event, callback) => { onShare = callback; return listener; }),
   };
   const ui: AndroidNativeUiPlugin = {
+    copyText: vi.fn(async () => {}), openLink: vi.fn(async () => {}),
     setBackHandlerEnabled: vi.fn(async () => {}), haptic: vi.fn(async () => {}),
     addListener: vi.fn(async (_event, callback) => { onBack = callback; return listener; }),
   };

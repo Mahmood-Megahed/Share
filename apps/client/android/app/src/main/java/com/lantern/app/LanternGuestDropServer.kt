@@ -102,6 +102,7 @@ class LanternGuestDropServer(
                 return
             }
             var transferLocks: LanternTransferLocks? = null
+            var progress: LanternHttpProgress? = null
             try {
                 val ranges = request.toString().split("\r\n").drop(1).filter { it.substringBefore(':').equals("Range", ignoreCase = true) }
                 val range = ranges.singleOrNull()?.substringAfter(':')?.trim()
@@ -112,6 +113,7 @@ class LanternGuestDropServer(
                     return
                 }
                 transferLocks = LanternTransferLocks(context)
+                progress = LanternHttpProgress(context, filename, size, { close() })
                 val source = resolver.openInputStream(uri) ?: return
                 streams.add(source)
                 try {
@@ -141,6 +143,7 @@ class LanternGuestDropServer(
                             digest.update(buffer, 0, count)
                             output.write(buffer, 0, count)
                             remaining -= count
+                            progress?.update(size - remaining)
                         }
                         if (remaining == 0L && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
                             output.flush()
@@ -149,7 +152,7 @@ class LanternGuestDropServer(
                         }
                     }
                 } finally { streams.remove(source) }
-            } finally { try { transferLocks?.close() } finally { downloading.set(false) } }
+            } finally { try { progress?.close(); transferLocks?.close() } finally { downloading.set(false) } }
         } finally { connections.remove(socket) }
     }
 

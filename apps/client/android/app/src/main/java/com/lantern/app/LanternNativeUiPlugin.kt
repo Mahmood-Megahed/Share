@@ -1,6 +1,11 @@
 package com.lantern.app
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
@@ -28,6 +33,31 @@ class LanternNativeUiPlugin : Plugin() {
         transferActive = false
         activity.runOnUiThread { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         super.handleOnDestroy()
+    }
+
+    @PluginMethod
+    fun copyText(call: PluginCall) {
+        val text = call.getString("text") ?: return call.reject("Missing text")
+        if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size > 65536) return call.reject("Invalid text")
+        activity.runOnUiThread {
+            try {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("LanShare", text))
+                call.resolve()
+            } catch (error: Exception) { call.reject("Could not copy text", error) }
+        }
+    }
+
+    @PluginMethod
+    fun openLink(call: PluginCall) {
+        val value = call.getString("url") ?: return call.reject("Missing URL")
+        val url = runCatching { java.net.URI(value) }.getOrNull()
+        if (url == null || url.scheme !in setOf("http", "https") || url.host.isNullOrBlank() || url.rawUserInfo != null ||
+            value.any { Character.isISOControl(it) || Character.isWhitespace(it) || Character.getType(it) == Character.FORMAT.toInt() }) return call.reject("Only HTTP(S) links are allowed")
+        activity.runOnUiThread {
+            try { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(value)).addCategory(Intent.CATEGORY_BROWSABLE)); call.resolve() }
+            catch (error: Exception) { call.reject("Could not open link", error) }
+        }
     }
 
     @PluginMethod

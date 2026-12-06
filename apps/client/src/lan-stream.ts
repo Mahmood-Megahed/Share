@@ -68,6 +68,9 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
   if (handle) {
     const operationId = `${sessionId}:${file.fileIndex}:upload`;
     const cancel = () => { void LanternStorage.cancelHttp({ operationId }).catch(() => undefined); };
+    const listener = await LanternStorage.addListener?.('httpProgress', (event) => {
+      if (event.operationId === operationId && /^(0|[1-9][0-9]*)$/u.test(event.bytes) && BigInt(event.bytes) <= BigInt(file.size)) progress(BigInt(event.bytes));
+    });
     signal.addEventListener('abort', cancel, { once: true });
     try {
       signal.throwIfAborted();
@@ -75,7 +78,7 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
       signal.throwIfAborted();
       if (result.size !== file.size || !/^[0-9a-f]{64}$/u.test(result.sha256)) throw new Error('Invalid native upload receipt');
       return result.sha256;
-    } finally { signal.removeEventListener('abort', cancel); }
+    } finally { signal.removeEventListener('abort', cancel); await listener?.remove().catch(() => undefined); }
   }
   const blob = sourcePreview(source);
   if (!blob || blob.size !== Number(file.size)) throw new Error('Direct LAN HTTP requires a File or native URI source');
@@ -148,7 +151,7 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
           client.publishLanStream(peerId, sessionId, transferId, file.fileIndex, sha256, registered.sourceUrl);
         } else if (nativeSourceHandle(tree.sources[file.fileIndex]!) && client.currentDevices.find((peer) => peer.id === peerId)?.os === 'Android') {
           const source = tree.sources[file.fileIndex]!;
-          const single: SourceTree = { manifest: buildManifest([{ ...file, fileIndex: 0 }]), sources: [source], close: async () => {} };
+          const single: SourceTree = { manifest: buildManifest([...tree.manifest.entries.filter((entry) => entry.kind === 'directory' && file.path.startsWith(entry.path + '/')), { ...file, fileIndex: 0 }]), sources: [source], close: async () => {} };
           drop = await createGuestDrop(single, true, false); signal.throwIfAborted();
           if (!drop.sha256 || !/^[0-9a-f]{64}$/u.test(drop.sha256) || !drop.urls[0]) throw new Error('Missing direct-pull SHA-256');
           sha256 = drop.sha256;
@@ -209,6 +212,9 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
       } else if (nativeAndroid()) {
         const operationId = `${offer.sessionId}:${file.fileIndex}:download`;
         const cancel = () => { void LanternStorage.cancelHttp({ operationId }).catch(() => undefined); };
+        const listener = await LanternStorage.addListener?.('httpProgress', (event) => {
+          if (event.operationId === operationId && /^(0|[1-9][0-9]*)$/u.test(event.bytes) && BigInt(event.bytes) <= BigInt(file.size)) tracker?.update({ bytesTransferred: completedBytes + BigInt(event.bytes), currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles });
+        });
         signal.addEventListener('abort', cancel, { once: true });
         try {
           signal.throwIfAborted();
@@ -217,7 +223,7 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
           if (receipt.sha256 !== complete.sha256 || receipt.size !== file.size) throw new Error('Native download verification failed');
           published = { uri: receipt.uri, mime: file.mime };
           downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.uri });
-        } finally { signal.removeEventListener('abort', cancel); }
+        } finally { signal.removeEventListener('abort', cancel); await listener?.remove().catch(() => undefined); }
       } else downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256 });
       client.confirmLanStream(offer.from, offer.sessionId, offer.transferId, file.fileIndex, complete.sha256);
       completedBytes += BigInt(file.size); verifiedFiles++;

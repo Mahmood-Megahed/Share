@@ -1,4 +1,4 @@
-export interface DesktopSettings { downloadsFolder: string; hotkeyEnabled: boolean; hotkeyRegistered: boolean; }
+export interface DesktopSettings { downloadsFolder: string; hotkeyEnabled: boolean; hotkeyRegistered: boolean; sendToAvailable?: boolean; sendToEnabled?: boolean; }
 export interface DesktopLaunchFile { id: string; name: string; size: string; mime: string; }
 export interface DesktopSourceMetadata { sessionId: string; peerId: string; receiverId: string; fileIndex: number; path: string; size: string; }
 export interface DesktopDiagnostics {
@@ -14,6 +14,9 @@ export interface DesktopBridge {
   getSettings(): Promise<DesktopSettings>;
   pickDownloadsFolder(): Promise<DesktopSettings>;
   setHotkeyEnabled(enabled: boolean): Promise<DesktopSettings>;
+  setSendToEnabled(enabled: boolean): Promise<DesktopSettings>;
+  openLink(url: string): Promise<void>;
+  copyText(text: string): Promise<void>;
   getFreeSpaceBytes(): Promise<{ bytes: string }>;
   hasDiskPath(file: File): boolean;
   onLaunchFiles(callback: (files: DesktopLaunchFile[]) => void): () => void;

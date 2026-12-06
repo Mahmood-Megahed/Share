@@ -20,6 +20,8 @@ export interface AndroidSharePlugin {
 }
 
 export interface AndroidNativeUiPlugin {
+  copyText(options: { text: string }): Promise<void>;
+  openLink(options: { url: string }): Promise<void>;
   getDeviceName?(): Promise<{ name: string }>;
   setBackHandlerEnabled(options: { enabled: boolean }): Promise<void>;
   haptic(options?: { kind: 'offer' | 'complete' | 'error' | 'tap' }): Promise<void>;

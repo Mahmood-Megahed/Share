@@ -74,7 +74,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                 val item = entries.getJSONObject(index); if (item.optString("kind") != "file") continue
                 val fileIndex = item.getInt("fileIndex"); val size = item.getString("size").toLong()
                 require(fileIndex >= 0 && fileIndex !in files && size in 0..(1L shl 40))
-                files[fileIndex] = Entry(fileIndex, item.getString("path"), size, File(directory, "file-$fileIndex"))
+                files[fileIndex] = Entry(fileIndex, LanternPaths.relativePath(item.getString("path")), size, File(directory, "file-$fileIndex"))
             }
             require(files.isNotEmpty() && files.size <= 4096)
             val session = Session(id, transferId, sender, receiver, token, directory, files)
@@ -154,6 +154,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
         if (session.accepted?.contains(file.index) != true) { reply(socket, 403, headers = cors); return }
         session.sockets.add(socket)
         var transferLocks: LanternTransferLocks? = null
+        var progress: LanternHttpProgress? = null
         try {
             if (session.stopped.get()) return
             when {
@@ -169,6 +170,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                     val digest = MessageDigest.getInstance("SHA-256"); var remaining = file.size - offset; var lastProgress = 0L
                     try {
                         transferLocks = LanternTransferLocks(context)
+                        progress = LanternHttpProgress(context, file.path, file.size, { socket.close() })
                         if (file.file.length() != offset) { reply(socket, 409, headers = cors + mapOf("Upload-Offset" to file.file.length().toString())); return }
                         if (session.directory.usableSpace < remaining + 16 * 1024 * 1024L) { reply(socket, 507, headers = cors); return }
                         if (offset > 0) file.file.inputStream().use { prefix ->
@@ -181,6 +183,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                                 check(!session.stopped.get()); val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
                                 check(count >= 0) { "Upload ended early" }; if (count == 0) continue
                                 digest.update(buffer, 0, count); output.write(buffer, 0, count); remaining -= count
+                                progress?.update(file.size - remaining)
                                 session.expiresAt = System.currentTimeMillis() + TTL
                                 if (System.currentTimeMillis() - lastProgress >= 250) { lastProgress = System.currentTimeMillis(); notify(session.id, session.transferId, session.sender, file.index, (file.size - remaining).toString(), null) }
                             }
@@ -206,6 +209,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                     val offset = if (range == null) 0L else match?.groupValues?.get(1)?.toLongOrNull()
                     if (offset == null || range != null && offset >= file.size) { reply(socket, 416, headers = cors + mapOf("Content-Range" to "bytes */${file.size}")); return }
                     transferLocks = LanternTransferLocks(context)
+                    progress = LanternHttpProgress(context, file.path, file.size, { socket.close() })
                     val status = if (range == null) "200 OK" else "206 Partial Content"
                     val rangeHeader = if (range == null) "" else "Content-Range: bytes $offset-${file.size - 1}/${file.size}\r\n"
                     val filename = file.path.substringAfterLast('/').filterNot { Character.isISOControl(it) }.take(180).ifBlank { "download" }
@@ -220,13 +224,14 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                         while (remaining > 0) {
                             check(!session.stopped.get()); val count = source.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
                             check(count >= 0); output.write(buffer, 0, count); remaining -= count
+                            progress?.update(file.size - remaining)
                             session.expiresAt = System.currentTimeMillis() + TTL
                         }
                     }; output.flush()
                 }
                 else -> reply(socket, 403, headers = cors)
             }
-        } finally { try { transferLocks?.close() } finally { session.sockets.remove(socket) } }
+        } finally { try { progress?.close(); transferLocks?.close() } finally { session.sockets.remove(socket) } }
     }
     override fun close() {
         if (!stopped.compareAndSet(false, true)) return

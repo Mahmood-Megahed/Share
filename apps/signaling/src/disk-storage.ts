@@ -1,26 +1,17 @@
+import { safeRelativePath } from '@lantern/protocol';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, open, realpath, rename, rm } from 'node:fs/promises';
-import { basename, extname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
+import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { protectDownloadPart, releaseDownloadPart } from './temp-cleanup.js';
 export { cleanupTempFiles, createStagingDirectory, releaseDownloadPart } from './temp-cleanup.js';
 
-function truncateName(value: string, bytes: number): string {
+function truncateName(value: string, bytes: number, units = 180): string {
   let result = '';
-  for (const character of value) { if (Buffer.byteLength(result + character) > bytes) break; result += character; }
+  for (const character of value) { if (Buffer.byteLength(result + character) > bytes || result.length + character.length > units) break; result += character; }
   return result;
 }
-export function safeDownloadName(path: string): string {
-  if (!path || path.length > 4096 || isAbsolute(path) || win32.isAbsolute(path) || /^[A-Za-z]:/u.test(path) || path.includes('\\') || Array.from(path).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) throw new Error('Unsafe download path');
-  const segments = path.split('/');
-  if (segments.some((part) => !part || part === '.' || part === '..' || /^[. ]+$/u.test(part))) throw new Error('Unsafe download path');
-  let name = basename(path).replace(/[<>:"/\\|?*]/gu, '_').replace(/[. ]+$/u, '');
-  if (/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/iu.test(name)) name = `_${name}`;
-  const extension = truncateName(extname(name), 40);
-  const stem = name.slice(0, name.length - extname(name).length);
-  name = truncateName(stem, 200 - Buffer.byteLength(extension)) + extension;
-  return name || 'download';
-}
+export function safeDownloadName(path: string): string { return basename(safeRelativePath(path)); }
 export function isInsideDirectory(directory: string, path: string): boolean {
   const child = relative(resolve(directory), resolve(path));
   return !!child && child !== '..' && !child.startsWith('../') && !child.startsWith('..\\') && !isAbsolute(child);
@@ -35,11 +26,14 @@ export async function publishDownload(part: string, directory: string, path: str
   const name = safeDownloadName(path);
   const root = await realpath(directory);
   if (!isInsideDirectory(root, part) || await realpath(part) !== resolve(part)) throw new Error('Unsafe partial file');
-  const extension = extname(name);
-  const stem = name.slice(0, name.length - extension.length);
+  const parent = dirname(safeRelativePath(path));
+  const directoryPath = parent === '.' ? root : await safeSubdirectory(root, parent);
+  const rawExtension = extname(name);
+  const extension = truncateName(rawExtension, 40);
+  const stem = name.slice(0, name.length - rawExtension.length);
   for (let suffix = 0; suffix < 10000; suffix++) {
     const label = suffix ? ` (${suffix})` : '';
-    const target = join(root, truncateName(stem, 200 - Buffer.byteLength(extension + label)) + label + extension);
+    const target = join(directoryPath, truncateName(stem, 200 - Buffer.byteLength(extension + label)) + label + extension);
     let reservation;
     try { reservation = await open(target, 'wx', 0o600); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue; throw error; }
@@ -48,6 +42,37 @@ export async function publishDownload(part: string, directory: string, path: str
     catch (error) { await rm(target, { force: true }); throw error; }
   }
   throw new Error('Too many filename collisions');
+}
+async function safeSubdirectory(root: string, relativePath: string): Promise<string> {
+  let directory = root;
+  for (const segment of safeRelativePath(relativePath).split('/')) {
+    directory = join(directory, segment);
+    try { await mkdir(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink() || await realpath(directory) !== directory || !isInsideDirectory(root, directory)) throw new Error('Unsafe download directory');
+  }
+  return directory;
+}
+export class DownloadLayout {
+  private readonly roots = new Map<string, Promise<string>>();
+  constructor(private readonly directory: string) {}
+  async path(value: string): Promise<string> {
+    const path = safeRelativePath(value); const parts = path.split('/'); const name = parts[0]!;
+    if (parts.length === 1) return path;
+    let reservation = this.roots.get(name);
+    if (!reservation) { reservation = this.reserve(name); this.roots.set(name, reservation); }
+    return [await reservation, ...parts.slice(1)].join('/');
+  }
+  private async reserve(name: string): Promise<string> {
+    const root = await realpath(this.directory);
+    for (let suffix = 0; suffix < 10000; suffix++) {
+      const label = suffix ? ` (${suffix})` : '';
+      const candidate = truncateName(name, 255 - Buffer.byteLength(label), 180 - label.length) + label;
+      try { await mkdir(join(root, candidate)); return candidate; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    }
+    throw new Error('Too many folder collisions');
+  }
 }
 export async function hashDiskFile(path: string, signal?: AbortSignal): Promise<string> {
   const digest = createHash('sha256');

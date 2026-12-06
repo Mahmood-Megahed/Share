@@ -389,7 +389,7 @@ class LanternLocalSignalingServer(context: android.content.Context, port: Int, c
         return (0 until entries.length()).all { index ->
             val entry = entries.optJSONObject(index) ?: return@all false
             val path = entry.optString("path")
-            if (path.isBlank() || path.length > 4096) return@all false
+            if (runCatching { LanternPaths.relativePath(path) == path }.getOrDefault(false).not()) return@all false
             when (entry.optString("kind")) {
                 "directory" -> keys(entry, setOf("kind", "path"))
                 "file" -> keys(entry, setOf("kind", "path", "fileIndex", "size", "mime")) &&

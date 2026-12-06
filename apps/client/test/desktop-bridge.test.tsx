@@ -12,6 +12,8 @@ import type { ClientModel, ClientSnapshot } from '../src/runtime';
 
 function bridge(): DesktopBridge {
   return {
+    setSendToEnabled: vi.fn(async (enabled: boolean) => ({ downloadsFolder: 'Downloads', hotkeyEnabled: true, hotkeyRegistered: true, sendToAvailable: true, sendToEnabled: enabled })),
+    openLink: vi.fn(async () => {}), copyText: vi.fn(async () => {}),
     setHotkeyEnabled: vi.fn(async (enabled: boolean) => ({ downloadsFolder: 'C:', hotkeyEnabled: enabled, hotkeyRegistered: enabled })),
     getFreeSpaceBytes: vi.fn(async () => ({ bytes: '1000000000' })),
     hasDiskPath: vi.fn(() => true), onLaunchFiles: vi.fn(() => vi.fn()),
@@ -69,7 +71,7 @@ it.each([['en', 'Copy'], ['ar', 'نسخ']] as const)('copies received text exact
   const snapshot = { devices: [], profile: { name: 'PC', type: 'desktop', os: 'Windows' }, status: 'online', serverUrl: '', active: null, incoming: null, problem: null, pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null, visibility: 'network', trustedPeers: [], history: [{ id: 'text', direction: 'receive', peerName: 'Phone', primaryName: 'text.txt', fileCount: 1, folderCount: 0, totalBytes: '20', status: 'complete', verified: true, timestamp: 1, kind: 'text', text: 'مرحبا\nhello' }] } as ClientSnapshot;
   const model = { getSnapshot: () => snapshot, subscribe: () => vi.fn(), start: vi.fn(), stop: vi.fn() } as unknown as ClientModel;
   render(<App runtime={model} />); fireEvent.click(screen.getByRole('button', { name: label }));
-  await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith('مرحبا\nhello'));
+  await waitFor(() => expect(window.lanternDesktop?.copyText).toHaveBeenCalledExactlyOnceWith('مرحبا\nhello'));
 });
 
 it('shows desktop LAN reachability, copies the explicit firewall fix, and reports reclaimed bytes', async () => {
@@ -137,4 +139,14 @@ it('warns in the incoming modal and enables acceptance after selecting a subset 
   const accept = screen.getByRole('button', { name: /^Accept/ });
   await waitFor(() => expect((accept as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(accept); await waitFor(() => expect(model.accept).toHaveBeenCalledExactlyOnceWith([1]));
+});
+
+it('shows the Windows SendTo toggle and forwards a one-click opt-in', async () => {
+  const desktop = bridge(); window.lanternDesktop = desktop;
+  vi.mocked(desktop.getSettings).mockResolvedValue({ downloadsFolder: 'Downloads', hotkeyEnabled: true, hotkeyRegistered: true, sendToAvailable: true, sendToEnabled: false });
+  render(<DesktopSettings />);
+  const toggle = await screen.findByRole('switch', { name: /Add to Windows Send to Menu/ });
+  expect((toggle as HTMLInputElement).checked).toBe(false); fireEvent.click(toggle);
+  await waitFor(() => expect(desktop.setSendToEnabled).toHaveBeenCalledExactlyOnceWith(true));
+  await waitFor(() => expect((toggle as HTMLInputElement).checked).toBe(true));
 });

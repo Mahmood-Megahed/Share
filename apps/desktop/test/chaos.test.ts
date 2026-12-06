@@ -8,7 +8,7 @@ import type { WriteStream } from 'node:fs';
 import type * as NativeFs from 'node:fs';
 import { afterEach, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../signaling/src/config';
-import { cleanupTempFiles, createDownloadPart, hashDiskFile, isInsideDirectory, publishDownload, releaseDownloadPart, safeDownloadName } from '../../signaling/src/disk-storage';
+import { cleanupTempFiles, createDownloadPart, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName } from '../../signaling/src/disk-storage';
 import { LanStreamManager } from '../../signaling/src/lan-stream';
 import { downloadToDisk } from '../src/downloads';
 import { FIREWALL_FIX_COMMAND, getDesktopDiagnostics, startDesktopServer, startWithRecovery } from '../src/server';
@@ -69,11 +69,10 @@ it('aborts four concurrent streams and retries immediately with closed handles a
   expect(writers).toHaveLength(8); expect(writers.every((writer) => writer.closed)).toBe(true);
   const moved = `${downloads}-closed`; await rename(downloads, moved); await rename(moved, downloads);
 });
-it.each([['CON.txt', '_CON.txt'], ['nul', '_nul'], ['PRN.log', '_PRN.log'], ['AUX', '_AUX'], ['COM1.zip', '_COM1.zip'], ['LPT9.pdf', '_LPT9.pdf'], ['file.. ', 'file'], ['bad<>:"|?*.txt', 'bad_______.txt'], [`${'a'.repeat(256)}.txt`, `${'a'.repeat(196)}.txt`]])('normalizes Windows filename %s deterministically inside Downloads', async (input, expected) => {
-  expect(safeDownloadName(input)).toBe(expected); expect(safeDownloadName(input)).toBe(expected);
-  const downloads = await root(); const part = await createDownloadPart(downloads, input); await writeFile(part, 'verified');
-  const saved = await publishDownload(part, downloads, input);
-  expect(isInsideDirectory(downloads, saved)).toBe(true); expect(basename(saved)).toBe(expected); expect(await readFile(saved, 'utf8')).toBe('verified');
+it.each(['CON.txt', 'nul', 'PRN.log', 'AUX', 'COM1.zip', 'LPT9.pdf', 'file.. ', 'bad<>:|?*.txt', `${'a'.repeat(256)}.txt`])('rejects unsafe Windows filename %s before creating files', async (input) => {
+  expect(() => safeDownloadName(input)).toThrow();
+  const downloads = await root(); await expect(createDownloadPart(downloads, input)).rejects.toThrow();
+  expect(await readdir(downloads)).toEqual([]);
 });
 it.each(['../../evil.exe', '..\\..\\evil.exe', 'C:\\evil.exe', '/evil.exe', 'folder/../evil.exe'])('rejects traversal %s before creating any download', async (path) => {
   const downloads = await root(); await expect(createDownloadPart(downloads, path)).rejects.toThrow('Unsafe'); expect(await readdir(downloads)).toEqual([]);
@@ -130,7 +129,7 @@ it('preserves an old staging directory leased by a live process and never follow
   expect(await readFile(join(leased, 'payload'), 'utf8')).toBe('active');
 });
 it('caps Unicode and colliding long names at 200 bytes while preserving their extensions', async () => {
-  const downloads = await root(); const input = `${'ت'.repeat(260)}.pdf`;
+  const downloads = await root(); const input = `${'ت'.repeat(120)}.pdf`;
   for (let index = 0; index < 2; index++) {
     const part = await createDownloadPart(downloads, input); await writeFile(part, 'verified');
     const name = basename(await publishDownload(part, downloads, input));
@@ -138,8 +137,8 @@ it('caps Unicode and colliding long names at 200 bytes while preserving their ex
     if (index) expect(name.endsWith(' (1).pdf')).toBe(true);
   }
 });
-it.each(['COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9'])('escapes every reserved device basename %s even with an extension', (device) => {
-  expect(safeDownloadName(`${device}.txt`)).toBe(`_${device}.txt`);
+it.each(['COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9'])('rejects every reserved device basename %s even with an extension', (device) => {
+  expect(() => safeDownloadName(`${device}.txt`)).toThrow();
 });
 it('propagates non-port startup failures without offering a misleading port retry', async () => {
   let prompts = 0; const diagnostics: Record<string, unknown>[] = [];
@@ -151,8 +150,8 @@ it('publishes through a Downloads junction using its physical directory without 
   const { symlink } = await import('node:fs/promises');
   const downloads = await root(); const aliases = await root(); const alias = join(aliases, 'Downloads');
   await symlink(downloads, alias, 'junction');
-  const part = await createDownloadPart(alias, 'CON.txt'); await writeFile(part, 'verified');
-  const saved = await publishDownload(part, alias, 'CON.txt');
-  expect(saved).toBe(join(await realpath(alias), '_CON.txt'));
-  expect(await readFile(join(downloads, '_CON.txt'), 'utf8')).toBe('verified');
+  const part = await createDownloadPart(alias, 'report.txt'); await writeFile(part, 'verified');
+  const saved = await publishDownload(part, alias, 'report.txt');
+  expect(saved).toBe(join(await realpath(alias), 'report.txt'));
+  expect(await readFile(join(downloads, 'report.txt'), 'utf8')).toBe('verified');
 });

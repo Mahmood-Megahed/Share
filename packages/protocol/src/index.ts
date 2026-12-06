@@ -1,3 +1,5 @@
+import { safeRelativePath } from './safety.js';
+export { safeRelativePath, safeHttpLink } from './safety.js';
 import { z } from "zod";
 
 export const PROTOCOL_VERSION = 1;
@@ -38,9 +40,10 @@ const VisibilitySchema = z.enum(["network", "trusted"]);
 const TimestampSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const PositiveIntegerSchema = z.number().int().positive();
 const uint32 = z.number().int().min(0).max(0xfffffffe);
+const relativePathSchema = z.string().min(1).max(4096).refine((value) => { try { return safeRelativePath(value) === value; } catch { return false; } }, 'Unsafe relative path');
 const entrySchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("directory"), path: z.string().min(1).max(4096) }),
-  z.strictObject({ kind: z.literal("file"), fileIndex: uint32, path: z.string().min(1).max(4096), size: z.string().max(13).regex(/^(0|[1-9][0-9]*)$/u), mime: z.string().max(127) }),
+  z.strictObject({ kind: z.literal("directory"), path: relativePathSchema }),
+  z.strictObject({ kind: z.literal("file"), fileIndex: uint32, path: relativePathSchema, size: z.string().max(13).regex(/^(0|[1-9][0-9]*)$/u), mime: z.string().max(127) }),
 ]);
 const SdpSchema = z.string().min(1).max(12_000);
 const DiscoveryKeySchema = z

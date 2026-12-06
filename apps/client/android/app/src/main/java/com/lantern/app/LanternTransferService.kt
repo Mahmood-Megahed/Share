@@ -10,12 +10,15 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.SystemClock
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.Locale
 
 class LanternTransferService : Service() {
+    private var running = false
+    private var filename = ""
     private var transferred = 0L
     private var total = 0L
     private var speedBytesPerSecond = 0.0
@@ -44,6 +47,7 @@ class LanternTransferService : Service() {
                 releaseTransferState(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId)
             }
             ACTION_CANCEL -> {
+                LanternHttpProgress.cancelAll()
                 runCatching { cancelAction?.invoke() }
                 releaseTransferState()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -55,10 +59,12 @@ class LanternTransferService : Service() {
                 stopSelf(startId)
             }
             ACTION_PROGRESS -> {
+                if (!running) { stopSelf(startId); return START_NOT_STICKY }
+                filename = intent.getStringExtra(EXTRA_NAME)?.take(180) ?: filename
                 transferred = intent.getStringExtra(EXTRA_TRANSFERRED)?.toLongOrNull() ?: transferred
                 total = intent.getStringExtra(EXTRA_TOTAL)?.toLongOrNull() ?: total
                 speedBytesPerSecond = intent.getDoubleExtra(EXTRA_SPEED, speedBytesPerSecond)
-                if (System.currentTimeMillis() - lastNotificationAt >= NOTIFICATION_INTERVAL_MS || transferred >= total) updateNotification()
+                if (SystemClock.elapsedRealtime() - lastNotificationAt >= NOTIFICATION_INTERVAL_MS) updateNotification()
             }
             else -> startTransfer()
         }
@@ -78,7 +84,8 @@ class LanternTransferService : Service() {
             stopSelf()
             return
         }
-        lastNotificationAt = System.currentTimeMillis()
+        running = true; foregroundActive = true
+        lastNotificationAt = SystemClock.elapsedRealtime()
     }
 
     private fun updateNotification() {
@@ -86,7 +93,7 @@ class LanternTransferService : Service() {
         val permitted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         if (permitted) runCatching { manager?.notify(NOTIFICATION_ID, buildNotification()) }
-        lastNotificationAt = System.currentTimeMillis()
+        lastNotificationAt = SystemClock.elapsedRealtime()
     }
 
     private fun buildNotification(): Notification {
@@ -99,16 +106,17 @@ class LanternTransferService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("LanShare transfer")
+            .setContentTitle(filename.ifBlank { "LanShare transfer / نقل الملفات" })
             .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, percent, total <= 0)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelPendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel / إلغاء", cancelPendingIntent)
             .build()
     }
 
     private fun releaseTransferState() {
+        running = false; foregroundActive = false
         LanternNativeUiPlugin.clearTransferActive()
     }
 
@@ -132,6 +140,7 @@ class LanternTransferService : Service() {
     private fun formatSpeed(value: Double): String = String.format(Locale.ROOT, "%.2f MB/s", value / 1_000_000.0)
 
     override fun onTimeout(startId: Int, foregroundServiceType: Int) {
+        LanternHttpProgress.cancelAll()
         runCatching { cancelAction?.invoke() }
         releaseTransferState()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -139,6 +148,7 @@ class LanternTransferService : Service() {
     }
 
     override fun onDestroy() {
+        LanternHttpProgress.cancelAll()
         releaseTransferState()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
@@ -147,6 +157,8 @@ class LanternTransferService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        @Volatile private var foregroundActive = false
+        fun isActive(): Boolean = foregroundActive
         const val ACTION_COMPLETE = "com.lantern.app.action.TRANSFER_COMPLETE"
         const val ACTION_START = "com.lantern.app.action.START_TRANSFER"
         const val ACTION_CANCEL = "com.lantern.app.action.CANCEL_TRANSFER"
@@ -154,11 +166,12 @@ class LanternTransferService : Service() {
         const val ACTION_STOP = "com.lantern.app.action.STOP_TRANSFER"
         const val EXTRA_TRANSFERRED = "transferred"
         const val EXTRA_TOTAL = "total"
+        const val EXTRA_NAME = "name"
         const val EXTRA_SPEED = "speed"
         private const val CHANNEL_ID = "lantern_transfer"
         private const val NOTIFICATION_ID = 5081
         private const val CANCEL_REQUEST_CODE = 5082
-        private const val NOTIFICATION_INTERVAL_MS = 900L
+        private const val NOTIFICATION_INTERVAL_MS = 500L
         @Volatile var cancelAction: (() -> Unit)? = null
     }
 }

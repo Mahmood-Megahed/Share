@@ -65,7 +65,7 @@ it('retains interrupted uploads, reports the exact offset, and publishes once af
     expect(response.status).toBe(201); expect(await response.json()).toEqual({ size: String(payload.length), sha256 });
   });
   const head = await fetch(senderUrl, { method: 'HEAD' }); expect(head.headers.get('upload-offset')).toBe(String(payload.length)); expect(head.headers.get('x-lanshare-sha256')).toBe(sha256);
-  expect(await readdir(downloads)).toEqual(['payload.bin']); expect(await hashDiskFile(join(downloads, 'payload.bin'))).toBe(sha256);
+  expect(await readdir(downloads)).toEqual(['folder']); expect(await hashDiskFile(join(downloads, 'folder', 'payload.bin'))).toBe(sha256);
   expect((await fetch(url)).status).toBe(200);
 });
 it('automatically resumes an interrupted desktop download and removes every partial file', async () => {
@@ -93,9 +93,9 @@ it('rejects hash mismatches without publishing a file', async () => {
   expect(await readdir(downloads)).toEqual([]);
 });
 it('resolves only safe filenames and reserves collision suffixes without overwriting', async () => {
-  const root = await directory(); await writeFile(join(root, 'notes.txt'), 'original');
+  const root = await directory(); const { mkdir } = await import('node:fs/promises'); await mkdir(join(root, 'folder')); await writeFile(join(root, 'folder', 'notes.txt'), 'original');
   for (let i = 1; i <= 2; i++) { const part = await createDownloadPart(root, 'folder/notes.txt'); await writeFile(part, `copy${i}`); expect(basename(await publishDownload(part, root, 'folder/notes.txt'))).toBe(`notes (${i}).txt`); }
-  expect(await readFile(join(root, 'notes.txt'), 'utf8')).toBe('original');
+  expect(await readFile(join(root, 'folder', 'notes.txt'), 'utf8')).toBe('original');
   expect(isInsideDirectory(root, join(root, 'notes.txt'))).toBe(true); expect(isInsideDirectory(root, root)).toBe(false); expect(isInsideDirectory(root, join(root, '../escape'))).toBe(false);
 });
 it.each(['../escape', 'folder/../../escape', '/absolute', 'C:\\escape.txt', 'C:relative.txt', '\\\\host\\share', 'folder\\escape', 'empty//name', 'folder/./name', 'a\0b'])('rejects path traversal or unsafe Windows name %s', (path) => { expect(() => safeDownloadName(path)).toThrow(); });

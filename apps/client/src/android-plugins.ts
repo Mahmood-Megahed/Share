@@ -9,6 +9,7 @@ export interface NativeSourceEntry {
 }
 
 export interface AndroidStoragePlugin {
+  addListener?(eventName: 'httpProgress', listener: (event: { operationId: string; bytes: string }) => void): Promise<PluginListenerHandle>;
   uploadHttp(options: { operationId: string; handle: string; url: string; peerId: string; sessionId: string; fileIndex: number }): Promise<{ size: string; sha256: string }>;
   downloadHttp(options: { operationId: string; url: string; path: string; size: string; mime: string; sha256: string }): Promise<{ uri: string; path: string; size: string; sha256: string }>;
   cancelHttp(options: { operationId: string }): Promise<void>;
@@ -34,7 +35,7 @@ export interface AndroidStoragePlugin {
 export interface AndroidTransferServicePlugin {
   requestNotificationPermission(): Promise<void>;
   start(): Promise<void>;
-  progress(options: { transferred: string; total: string; speedBytesPerSec: number }): Promise<void>;
+  progress(options: { transferred: string; total: string; speedBytesPerSec: number; name?: string }): Promise<void>;
   complete(options: { fileCount: number; name: string }): Promise<void>;
   stop(): Promise<void>;
   addListener(eventName: 'cancel', listener: () => void): Promise<PluginListenerHandle>;

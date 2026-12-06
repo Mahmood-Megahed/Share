@@ -1,3 +1,4 @@
+import { autoCopyReceivedText } from './text-ux';
 import { preflightNativeStorage } from './storage-preflight';
 import { readTrustedDevices, saveTrustedDevices, shouldAutoAcceptTrusted, type TrustedDevice } from './trusted-devices';
 export { shouldAutoAcceptTrusted } from './trusted-devices';
@@ -38,12 +39,13 @@ export interface ClientSnapshot {
   pairPending: { requestId: string; expiresAt: number } | null;
   pairMessage: 'pairPending' | 'pairExpired' | 'pairCancelled' | 'pairRejected' | 'pairSuccess' | 'invalidCode' | 'invalidQr' | 'pairUnavailable' | null;
   trustedDevices?: readonly TrustedDevice[];
-  lanBytesSaved?: string; autoAcceptTrusted?: boolean; visibility: 'network' | 'trusted'; trustedPeers: readonly TrustedPeer[]; history: readonly TransferHistoryEntry[];
+  autoCopyTrustedText?: boolean; clipboardNotice?: string; lanBytesSaved?: string; autoAcceptTrusted?: boolean; visibility: 'network' | 'trusted'; trustedPeers: readonly TrustedPeer[]; history: readonly TransferHistoryEntry[];
 }
 export interface ClientModel {
   subscribe(listener: () => void): () => void; getSnapshot(): ClientSnapshot; start(): void; stop(): void;
   resetLanBytesSaved?(): void; resume?(): Promise<void>; discard?(): Promise<void>;
   sendMany?(tree: SourceTree, peers: readonly Device[]): void; sendTextMany?(text: string, peers: readonly Device[]): void; removeQueued?(id: string): void; clearQueue?(): void;
+  setAutoCopyTrustedText?(value: boolean): void;
   sendText?(text: string, peer: Device): Promise<void>; setAutoAcceptTrusted?(value: boolean): void;
   send(tree: SourceTree, peer: Device): Promise<void>; accept(acceptedFileIndices?: number[]): Promise<void>; decline(): void; cancel(): void; rename(name: string): void; dismiss(): void;
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
@@ -116,6 +118,7 @@ export class ClientRuntime implements ClientModel {
     devices: [], status: 'stopped', profile: profile(), serverUrl: '', connectionMode: readConnectionMode(), connectionRoute: null, serverOverride: readServerOverride(), discovering: false, active: null, incoming: null, problem: null,
     pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null,
     lanBytesSaved: readLanSavings().lanBytesSaved,
+    autoCopyTrustedText: readPreference('autoCopyTrustedText') === 'true',
     trustedDevices: readTrustedDevices(), autoAcceptTrusted: readPreference('autoAcceptTrusted') !== 'false',
     preferLocalTcp: readPreference('preferLocalTcp') === 'true', lanRelayAvailable: false, lastTransportError: null,
     visibility: readPreference('visibility') === 'trusted' ? 'trusted' : 'network', trustedPeers: readTrustedPeers(), history: readHistory()
@@ -413,6 +416,7 @@ export class ClientRuntime implements ClientModel {
   private autoAccepts(device: Device): boolean {
     return this.snapshot.devices.some((peer) => peer.id === device.id) && shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, device.id, this.snapshot.trustedDevices ?? [], this.snapshot.connectionMode, this.snapshot.connectionRoute);
   }
+  setAutoCopyTrustedText(value: boolean): void { savePreference('autoCopyTrustedText', String(value)); this.patch({ autoCopyTrustedText: value }); }
   setAutoAcceptTrusted(value: boolean): void { savePreference('autoAcceptTrusted', String(value)); this.patch({ autoAcceptTrusted: value }); }
   setVisibility(value: 'network' | 'trusted'): void {
     savePreference('visibility', value);
@@ -641,6 +645,11 @@ export class ClientRuntime implements ClientModel {
         const downloadUrl = 'downloadUrl' in storage ? storage.downloadUrl : undefined;
         const historyFile = 'historyFile' in storage ? storage.historyFile : undefined;
         this.active({ state: 'complete', verified: true, resumable: false, reconnecting: false, ...(textMode && storage.text !== undefined ? { kind: 'text', text: storage.text } : {}), ...(downloadUrl ? { downloadUrl } : {}), ...(historyFile ? { publishedUri: historyFile.uri, mimeType: historyFile.mime } : {}) });
+        if (textMode && storage.text !== undefined && this.snapshot.active?.direction === 'receive' && this.snapshot.devices.some((peer) => peer.id === device.id)) {
+          void autoCopyReceivedText(storage.text, this.snapshot.autoCopyTrustedText, device.id, this.snapshot.trustedDevices ?? [], this.snapshot.connectionMode, this.snapshot.connectionRoute).then((copied) => {
+            if (copied && token === this.generation) this.patch({ clipboardNotice: event.result.transferId });
+          }).catch(() => undefined);
+        }
         if (!textMode && this.snapshot.active?.direction === 'receive') {
           void storage.completedFiles().then((receivedFiles) => {
             if (token === this.generation && this.snapshot.active?.id === event.result.transferId && this.snapshot.active.verified) this.active({ receivedFiles });

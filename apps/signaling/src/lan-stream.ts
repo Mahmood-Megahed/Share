@@ -1,3 +1,4 @@
+import { safeRelativePath } from '@lantern/protocol';
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rm, stat, statfs } from 'node:fs/promises';
@@ -6,15 +7,15 @@ import { isIPv4, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { createDownloadPart, createStagingDirectory, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName } from './disk-storage.js';
+import { DownloadLayout, createDownloadPart, createStagingDirectory, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName } from './disk-storage.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import type { Config } from './config.js';
 
 const STREAM_TTL_MS = 20 * 60 * 1000;
 const MAX_FILE_BYTES = 1n << 40n;
 export interface LanStreamFile { fileIndex: number; path: string; size: string; mime: string; }
-interface FileState extends LanStreamFile { pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; }
-interface StreamSession { token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
+interface FileState extends LanStreamFile { pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; savePath?: string; }
+interface StreamSession { layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
 export interface StreamEvent { sessionId: string; transferId: string; senderId: string; receiverId: string; fileIndex: number; bytes?: string; sha256?: string; }
 const privateIpv4 = (value: string): boolean => {
   if (!isIPv4(value)) return false;
@@ -41,7 +42,7 @@ export class LanStreamManager {
     if (this.stopped || this.config.discoveryMode !== 'lan' || !files.length || files.length > 4096 || this.sessions.size >= 64) throw new Error('Direct LAN streaming is unavailable');
     const clean = files.map((file) => {
       if (!Number.isSafeInteger(file.fileIndex) || file.fileIndex < 0 || !/^(0|[1-9][0-9]{0,12})$/u.test(file.size) || BigInt(file.size) > MAX_FILE_BYTES || !file.path || file.path.length > 4096 || /[\r\n]/u.test(file.mime) || file.mime.length > 127) throw new Error('Invalid direct stream metadata');
-      return { ...file, pathOnDisk: '', uploading: false, received: false };
+      return { ...file, path: safeRelativePath(file.path), pathOnDisk: '', uploading: false, received: false };
     });
     if (new Set(clean.map((file) => file.fileIndex)).size !== clean.length) throw new Error('Duplicate direct stream file index');
     const token = randomBytes(24).toString('base64url');
@@ -139,6 +140,8 @@ export class LanStreamManager {
     try {
       if (!file.saveDirectory && this.downloadsDirectory && offset === 0n) {
         file.saveDirectory = this.downloadsDirectory();
+        session.layout ??= new DownloadLayout(file.saveDirectory);
+        file.savePath = await session.layout.path(file.path);
         file.pathOnDisk = await createDownloadPart(file.saveDirectory, file.path);
       }
       const existing = BigInt(await stat(file.pathOnDisk).then((info) => info.size).catch(() => 0));
@@ -161,7 +164,7 @@ export class LanStreamManager {
       const sha256 = hash.digest('hex');
       const expected = request.headers['x-lanshare-sha256'];
       if (expected !== undefined && expected !== sha256) { await rm(file.pathOnDisk, { force: true }); throw new Error('Upload SHA-256 mismatch'); }
-      if (file.saveDirectory) { file.savedPath = await publishDownload(file.pathOnDisk, file.saveDirectory, file.path); file.pathOnDisk = file.savedPath; }
+      if (file.saveDirectory) { file.savedPath = await publishDownload(file.pathOnDisk, file.saveDirectory, file.savePath ?? file.path); file.pathOnDisk = file.savedPath; }
       file.sha256 = sha256; session.expiresAt = Date.now() + STREAM_TTL_MS;
       this.json(response, 201, { size: file.size, sha256 });
       this.notify({ ...session, fileIndex: file.fileIndex, sha256 });

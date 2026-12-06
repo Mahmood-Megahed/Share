@@ -57,6 +57,7 @@ class LanternTransferServicePlugin : Plugin() {
             .putExtra(LanternTransferService.EXTRA_TRANSFERRED, transferred)
             .putExtra(LanternTransferService.EXTRA_TOTAL, total)
             .putExtra(LanternTransferService.EXTRA_SPEED, speed)
+            .putExtra(LanternTransferService.EXTRA_NAME, call.getString("name")?.take(180))
         runCatching { context.startService(intent) }
         call.resolve()
     }

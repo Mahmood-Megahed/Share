@@ -1,3 +1,4 @@
+import { safeRelativePath } from '@lantern/protocol';
 import { z } from 'zod';
 import { TransferError } from './errors.js';
 import { createSha256 } from './hash.js';
@@ -17,17 +18,7 @@ const entrySchema = z.discriminatedUnion('kind', [
 function invalid(message: string): never { throw new TransferError('INVALID_MANIFEST', message); }
 
 export function normalizeRelativePath(value: string): string {
-  if (typeof value !== 'string' || value.length > 4096 || /[\uD800-\uDFFF]/u.test(value)) invalid('Path must contain Unicode scalar values');
-  const path = value.normalize('NFC');
-  if (!path || utf8.encode(path).byteLength > 1024 || /[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\\:<>"|?*\u2044\u2215\u29f8\uff0f\uff3c]/u.test(path)) invalid('Unsafe relative path');
-  const components = path.split('/');
-  if (components.length > 32) invalid('Path depth exceeds limit');
-  for (const component of components) {
-    if (!component || component === '.' || component === '..' || /[. ]$/.test(component) || component.length > 180 || utf8.encode(component).byteLength > 255) invalid('Unsafe path component');
-    const stem = component.split('.')[0] ?? '';
-    if (/^(CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$/iu.test(stem)) invalid('Reserved path component');
-  }
-  return path;
+  try { return safeRelativePath(value); } catch { return invalid('Unsafe relative path'); }
 }
 
 function copyEntry(value: ManifestEntry, wire: boolean): ManifestEntry {

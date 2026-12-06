@@ -1,3 +1,5 @@
+import { stableExecutablePath, WindowsSendTo } from './windows-integration.js';
+import { safeHttpLink } from '@lantern/protocol';
 import { LaunchFileQueue, parseFileArguments, SummonHotkey } from './launch.js';
 import type * as DesktopServer from './server.js';
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, shell, Tray, type IpcMainInvokeEvent } from 'electron';
@@ -5,7 +7,7 @@ import { mkdir, open, readFile, realpath, stat, statfs, writeFile } from 'node:f
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { isInsideDirectory } from '../../signaling/src/disk-storage.js';
+import { DownloadLayout, isInsideDirectory } from '../../signaling/src/disk-storage.js';
 import { downloadToDisk, validateStreamUrl, type DesktopDownload } from './downloads.js';
 
 const origin = 'http://127.0.0.1:8787';
@@ -22,6 +24,9 @@ const launchFiles = new LaunchFileQueue();
 const diskSources = new Map<string, string>();
 let rendererReady = false;
 let hotkeyEnabled = true;
+let sendTo: WindowsSendTo | undefined;
+const stableExe = () => stableExecutablePath(process.env, () => app.getPath('exe'));
+const downloadLayouts = new Map<string, DownloadLayout>();
 const summon = new SummonHotkey(globalShortcut, focus);
 async function enqueueLaunchFiles(argv: string[], cwd: string): Promise<void> {
   launchFiles.add(await parseFileArguments(argv, cwd, app.isPackaged));
@@ -32,7 +37,7 @@ async function saveSettings(): Promise<void> {
   await mkdir(app.getPath('userData'), { recursive: true });
   await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled }), { mode: 0o600 });
 }
-function currentSettings() { return { downloadsFolder: downloads, ...summon.status }; }
+async function currentSettings() { return { downloadsFolder: downloads, ...summon.status, sendToAvailable: process.platform === 'win32', sendToEnabled: await sendTo?.enabled() ?? false }; }
 function focus(): void { if (!window) return; if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
 function releasePower(): void { if (powerId !== undefined && powerSaveBlocker.isStarted(powerId)) powerSaveBlocker.stop(powerId); powerId = undefined; }
 function trusted(event: IpcMainInvokeEvent): void {
@@ -53,6 +58,12 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
   handle('desktop:copy-firewall', () => { clipboard.writeText(firewallCommand); });
   handle('desktop:clean-temp', () => { if (!server) throw new Error('Desktop server unavailable'); return server.cleanTempFiles(); });
   handle('desktop:settings', currentSettings);
+  handle('desktop:send-to', async (enabled) => {
+    if (typeof enabled !== 'boolean' || !sendTo) throw new Error('Invalid SendTo setting');
+    await sendTo.setEnabled(enabled); return currentSettings();
+  });
+  handle('desktop:open-link', async (input) => { const url = safeHttpLink(string(input)); if (!url) throw new Error('Only HTTP(S) links are allowed'); await shell.openExternal(url); });
+  handle('desktop:copy-text', (input) => { clipboard.writeText(string(input, 65536)); });
   handle('desktop:free-space', async () => { const info = await statfs(downloads, { bigint: true }); return { bytes: (info.bavail * info.bsize).toString() }; });
   handle('desktop:hotkey', async (enabled) => {
     if (typeof enabled !== 'boolean') throw new Error('Invalid hotkey setting');
@@ -100,7 +111,7 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
   handle('desktop:active', (active) => {
     if (typeof active !== 'boolean') throw new Error('Invalid transfer activity');
     if (active && powerId === undefined) powerId = powerSaveBlocker.start('prevent-app-suspension');
-    if (!active) { releasePower(); for (const id of sources) server?.streams.cancel(id); sources.clear(); }
+    if (!active) { releasePower(); for (const id of sources) server?.streams.cancel(id); sources.clear(); downloadLayouts.clear(); }
   });
   handle('desktop:notify', (input) => {
     const body = string(input, 300);
@@ -132,9 +143,11 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const url = validateStreamUrl(request.url);
     const local = url.hostname === '127.0.0.1' && url.port === '8787' ? server?.streams.savedFile(url.pathname.split('/').at(-1) ?? '', Number(url.searchParams.get('fileIndex')), request.sha256) : undefined;
     if (local && isInsideDirectory(downloads, local)) return { savedPath: local };
+    const key = request.operationId.split(':')[0]!;
+    if (!downloadLayouts.has(key)) { if (downloadLayouts.size >= 64) throw new Error('Too many download sessions'); downloadLayouts.set(key, new DownloadLayout(downloads)); }
     const controller = new AbortController(); operations.set(request.operationId, controller);
     try {
-      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }));
+      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key));
       return { savedPath };
     } finally { operations.delete(request.operationId); }
   });
@@ -143,7 +156,7 @@ function menu(): void {
   tray?.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open LanShare', click: focus },
     { label: 'Open Downloads Folder', click: () => { void shell.openPath(downloads); } },
-    { label: 'Start with Windows', type: 'checkbox', checked: app.getLoginItemSettings().openAtLogin, click: (item) => { app.setLoginItemSettings({ openAtLogin: item.checked, path: process.env['PORTABLE_EXECUTABLE_FILE'] ?? process.execPath }); menu(); } },
+    { label: 'Start with Windows', type: 'checkbox', checked: app.getLoginItemSettings({ path: stableExe() }).openAtLogin, click: (item) => { app.setLoginItemSettings({ openAtLogin: item.checked, path: stableExe() }); menu(); } },
     { type: 'separator' }, { label: 'Quit', click: () => app.quit() },
   ]));
 }
@@ -158,7 +171,10 @@ else {
   });
   void app.whenReady().then(async () => {
     app.setAppUserModelId('com.lantern.desktop');
-    await settings(); summon.setEnabled(hotkeyEnabled);
+    await settings();
+    sendTo = new WindowsSendTo(app.getPath('appData'), stableExe, shell);
+    if (process.platform === 'win32' && app.getLoginItemSettings().openAtLogin) app.setLoginItemSettings({ openAtLogin: true, path: stableExe() });
+    summon.setEnabled(hotkeyEnabled);
     await enqueueLaunchFiles(process.argv, process.cwd());
     process.env['LANSHARE_CLIENT_DIR'] = app.isPackaged ? join(process.resourcesPath, 'client') : resolve(here, '../../client/dist');
     const modulePath = './server.mjs';

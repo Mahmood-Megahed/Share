@@ -5,7 +5,7 @@ import { isIPv4 } from 'node:net';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createDownloadPart, hashDiskFile, publishDownload, releaseDownloadPart } from '../../signaling/src/disk-storage.js';
+import { type DownloadLayout, createDownloadPart, hashDiskFile, publishDownload, releaseDownloadPart } from '../../signaling/src/disk-storage.js';
 
 export interface DesktopDownload { operationId: string; url: string; path: string; size: string; sha256: string; }
 export function validateStreamUrl(value: string): URL {
@@ -14,9 +14,10 @@ export function validateStreamUrl(value: string): URL {
   if (url.protocol !== 'http:' || url.username || url.password || url.hash || !/^\/(api\/lan-stream|drop)\/[A-Za-z0-9_-]{32}$/u.test(url.pathname) || !(host === '127.0.0.1' || isIPv4(host) && /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/u.test(host))) throw new Error('Only token-protected LAN streams are allowed');
   return url;
 }
-export async function downloadToDisk(input: DesktopDownload, directory: string, signal: AbortSignal, progress: (bytes: number) => void = () => {}): Promise<string> {
+export async function downloadToDisk(input: DesktopDownload, directory: string, signal: AbortSignal, progress: (bytes: number) => void = () => {}, layout?: DownloadLayout): Promise<string> {
   const url = validateStreamUrl(input.url);
   if (!/^(0|[1-9][0-9]{0,12})$/u.test(input.size) || BigInt(input.size) > (1n << 40n) || !/^[0-9a-f]{64}$/u.test(input.sha256)) throw new Error('Invalid download metadata');
+  const path = layout ? await layout.path(input.path) : input.path;
   const size = Number(input.size);
   const part = await createDownloadPart(directory, input.path);
   let received = 0;
@@ -50,6 +51,6 @@ export async function downloadToDisk(input: DesktopDownload, directory: string, 
     }
     if (await hashDiskFile(part, signal) !== input.sha256) throw new Error('Download SHA-256 mismatch');
     signal.throwIfAborted();
-    return await publishDownload(part, directory, input.path);
+    return await publishDownload(part, directory, path);
   } finally { await rm(part, { force: true }); await releaseDownloadPart(part); }
 }

@@ -170,6 +170,7 @@ class LanternStoragePlugin : Plugin() {
         @Volatile var connection: java.net.HttpURLConnection? = null
         @Volatile var input: InputStream? = null
         @Volatile var output: OutputStream? = null
+        var progress: LanternHttpProgress? = null
         private val stopped = java.util.concurrent.CountDownLatch(1)
         fun closeConnection() {
             runCatching { connection?.disconnect() }; connection = null
@@ -209,10 +210,15 @@ class LanternStoragePlugin : Plugin() {
             io.execute {
                 try { task.check(); LanternTransferLocks(context).use { operation(task) } }
                 catch (error: Exception) { call.reject("Direct LAN HTTP failed", error) }
-                finally { try { task.cancel() } finally { httpTasks.remove(id, task) } }
+                finally { try { task.progress?.close(); task.cancel() } finally { httpTasks.remove(id, task) } }
             }
         } catch (error: RejectedExecutionException) { httpTasks.remove(id, task); task.cancel(); call.reject("HTTP worker closed", error) }
     }
+
+    private fun httpProgress(call: PluginCall, task: HttpTask, name: String, total: Long): LanternHttpProgress =
+        LanternHttpProgress(context, name, total, { task.cancel() }) { bytes ->
+            notifyListeners("httpProgress", JSObject().put("operationId", call.getString("operationId")).put("bytes", bytes.toString()))
+        }
 
     @PluginMethod
     fun cancelHttp(call: PluginCall) {
@@ -228,6 +234,7 @@ class LanternStoragePlugin : Plugin() {
         val fileIndex = call.getInt("fileIndex") ?: return call.reject("Missing file index")
         runHttp(call) { task ->
             val source = sources[handle] ?: error("Source expired")
+            task.progress = httpProgress(call, task, metadata(source.uri).name, source.size)
             fun connect(method: String): java.net.HttpURLConnection = httpConnection(url).also { connection ->
                 task.connection = connection; task.check(); connection.requestMethod = method
                 connection.setRequestProperty("X-LanShare-Peer", peerId)
@@ -267,6 +274,7 @@ class LanternStoragePlugin : Plugin() {
                                     val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), source.size - position).toInt())
                                     check(count >= 0) { "Source ended early" }; if (count == 0) continue
                                     digest.update(buffer, 0, count); sink.write(buffer, 0, count); position += count
+                                    task.progress?.update(position)
                                 }
                                 sink.flush()
                             }
@@ -306,6 +314,7 @@ class LanternStoragePlugin : Plugin() {
         val mime = receivedMime(path, call.getString("mime"))
         if (size !in 0..MAX_FILE_SIZE || !safeRelativePath(path) || !sha256.matches(Regex("[0-9a-f]{64}"))) return call.reject("Invalid download metadata")
         runHttp(call) { task ->
+            task.progress = httpProgress(call, task, path, size)
             var pending: DestinationHandle? = null
             try {
                 val target = createPending(path, size, mime); pending = target; task.output = target.output
@@ -331,6 +340,7 @@ class LanternStoragePlugin : Plugin() {
                                 try { target.output.write(buffer, 0, count) }
                                 catch (error: java.io.IOException) { throw IllegalStateException("Destination write failed", error) }
                                 digest.update(buffer, 0, count); received += count
+                                task.progress?.update(received)
                             }
                         }
                         break
@@ -915,7 +925,13 @@ class LanternStoragePlugin : Plugin() {
 
             val root = downloadsRoot()
             val directory = if (parent.isEmpty()) root else File(root, parent)
-            if (!directory.mkdirs() && !directory.isDirectory) throw IllegalStateException("Could not create app-scoped download directory")
+            var checked = root.canonicalFile
+            for (segment in parent.split('/').filter { it.isNotEmpty() }) {
+                val child = File(checked, segment)
+                check(child.mkdirs() || child.isDirectory) { "Could not create download directory" }
+                check(child.canonicalFile == child.absoluteFile && child.canonicalPath.startsWith(root.canonicalPath + File.separator)) { "Unsafe download directory" }
+                checked = child
+            }
             val uniqueName = uniqueFileName(directory, requestedName)
             val finalFile = File(directory, uniqueName)
             val temporary = File(directory, ".${UUID.randomUUID()}.pending")
@@ -1013,11 +1029,9 @@ class LanternStoragePlugin : Plugin() {
         return bounded + suffix
     }
 
-    private fun sanitizedPath(value: String): String = value.replace('\\', '/').replace(Regex("^[A-Za-z]:"), "")
-        .split('/').filter { it.isNotBlank() && it != "." && it != ".." }.joinToString("/") { safeSegment(it) }
+    private fun sanitizedPath(value: String): String = LanternPaths.relativePath(value)
 
-    private fun safeRelativePath(value: String): Boolean = value.isNotBlank() && value.length <= 4096 &&
-        value.split('/').size <= MAX_DEPTH && sanitizedPath(value).isNotBlank()
+    private fun safeRelativePath(value: String): Boolean = runCatching { sanitizedPath(value) == value }.getOrDefault(false)
 
     companion object {
         private const val MAX_CHUNK_BYTES = 262_144
