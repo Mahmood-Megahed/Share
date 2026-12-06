@@ -156,6 +156,7 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
     tracker = new ProgressTracker({ transferId, totalBytes: files.reduce((sum, file) => sum + BigInt(file.size), 0n), totalFiles: files.length, acceptedFileIndices: files.map((file) => file.fileIndex), onProgress: hooks.progress });
     for (const file of files) {
       await pause.wait(signal);
+      tracker.update({ bytesTransferred: completedBytes, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles }, true);
       let drop: DropSession | undefined;
       try {
         let sha256: string;

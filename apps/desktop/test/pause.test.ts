@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +8,7 @@ import { expect, it, vi } from 'vitest';
 import { downloadToDisk } from '../src/downloads';
 
 it('resumes an existing empty part when paused before the first response byte and cleans it on completion', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'lanshare-empty-pause-'));
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-empty-pause-')));
   const bytes = Buffer.alloc(1024 * 1024, 37); let requests = 0;
   const server = createServer((_request, response) => {
     requests++;

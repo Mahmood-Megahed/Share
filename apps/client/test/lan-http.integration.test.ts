@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -118,7 +118,7 @@ it('disables direct HTTP in Cloud/paired mode', async () => {
 
 it('preserves a nested folder through sender and receiver pauses, exact offsets, HTTP 206 and every SHA-256 without binary WebSocket frames', async () => {
   vi.stubGlobal('XMLHttpRequest', HttpXhr); HttpXhr.slow = true;
-  const root = await mkdtemp(join(tmpdir(), 'lanshare-folder-pause-')); directories.push(root);
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-folder-pause-'))); directories.push(root);
   const uploaded = join(root, 'host'); const downloaded = join(root, 'receiver');
   await mkdir(uploaded); await mkdir(downloaded);
   const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' }), { downloadsDirectory: () => uploaded }); servers.push(server);
