@@ -1,3 +1,4 @@
+export * from './http-pause.js';
 export * from './types.js';
 export * from './text.js';
 export * from './errors.js';

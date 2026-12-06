@@ -1,12 +1,11 @@
-import { registerPlugin } from '@capacitor/core';
+import { cachedLanDiscovery } from './last-lan-host';
+import { nativeLanDiscovery as LanternDiscovery } from './native-lan-discovery';
 import { connectionRoute, validateServerUrl } from './server-url';
 
-interface DiscoveryPlugin {
-  scan(options: { timeoutMs: number; excludeUrls: string[] }): Promise<{ urls: string[] }>;
-  cancel(): Promise<void>;
-}
-const LanternDiscovery = registerPlugin<DiscoveryPlugin>('LanternDiscovery');
 export async function discoverLan(signal: AbortSignal, excludeUrls: string[] = []): Promise<string | undefined> {
+  return excludeUrls.length ? scanLan(signal, excludeUrls) : cachedLanDiscovery(signal, (scanSignal) => scanLan(scanSignal, excludeUrls));
+}
+async function scanLan(signal: AbortSignal, excludeUrls: string[]): Promise<string | undefined> {
   if (signal.aborted) return undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort = (): void => {};

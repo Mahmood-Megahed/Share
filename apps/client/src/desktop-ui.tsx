@@ -59,6 +59,7 @@ export function DesktopLifecycle({ state }: { state: ClientSnapshot }) {
   const active = !!state.active && !['complete', 'cancelled', 'failed', 'interrupted', 'partial-failure', 'declined'].includes(state.active.state);
   const incoming = state.incoming?.offer.transferId;
   const sender = state.incoming?.peer.name;
+  useEffect(() => { void desktop?.setTransferPaused(state.active?.paused === true).catch(() => undefined); }, [desktop, state.active?.paused]);
   useEffect(() => { void desktop?.setTransferActive(active).catch(() => undefined); }, [desktop, active]);
   useEffect(() => () => { void desktop?.setTransferActive(false).catch(() => undefined); }, [desktop]);
   useEffect(() => { if (incoming) void desktop?.notifyIncoming(`Incoming transfer from ${sender ?? 'a nearby device'} / طلب استلام`).catch(() => undefined); }, [desktop, incoming, sender]);

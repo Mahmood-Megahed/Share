@@ -28,6 +28,8 @@ export interface DesktopBridge {
   notifyIncoming(body: string): Promise<void>;
   registerSource(file: File, metadata: DesktopSourceMetadata): Promise<{ sha256: string; sourceUrl: string }>;
   download(input: { operationId: string; url: string; path: string; size: string; sha256: string }): Promise<{ savedPath: string }>;
+  setHttpPaused(operationId: string, paused: boolean): Promise<void>;
+  setTransferPaused(paused: boolean): Promise<void>;
   cancel(operationId: string): Promise<void>;
   onProgress(callback: (progress: { operationId: string; bytes: number }) => void): () => void;
 }

@@ -1,3 +1,4 @@
+import { HttpPauseController } from '@lantern/transfer-core';
 import { stableExecutablePath, WindowsSendTo } from './windows-integration.js';
 import { safeHttpLink } from '@lantern/protocol';
 import { LaunchFileQueue, parseFileArguments, SummonHotkey } from './launch.js';
@@ -17,8 +18,11 @@ let tray: Tray | undefined;
 let server: Awaited<ReturnType<typeof DesktopServer.startDesktopServer>> | undefined;
 let quitting = false;
 let powerId: number | undefined;
+let transferActive = false;
+let transferPaused = false;
 let downloads = '';
 const operations = new Map<string, AbortController>();
+const pauses = new Map<string, HttpPauseController>();
 const sources = new Set<string>();
 const launchFiles = new LaunchFileQueue();
 const diskSources = new Map<string, string>();
@@ -110,12 +114,24 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
   });
   handle('desktop:active', (active) => {
     if (typeof active !== 'boolean') throw new Error('Invalid transfer activity');
-    if (active && powerId === undefined) powerId = powerSaveBlocker.start('prevent-app-suspension');
+    transferActive = active;
+    if (active && !transferPaused && powerId === undefined) powerId = powerSaveBlocker.start('prevent-app-suspension');
     if (!active) { releasePower(); for (const id of sources) server?.streams.cancel(id); sources.clear(); downloadLayouts.clear(); }
   });
   handle('desktop:notify', (input) => {
     const body = string(input, 300);
     if (window && (!window.isVisible() || !window.isFocused()) && Notification.isSupported()) { const notification = new Notification({ title: 'LanShare', body }); notification.on('click', focus); notification.show(); }
+  });
+  handle('desktop:paused', (paused) => {
+    if (typeof paused !== 'boolean') throw new Error('Invalid pause state');
+    transferPaused = paused;
+    for (const id of sources) server?.streams.setPaused(id, paused);
+    if (paused) releasePower();
+    else if (transferActive && powerId === undefined) powerId = powerSaveBlocker.start('prevent-app-suspension');
+  });
+  handle('desktop:http-paused', (input) => {
+    const args = record(input); if (typeof args['paused'] !== 'boolean') throw new Error('Invalid pause state');
+    pauses.get(string(args['operationId'], 200))?.setPaused(args['paused']);
   });
   handle('desktop:cancel', (input) => operations.get(string(input, 200))?.abort());
   handle('desktop:register', async (input) => {
@@ -146,10 +162,11 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const key = request.operationId.split(':')[0]!;
     if (!downloadLayouts.has(key)) { if (downloadLayouts.size >= 64) throw new Error('Too many download sessions'); downloadLayouts.set(key, new DownloadLayout(downloads)); }
     const controller = new AbortController(); operations.set(request.operationId, controller);
+    const pause = new HttpPauseController(); pauses.set(request.operationId, pause);
     try {
-      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key));
+      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause);
       return { savedPath };
-    } finally { operations.delete(request.operationId); }
+    } finally { operations.delete(request.operationId); pauses.delete(request.operationId); }
   });
 }
 function menu(): void {

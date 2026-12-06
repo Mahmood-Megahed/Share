@@ -47,7 +47,7 @@ class LanternLocalSignalingServer(context: android.content.Context, port: Int, c
     }
     private data class Ticket(val owner: String, val code: String, val token: String, val expiresAt: Long)
     private data class Pending(val id: String, val ticket: Ticket, val joiner: String, val expiresAt: Long)
-    private data class Session(val id: String, val initiator: String, val receiver: String, var answered: Boolean = false, var updatedAt: Long = System.currentTimeMillis(), val relayPeers: MutableSet<String> = mutableSetOf(), val streamTransferId: String? = null) {
+    private data class Session(val id: String, val initiator: String, val receiver: String, var answered: Boolean = false, var paused: Boolean = false, var updatedAt: Long = System.currentTimeMillis(), val relayPeers: MutableSet<String> = mutableSetOf(), val streamTransferId: String? = null) {
         fun matches(a: String, b: String) = initiator == a && receiver == b || initiator == b && receiver == a
     }
     private val ready = CountDownLatch(1)
@@ -155,7 +155,7 @@ class LanternLocalSignalingServer(context: android.content.Context, port: Int, c
         if (peer.device == null) { fail(peer, "NOT_REGISTERED", "Register before sending messages"); return }
         peer.lastSeen = now
         when (type) {
-            "lan-stream.create", "lan-stream.respond", "lan-stream.publish", "lan-stream.received" -> streamMessage(peer, json)
+            "lan-stream.create", "lan-stream.respond", "lan-stream.publish", "lan-stream.received", "lan-stream.control" -> streamMessage(peer, json)
             "relay.open" -> openRelay(peer, json)
             "heartbeat" -> { peer.lastSeen = now; send(peer, envelope("heartbeat.ack").put("serverTime", now)) }
             "rename" -> peer.device?.let { it.put("name", json.getString("name").trim()); send(peer, envelope("device.upsert").put("device", it)); publish() }
@@ -374,6 +374,13 @@ class LanternLocalSignalingServer(context: android.content.Context, port: Int, c
                     send(other, envelope("lan-stream.complete").put("from", peer.id).put("sessionId", id).put("transferId", transferId).put("fileIndex", json.getInt("fileIndex")).put("sha256", json.getString("sha256")).put("sourceUrl", json.getString("sourceUrl")))
                     session.updatedAt = System.currentTimeMillis()
                 }
+                "lan-stream.control" -> {
+                    val session = sessions[id] ?: error("Unknown stream")
+                    check(session.answered && session.matches(peer.id, to) && session.streamTransferId == transferId)
+                    session.paused = json.getBoolean("paused"); streams.setPaused(id, session.paused)
+                    val control = JSONObject(json.toString()); control.remove("to"); control.put("from", peer.id); send(other, control)
+                    session.updatedAt = System.currentTimeMillis()
+                }
                 "lan-stream.received" -> {
                     val session = sessions[id] ?: error("Unknown stream")
                     check(session.receiver == peer.id && session.initiator == to && session.streamTransferId == transferId && streams.received(id, peer.id, transferId, json.getInt("fileIndex"), json.getString("sha256")))
@@ -423,7 +430,7 @@ class LanternLocalSignalingServer(context: android.content.Context, port: Int, c
         val now = System.currentTimeMillis()
         peers.values.toList().filter { now - it.lastSeen > if (it.device == null) 5000 else 90000 }.forEach { evict(it, "Presence heartbeat expired") }
         tickets.values.toList().filter { ticket -> ticket.expiresAt <= now || pending.values.any { it.ticket == ticket && it.expiresAt <= now } }.forEach { cancelPairs(it.owner, "pair.expired") }
-        sessions.values.toList().filter { it.relayPeers.isEmpty() && now - it.updatedAt > (if (it.streamTransferId != null) 20 * 60 * 1000L else 90000L) }.forEach { session ->
+        sessions.values.toList().filter { !it.paused && it.relayPeers.isEmpty() && now - it.updatedAt > (if (it.streamTransferId != null) 20 * 60 * 1000L else 90000L) }.forEach { session ->
             sessions.remove(session.id); streams.cancel(session.id, true)
             listOf(session.initiator to session.receiver, session.receiver to session.initiator).forEach { (target, from) -> find(target)?.let { send(it, envelope("session.closed").put("from", from).put("sessionId", session.id)) } }
         }
@@ -476,6 +483,7 @@ class LanternLocalSignalingServer(context: android.content.Context, port: Int, c
             "pair.join" -> keys(json, base, setOf("code", "token")) && (json.has("code") xor json.has("token")) && if (json.has("code")) (json.opt("code") as? String)?.matches(Regex("[0-9]{4}")) == true else (json.opt("token") as? String)?.matches(Regex("[A-Za-z0-9_-]{43}")) == true
             "pair.respond" -> shape("requestId", "accept") && uuid(json, "requestId") && json.opt("accept") is Boolean
             "lan-stream.create" -> shape("to", "sessionId", "transferId", "entries", "manifestHash") && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && json.optString("manifestHash").matches(Regex("[0-9a-f]{64}")) && validStreamEntries(json.optJSONArray("entries"))
+            "lan-stream.control" -> shape("to", "sessionId", "transferId", "paused") && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && json.opt("paused") is Boolean
             "lan-stream.respond" -> keys(json, base + setOf("to", "sessionId", "transferId", "accept"), setOf("acceptedFileIndices")) && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && json.opt("accept") is Boolean && (!json.has("acceptedFileIndices") || json.optJSONArray("acceptedFileIndices")?.let { values -> values.length() in 1..4096 && (0 until values.length()).all { (values.opt(it) as? Number)?.toDouble()?.let { value -> value in 0.0..Int.MAX_VALUE.toDouble() && value % 1.0 == 0.0 } == true } } == true)
             "lan-stream.publish" -> shape("to", "sessionId", "transferId", "fileIndex", "sha256", "sourceUrl") && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && (json.opt("fileIndex") as? Number)?.toDouble()?.let { it in 0.0..Int.MAX_VALUE.toDouble() && it % 1.0 == 0.0 } == true && json.optString("sha256").matches(Regex("[0-9a-f]{64}")) && string(json, "sourceUrl", 1, 512)
             "lan-stream.received" -> shape("to", "sessionId", "transferId", "fileIndex", "sha256") && uuid(json, "to") && uuid(json, "sessionId") && uuid(json, "transferId") && (json.opt("fileIndex") as? Number)?.toDouble()?.let { it in 0.0..Int.MAX_VALUE.toDouble() && it % 1.0 == 0.0 } == true && json.optString("sha256").matches(Regex("[0-9a-f]{64}"))

@@ -1,3 +1,11 @@
+import { mkdtemp, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { HttpPauseController, type ProgressSnapshot } from '@lantern/transfer-core';
+import { downloadToDisk } from '../../desktop/src/downloads';
+import { DownloadLayout } from '../../signaling/src/disk-storage';
+import type { DesktopBridge } from '../src/desktop-bridge';
 import { createHash, randomUUID } from 'node:crypto';
 import { request, type ClientRequest } from 'node:http';
 import { Readable } from 'node:stream';
@@ -11,6 +19,9 @@ import { attachmentUrl, receiveLanHttp, sendLanHttp, streamManifest, type HttpDo
 import { selectFiles } from '../src/sources';
 
 class HttpXhr {
+  static slow = false;
+  static uploads: Array<{ offset: number; size: number }> = [];
+  static chunk: ((loaded: number) => void) | undefined;
   private url = ''; private method = ''; private headers: Record<string, string> = {};
   private request: ClientRequest | undefined;
   responseText = ''; status = 0; timeout = 0;
@@ -20,20 +31,26 @@ class HttpXhr {
   setRequestHeader(name: string, value: string) { this.headers[name] = value; }
   abort() { this.request?.destroy(); this.onabort(); }
   send(blob: Blob) {
+    HttpXhr.uploads.push({ offset: Number(this.headers['Upload-Offset'] ?? 0), size: blob.size });
     this.request = request(this.url, { method: this.method, headers: { ...this.headers, 'Content-Length': String(blob.size) } }, (response) => {
       this.status = response.statusCode ?? 0;
       response.setEncoding('utf8'); response.on('data', (chunk: string) => { this.responseText += chunk; });
       response.on('end', () => this.onload()); response.on('error', () => this.onerror());
     });
     this.request.on('error', () => this.onerror());
-    const source = Readable.fromWeb(blob.stream() as Parameters<typeof Readable.fromWeb>[0]);
-    let loaded = 0; source.on('data', (chunk: Buffer) => { loaded += chunk.length; this.upload.onprogress({ loaded }); });
+    const source = HttpXhr.slow ? Readable.from((async function* () {
+      for (let offset = 0; offset < blob.size; offset += 65536) {
+        await delay(2); yield Buffer.from(await blob.slice(offset, offset + 65536).arrayBuffer());
+      }
+    })()) : Readable.fromWeb(blob.stream() as Parameters<typeof Readable.fromWeb>[0]);
+    let loaded = 0; source.on('data', (chunk: Buffer) => { loaded += chunk.length; this.upload.onprogress({ loaded }); HttpXhr.chunk?.(loaded); });
     void pipeline(source, this.request).catch(() => this.onerror());
   }
 }
+const directories: string[] = [];
 const clients: SignalingClient[] = [];
 const servers: ReturnType<typeof createSignalingServer>[] = [];
-afterEach(async () => { for (const client of clients.splice(0)) client.stop(); await Promise.all(servers.splice(0).map((server) => server.close())); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(async () => { for (const client of clients.splice(0)) client.stop(); await Promise.all(servers.splice(0).map((server) => server.close())); await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true }))); HttpXhr.slow = false; HttpXhr.chunk = undefined; HttpXhr.uploads = []; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 async function register(endpoint: string, name: string, count: (binary: boolean) => void) {
   const client = new SignalingClient({ endpoint, device: { name, type: 'desktop', os: 'Test' }, store: new MemoryTrustedPeerStore(), socketFactory: (url) => {
     const socket = new WebSocket(url, { origin: url.replace(/^ws/u, 'http').replace(/\/ws$/u, '') });
@@ -98,3 +115,93 @@ it('disables direct HTTP in Cloud/paired mode', async () => {
   expect(client.lanStreamAvailable).toBe(false);
   expect((await fetch(listening.url.replace('ws:', 'http:').replace('/ws', `/api/lan-stream/${'a'.repeat(32)}`))).status).toBe(403);
 });
+
+it('preserves a nested folder through sender and receiver pauses, exact offsets, HTTP 206 and every SHA-256 without binary WebSocket frames', async () => {
+  vi.stubGlobal('XMLHttpRequest', HttpXhr); HttpXhr.slow = true;
+  const root = await mkdtemp(join(tmpdir(), 'lanshare-folder-pause-')); directories.push(root);
+  const uploaded = join(root, 'host'); const downloaded = join(root, 'receiver');
+  await mkdir(uploaded); await mkdir(downloaded);
+  const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' }), { downloadsDirectory: () => uploaded }); servers.push(server);
+  const endpoint = (await server.listen()).url;
+  const ranges: string[] = [];
+  server.http.on('request', (request) => { if (request.headers.range) ranges.push(request.headers.range); });
+  let binaryFrames = 0;
+  const count = (binary: boolean) => { if (binary) binaryFrames++; };
+  const sender = await register(endpoint, 'Folder sender', count); const receiver = await register(endpoint, 'Folder receiver', count);
+  const receiverId = receiver.currentDevice!.id; const senderId = sender.currentDevice!.id;
+  await vi.waitFor(() => expect(sender.currentDevices.some((peer) => peer.id === receiverId)).toBe(true));
+  const payloads: Map<string, Uint8Array<ArrayBuffer>> = new Map(Array.from({ length: 12 }, (_, index) => [`Folder/level-${index % 3}/deep/file-${index}.bin`, Uint8Array.from({ length: index === 0 ? 4 * 1024 * 1024 + 31 : 32768 + index }, (_, offset) => (offset * 31 + index * 17) % 251)] as const));
+  const tree = selectFiles([...payloads].map(([path, bytes]) => {
+    const file = new File([bytes], path.split('/').at(-1)!);
+    Object.defineProperty(file, 'webkitRelativePath', { value: path }); return file;
+  }));
+  const sessionId = randomUUID(); const transferId = randomUUID(); const signal = new AbortController().signal;
+  const sending = new HttpPauseController(); const receiving = new HttpPauseController(); const diskPause = new HttpPauseController();
+  receiver.onMessage((message) => { if (message.type === 'lan-stream.control' && message.sessionId === sessionId) receiving.setPaused(message.paused); });
+  sender.onMessage((message) => { if (message.type === 'lan-stream.control' && message.sessionId === sessionId) sending.setPaused(message.paused); });
+  const diskProgress = new Set<(event: { operationId: string; bytes: number }) => void>();
+  const layout = new DownloadLayout(downloaded); let receiverPaused = false; let receiverOffset = 0;
+  let releaseDownloadPause: () => void = () => {};
+  const downloadPaused = new Promise<void>((resolve) => { releaseDownloadPause = resolve; });
+  const desktop = {
+    hasDiskPath: () => false, getFreeSpaceBytes: async () => ({ bytes: '1000000000' }),
+    setHttpPaused: async (_id: string, paused: boolean) => { diskPause.setPaused(paused); },
+    cancel: async () => {},
+    onProgress: (listener: (event: { operationId: string; bytes: number }) => void) => { diskProgress.add(listener); return () => { diskProgress.delete(listener); }; },
+    download: async (input: Parameters<DesktopBridge['download']>[0]) => ({ savedPath: await downloadToDisk(input, downloaded, signal, (bytes) => {
+      for (const listener of diskProgress) listener({ operationId: input.operationId, bytes });
+      if (!receiverPaused && bytes >= 524288 && bytes < Number(input.size)) {
+        receiverPaused = true; receiving.setPaused(true); diskPause.setPaused(true);
+        receiver.controlLanStream(senderId, sessionId, transferId, true); releaseDownloadPause();
+      }
+    }, layout, diskPause) }),
+  } satisfies Pick<DesktopBridge, 'hasDiskPath' | 'getFreeSpaceBytes' | 'setHttpPaused' | 'cancel' | 'onProgress' | 'download'>;
+  vi.stubGlobal('window', { lanternDesktop: desktop });
+  let senderPaused = false; let releaseUploadPause: () => void = () => {};
+  const uploadPaused = new Promise<void>((resolve) => { releaseUploadPause = resolve; });
+  HttpXhr.chunk = (loaded) => {
+    if (!senderPaused && loaded >= 524288) {
+      senderPaused = true; sending.setPaused(true);
+      sender.controlLanStream(receiverId, sessionId, transferId, true); releaseUploadPause();
+    }
+  };
+  let offer: LanStreamOffer | undefined; let links: HttpDownload[] = []; let lastProgress: ProgressSnapshot | undefined;
+  const received = new Promise<void>((resolve, reject) => {
+    receiver.onMessage((message) => {
+      if (message.type !== 'lan-stream.offer') return; offer = message;
+      void receiveLanHttp(receiver, message, streamManifest(message), endpoint, signal, async () => tree.manifest.entries.flatMap((entry) => entry.kind === 'file' ? [entry.fileIndex] : []), (progress) => { lastProgress = progress; }, (files) => { links = files; }, receiving).then(resolve, reject);
+    });
+  });
+  const sent = sendLanHttp(sender, tree, receiverId, transferId, sessionId, endpoint, signal, { progress: () => {}, state: () => {} }, sending);
+  void sent.catch(() => undefined); void received.catch(() => undefined);
+  await uploadPaused;
+  await vi.waitFor(() => expect(receiving.paused).toBe(true));
+  const first = tree.manifest.entries.find((entry) => entry.kind === 'file'); if (!first || first.kind !== 'file' || !offer) throw new Error('No upload');
+  let uploadOffset = 0;
+  await vi.waitFor(async () => {
+    const head = await fetch(attachmentUrl(offer!.urls[0]!, sessionId, senderId, first.fileIndex), { method: 'HEAD' });
+    expect(head.headers.get('Upload-In-Progress')).toBe('false'); uploadOffset = Number(head.headers.get('Upload-Offset')); expect(uploadOffset).toBeGreaterThan(0);
+  });
+  expect((await readdir(uploaded)).some((path) => path.endsWith('.part'))).toBe(true);
+  expect(uploadOffset).toBeLessThan(Number(first.size));
+  sender.controlLanStream(receiverId, sessionId, transferId, false); sending.setPaused(false);
+  await downloadPaused;
+  await vi.waitFor(() => expect(sending.paused).toBe(true));
+  await vi.waitFor(async () => {
+    const parts = (await readdir(downloaded)).filter((path) => path.endsWith('.part')); expect(parts).toHaveLength(1);
+    receiverOffset = (await stat(join(downloaded, parts[0]!))).size; expect(receiverOffset).toBeGreaterThan(0);
+  });
+  receiver.controlLanStream(senderId, sessionId, transferId, false); receiving.setPaused(false); diskPause.setPaused(false);
+  await Promise.all([sent, received]);
+  expect(HttpXhr.uploads.some((upload) => upload.offset === uploadOffset)).toBe(true);
+  expect(ranges).toContain(`bytes=${receiverOffset}-`);
+  expect(links).toHaveLength(payloads.size); expect(lastProgress?.completedPercent).toBe(100);
+  for (const file of links) {
+    const expected = createHash('sha256').update(payloads.get(file.name)!).digest('hex');
+    expect(file.sha256).toBe(expected); expect(relative(downloaded, file.savedPath!).split(sep).join("/")).toBe(file.name);
+    expect(createHash('sha256').update(await readFile(file.savedPath!)).digest('hex')).toBe(expected);
+    expect(createHash('sha256').update(await readFile(join(uploaded, file.name))).digest('hex')).toBe(expected);
+  }
+  for (const directory of [uploaded, downloaded]) expect((await readdir(directory, { recursive: true })).filter((path) => path.endsWith('.part'))).toEqual([]);
+  expect(binaryFrames).toBe(0); sender.closeSession(receiverId, sessionId); await tree.close();
+}, 20000);

@@ -48,6 +48,31 @@ class LanternDiscoveryPlugin : Plugin() {
         var resolving = false
     }
 
+    private val cachedProbes = Executors.newSingleThreadExecutor()
+
+    @PluginMethod
+    fun probeHost(call: PluginCall) {
+        val host = call.getString("host").orEmpty()
+        val match = Regex("http://((?:[0-9]{1,3}[.]){3}[0-9]{1,3}):8787").matchEntire(host)
+        val parts = match?.groupValues?.get(1)?.split('.')?.mapNotNull { it.toIntOrNull() }.orEmpty()
+        if (parts.size != 4 || parts.any { it !in 0..255 } || !(parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && parts[1] in 16..31)) {
+            call.resolve(JSObject().put("healthy", false)); return
+        }
+        cachedProbes.execute {
+            val connection = java.net.URL("$host/healthz").openConnection() as java.net.HttpURLConnection
+            val healthy = try {
+                connection.connectTimeout = 250; connection.readTimeout = 300
+                connection.instanceFollowRedirects = false
+                connection.responseCode == 200 && connection.inputStream.bufferedReader().use { reader ->
+                    val body = CharArray(1025); var count = 0
+                    while (count < body.size) { val read = reader.read(body, count, body.size - count); if (read < 0) break; count += read }
+                    count in 1..1024 && org.json.JSONObject(String(body, 0, count)).optString("status") == "ok"
+                }
+            } catch (_: Exception) { false } finally { connection.disconnect() }
+            call.resolve(JSObject().put("healthy", healthy))
+        }
+    }
+
     @PluginMethod
     fun scan(call: PluginCall) {
         handler.post {
@@ -212,5 +237,5 @@ class LanternDiscoveryPlugin : Plugin() {
     }
 
     override fun handleOnPause() { active?.let(::finish); super.handleOnPause() }
-    override fun handleOnDestroy() { try { active?.let(::finish) } finally { super.handleOnDestroy() } }
+    override fun handleOnDestroy() { cachedProbes.shutdownNow(); try { active?.let(::finish) } finally { super.handleOnDestroy() } }
 }

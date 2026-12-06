@@ -4,8 +4,8 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import type { WriteStream } from 'node:fs';
-import type * as NativeFs from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import type * as NativeFs from 'node:fs/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../signaling/src/config';
 import { cleanupTempFiles, createDownloadPart, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName } from '../../signaling/src/disk-storage';
@@ -13,11 +13,13 @@ import { LanStreamManager } from '../../signaling/src/lan-stream';
 import { downloadToDisk } from '../src/downloads';
 import { FIREWALL_FIX_COMMAND, getDesktopDiagnostics, startDesktopServer, startWithRecovery } from '../src/server';
 
-const { writers } = vi.hoisted(() => ({ writers: [] as WriteStream[] }));
-vi.mock('node:fs', async (importOriginal) => {
+const { writers } = vi.hoisted(() => ({ writers: [] as FileHandle[] }));
+vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof NativeFs>();
-  return { ...fs, createWriteStream: (...args: Parameters<typeof fs.createWriteStream>) => {
-    const stream = fs.createWriteStream(...args); writers.push(stream); return stream;
+  return { ...fs, open: async (...args: Parameters<typeof fs.open>) => {
+    const handle = await fs.open(...args);
+    if (String(args[0]).endsWith('.part') && args[1] !== 'r') writers.push(handle);
+    return handle;
   } };
 });
 
@@ -66,7 +68,7 @@ it('aborts four concurrent streams and retries immediately with closed handles a
     await rename(saved, `${saved}.closed`); await rm(`${saved}.closed`);
   }));
   expect(await readdir(downloads)).toEqual([]);
-  expect(writers).toHaveLength(8); expect(writers.every((writer) => writer.closed)).toBe(true);
+  expect(writers).toHaveLength(8); expect(writers.every((writer) => writer.fd === -1)).toBe(true);
   const moved = `${downloads}-closed`; await rename(downloads, moved); await rename(moved, downloads);
 });
 it.each(['CON.txt', 'nul', 'PRN.log', 'AUX', 'COM1.zip', 'LPT9.pdf', 'file.. ', 'bad<>:|?*.txt', `${'a'.repeat(256)}.txt`])('rejects unsafe Windows filename %s before creating files', async (input) => {

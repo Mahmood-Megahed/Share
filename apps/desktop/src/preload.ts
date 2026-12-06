@@ -40,6 +40,8 @@ const bridge: DesktopBridge = {
     return ipcRenderer.invoke('desktop:register', { ...metadata, diskPath });
   },
   download: (input) => ipcRenderer.invoke('desktop:download', input),
+  setHttpPaused: (operationId, paused) => ipcRenderer.invoke('desktop:http-paused', { operationId, paused }),
+  setTransferPaused: (paused) => ipcRenderer.invoke('desktop:paused', paused),
   cancel: (operationId) => ipcRenderer.invoke('desktop:cancel', operationId),
   onProgress: (callback) => {
     const listener = (_event: Electron.IpcRendererEvent, value: { operationId: string; bytes: number }) => callback(value);

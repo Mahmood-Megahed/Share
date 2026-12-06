@@ -38,7 +38,7 @@ describe('transport settings and indicator', () => {
     expect(toggle.checked).toBe(false);
     fireEvent.click(toggle);
     expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
-    expect(screen.getByText('LanShare v1.5.0')).toBeTruthy();
+    expect(screen.getByText('LanShare v1.5.1')).toBeTruthy();
   });
 
   it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {
@@ -300,4 +300,16 @@ describe('composer keyboard controls', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Clear queue' })); expect(runtime.clearQueue).toHaveBeenCalledOnce();
     fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['x'], 'x.txt')] } }); expect(screen.queryByRole('button', { name: 'Share via Direct Link' })).toBeNull();
   });
+});
+
+it.each([['en', 'send', 'Pause', 'Resume'], ['ar', 'receive', 'إيقاف مؤقت', 'استكمال']] as const)('exposes manual HTTP pause and resume in %s for %s', (language, direction, pauseLabel, resumeLabel) => {
+  localStorage.setItem('lantern.language', language);
+  const active: TransferView = { id: 'http', peer: device, direction, state: 'transferring', primaryName: 'folder/file', fileCount: 1, folderCount: 1, totalBytes: '1000', verified: false, progress: null, transportKind: 'lan-http' };
+  const runtime = model({ active }); runtime.pause = vi.fn();
+  const view = render(<App runtime={runtime} />);
+  fireEvent.click(screen.getByRole('button', { name: pauseLabel })); expect(runtime.pause).toHaveBeenCalledOnce();
+  const paused = model({ active: { ...active, paused: true } }); paused.resume = vi.fn(async () => {});
+  view.rerender(<App runtime={paused} />);
+  expect(screen.queryByRole('button', { name: pauseLabel })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: resumeLabel })); expect(paused.resume).toHaveBeenCalledOnce();
 });

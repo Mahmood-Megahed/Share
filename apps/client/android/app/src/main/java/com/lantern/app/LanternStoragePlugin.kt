@@ -165,25 +165,51 @@ class LanternStoragePlugin : Plugin() {
         super.handleOnDestroy()
     }
 
-    private class HttpTask {
+    private class HttpTask(private val context: android.content.Context) {
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile var connection: java.net.HttpURLConnection? = null
         @Volatile var input: InputStream? = null
         @Volatile var output: OutputStream? = null
         var progress: LanternHttpProgress? = null
         private val stopped = java.util.concurrent.CountDownLatch(1)
+        @Volatile var pauseRevision = 0
+        @Volatile private var paused = false
+        @Volatile private var resumed = java.util.concurrent.CountDownLatch(0)
+        private var locks: LanternTransferLocks? = null
+        @Synchronized fun setPaused(value: Boolean) {
+            if (paused == value) return
+            paused = value
+            if (value) {
+                pauseRevision++; resumed = java.util.concurrent.CountDownLatch(1)
+                locks?.close(); locks = null
+                closeConnection()
+            } else resumed.countDown()
+        }
+        @Synchronized fun releaseLocks() { locks?.close(); locks = null }
         fun closeConnection() {
             runCatching { connection?.disconnect() }; connection = null
             runCatching { input?.close() }; input = null
         }
         fun cancel() {
-            cancelled.set(true); stopped.countDown(); closeConnection()
+            cancelled.set(true); stopped.countDown(); resumed.countDown(); closeConnection(); releaseLocks()
             runCatching { output?.close() }; output = null
         }
         fun retry(attempt: Int) {
             check(); stopped.await(minOf(250L shl attempt, 4000L), TimeUnit.MILLISECONDS); check()
         }
-        fun check() { check(!cancelled.get()) { "HTTP transfer cancelled" } }
+        fun check() {
+            while (true) {
+                val latch = synchronized(this) {
+                    check(!cancelled.get()) { "HTTP transfer cancelled" }
+                    if (!paused) {
+                        if (locks == null) locks = LanternTransferLocks(context)
+                        return
+                    }
+                    resumed
+                }
+                latch.await()
+            }
+        }
     }
     private val httpTasks = ConcurrentHashMap<String, HttpTask>()
 
@@ -202,13 +228,13 @@ class LanternStoragePlugin : Plugin() {
 
     private fun runHttp(call: PluginCall, operation: (HttpTask) -> Unit) {
         val id = call.getString("operationId") ?: return call.reject("Missing HTTP operation")
-        val task = HttpTask()
+        val task = HttpTask(context)
         synchronized(guestLock) {
             if (destroyed || httpTasks.size >= 4 || httpTasks.putIfAbsent(id, task) != null) { call.reject("HTTP operation unavailable"); return }
         }
         try {
             io.execute {
-                try { task.check(); LanternTransferLocks(context).use { operation(task) } }
+                try { task.check(); operation(task) }
                 catch (error: Exception) { call.reject("Direct LAN HTTP failed", error) }
                 finally { try { task.progress?.close(); task.cancel() } finally { httpTasks.remove(id, task) } }
             }
@@ -219,6 +245,13 @@ class LanternStoragePlugin : Plugin() {
         LanternHttpProgress(context, name, total, { task.cancel() }) { bytes ->
             notifyListeners("httpProgress", JSObject().put("operationId", call.getString("operationId")).put("bytes", bytes.toString()))
         }
+
+    @PluginMethod
+    fun setHttpPaused(call: PluginCall) {
+        val id = call.getString("operationId") ?: return call.reject("Missing HTTP operation")
+        val paused = call.getBoolean("paused") ?: return call.reject("Missing pause state")
+        httpTasks[id]?.setPaused(paused); call.resolve()
+    }
 
     @PluginMethod
     fun cancelHttp(call: PluginCall) {
@@ -241,10 +274,12 @@ class LanternStoragePlugin : Plugin() {
                 connection.setRequestProperty("X-LanShare-Session", sessionId)
                 connection.setRequestProperty("X-LanShare-File-Index", fileIndex.toString())
             }
-            for (attempt in 0..5) {
+            var failures = 0
+            while (true) {
+                task.check(); val revision = task.pauseRevision
                 try {
                     val head = connect("HEAD")
-                    if (head.responseCode != 200) throw java.io.IOException("HTTP upload offset unavailable")
+                    if (head.responseCode != 200 || head.getHeaderField("Upload-In-Progress") == "true") throw java.io.IOException("HTTP upload offset unavailable")
                     val offset = head.getHeaderField("Upload-Offset")?.toLongOrNull() ?: error("Missing upload offset")
                     check(offset in 0..source.size) { "Invalid upload offset" }
                     val completedHash = head.getHeaderField("X-LanShare-SHA256")
@@ -263,7 +298,7 @@ class LanternStoragePlugin : Plugin() {
                         while (position < offset) {
                             task.check()
                             val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), offset - position).toInt())
-                            check(count >= 0) { "Source ended early" }; if (count == 0) continue
+                            if (count < 0) throw java.io.EOFException("Source ended early"); if (count == 0) continue
                             digest.update(buffer, 0, count); position += count
                         }
                         if (connection != null) {
@@ -272,7 +307,7 @@ class LanternStoragePlugin : Plugin() {
                                 while (position < source.size) {
                                     task.check()
                                     val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), source.size - position).toInt())
-                                    check(count >= 0) { "Source ended early" }; if (count == 0) continue
+                                    if (count < 0) throw java.io.EOFException("Source ended early"); if (count == 0) continue
                                     digest.update(buffer, 0, count); sink.write(buffer, 0, count); position += count
                                     task.progress?.update(position)
                                 }
@@ -296,8 +331,8 @@ class LanternStoragePlugin : Plugin() {
                     call.resolve(JSObject().put("size", source.size.toString()).put("sha256", sha256))
                     break
                 } catch (error: java.io.IOException) {
-                    task.check(); if (attempt == 5) throw error
-                    task.closeConnection(); task.retry(attempt)
+                    task.check(); if (revision == task.pauseRevision) { if (failures >= 5) throw error; task.retry(failures++) }
+                    task.closeConnection()
                 } finally {
                     task.closeConnection(); runCatching { task.output?.close() }; task.output = null
                 }
@@ -319,15 +354,17 @@ class LanternStoragePlugin : Plugin() {
             try {
                 val target = createPending(path, size, mime); pending = target; task.output = target.output
                 val digest = MessageDigest.getInstance("SHA-256"); var received = 0L
-                for (attempt in 0..5) {
+                var failures = 0
+                while (true) {
+                    task.check(); val revision = task.pauseRevision
                     try {
                         val connection = httpConnection(url); task.connection = connection; task.check()
                         connection.requestMethod = "GET"
                         connection.setRequestProperty("Accept-Encoding", "identity")
                         if (received > 0) connection.setRequestProperty("Range", "bytes=$received-")
-                        check(connection.responseCode == (if (received > 0) 206 else 200) &&
+                        if (!(connection.responseCode == (if (received > 0) 206 else 200) &&
                             connection.getHeaderField("Content-Length")?.toLongOrNull() == size - received &&
-                            (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size")) { "HTTP download rejected" }
+                            (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size"))) throw java.io.IOException("HTTP download rejected")
                         val input = connection.inputStream; task.input = input
                         input.use { stream ->
                             val buffer = ByteArray(64 * 1024)
@@ -346,8 +383,8 @@ class LanternStoragePlugin : Plugin() {
                         break
                     } catch (error: java.io.IOException) {
                         task.check(); if (received == size) break
-                        if (attempt == 5) throw error
-                        task.closeConnection(); task.retry(attempt)
+                        if (revision == task.pauseRevision) { if (failures >= 5) throw error; task.retry(failures++) }
+                        task.closeConnection()
                     } finally { task.closeConnection() }
                 }
                 task.check()

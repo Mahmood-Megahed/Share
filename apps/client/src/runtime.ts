@@ -1,3 +1,5 @@
+import { cachedLanDiscovery, rememberLanHost } from './last-lan-host';
+import { HttpPauseController } from '@lantern/transfer-core';
 import { autoCopyReceivedText } from './text-ux';
 import { preflightNativeStorage } from './storage-preflight';
 import { readTrustedDevices, saveTrustedDevices, shouldAutoAcceptTrusted, type TrustedDevice } from './trusted-devices';
@@ -26,7 +28,7 @@ export const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostSta
 export type ProblemKey = keyof typeof words.en;
 export type HistoryStatus = 'complete' | 'cancelled' | 'declined' | 'interrupted' | 'partial-failure' | 'failed';
 export interface TransferSummary { files?: { path: string; size: string }[]; kind?: 'text'; text?: string; fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
-export interface TransferView extends TransferSummary { startedAt?: number; finishedAt?: number; autoAccepted?: boolean; savedPaths?: string[]; acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
+export interface TransferView extends TransferSummary { startedAt?: number; finishedAt?: number; autoAccepted?: boolean; savedPaths?: string[]; acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; paused?: boolean; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
 export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt: number; }
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
 export interface TransferHistoryEntry extends TransferSummary { transport?: 'LAN HTTP' | 'P2P' | 'LAN TCP'; averageSpeed?: number; savedPaths?: string[]; id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
@@ -43,7 +45,7 @@ export interface ClientSnapshot {
 }
 export interface ClientModel {
   subscribe(listener: () => void): () => void; getSnapshot(): ClientSnapshot; start(): void; stop(): void;
-  resetLanBytesSaved?(): void; resume?(): Promise<void>; discard?(): Promise<void>;
+  resetLanBytesSaved?(): void; pause?(): void; resume?(): Promise<void>; discard?(): Promise<void>;
   sendMany?(tree: SourceTree, peers: readonly Device[]): void; sendTextMany?(text: string, peers: readonly Device[]): void; removeQueued?(id: string): void; clearQueue?(): void;
   setAutoCopyTrustedText?(value: boolean): void;
   sendText?(text: string, peer: Device): Promise<void>; setAutoAcceptTrusted?(value: boolean): void;
@@ -51,7 +53,7 @@ export interface ClientModel {
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
   setDeviceTrusted?(deviceId: string, trusted: boolean): void;
   setPreferLocalTcp?(value: boolean): void;
-  setConnectionMode?(value: ConnectionMode): void; rescanLan?(): void; hostOfflineRoom?(): void;
+  setConnectionMode?(value: ConnectionMode): void; recoverLan?(): void; rescanLan?(): void; hostOfflineRoom?(): void;
   setVisibility(value: 'network' | 'trusted'): void; setServerUrl(value: string): boolean; forgetTrusted(token: string): void; clearHistory(): void;
 }
 export interface PlatformAdapter {
@@ -138,6 +140,7 @@ export class ClientRuntime implements ClientModel {
   private peer: Awaited<ReturnType<typeof connectTransferPeer>> | undefined;
   private negotiation: { peerId: string; sessionId: string } | undefined;
   private readonly localTcpPeers = new Set<string>();
+  private httpPause: HttpPauseController | undefined;
   private httpSession: { sessionId: string; peerId: string; incoming: boolean } | undefined;
   private storage: { destination: WritableDestination; prepare(offer: IncomingTransfer, automatic?: boolean, acceptedFileIndices?: readonly number[]): Promise<void>; cleanup(): Promise<void>; readonly text?: string | undefined; readonly downloadUrl?: string | undefined; readonly historyFile?: { uri: string; mime: string } | undefined } | undefined;
   private readonly transferService: AndroidTransferServiceAdapter | undefined = createTransferService();
@@ -195,7 +198,8 @@ export class ClientRuntime implements ClientModel {
     if (typeof globalThis.crypto?.getRandomValues !== 'function') { this.patch({ problem: 'insecure' }); return; }
     const selection = new AbortController(); this.selection = selection;
     this.patch({ status: 'connecting', problem: null });
-    void this.initializeDeviceName().then(() => { selection.signal.throwIfAborted(); return this.selectEndpoint(selection.signal); }).then((endpoint) => {
+    void this.initializeDeviceName();
+    void this.selectEndpoint(selection.signal).then((endpoint) => {
       if (selection.signal.aborted || this.selection !== selection) return;
       this.selection = undefined; this.patch({ discovering: false });
       if (!endpoint) { this.patch({ status: 'stopped', problem: this.snapshot.connectionMode === 'cloud' ? 'cloudUnavailable' : 'noServerFound' }); return; }
@@ -224,7 +228,9 @@ export class ClientRuntime implements ClientModel {
       const cloud = mode === 'auto' ? cloudServerUrl() : '';
       return cloud || this.startLocalHost(signal);
     }
-    const endpoint = defaultServerUrl('web'); return mode === 'lan' && connectionRoute(endpoint) !== 'lan' ? '' : endpoint;
+    const endpoint = defaultServerUrl('web');
+    if (connectionRoute(endpoint) === 'lan') return await cachedLanDiscovery(signal, async () => endpoint) ?? endpoint;
+    return await cachedLanDiscovery(signal, async () => undefined) ?? (mode === 'lan' ? '' : endpoint);
   }
   private async startLocalHost(signal: AbortSignal): Promise<string> {
     if (signal.aborted) return '';
@@ -302,7 +308,7 @@ export class ClientRuntime implements ClientModel {
       this.unsubscribers = [client.onDevices((devices) => this.presence.update(devices)), client.onStatus((status) => {
         if (status !== 'online') this.localTcpPeers.clear();
         this.patch({ status, lanRelayAvailable: client.lanRelayAvailable, ...(status === 'online' ? { problem: null } : {}) });
-        if (status === 'online') { this.queue.kick(); clearTimeout(this.fallbackTimer); this.fallbackTimer = undefined; this.scheduleElection(client); }
+        if (status === 'online') { rememberLanHost(endpoint); this.queue.kick(); clearTimeout(this.fallbackTimer); this.fallbackTimer = undefined; this.scheduleElection(client); }
         else this.armFallback(client);
       }), client.onError((error) => {
         if (this.negotiation && client.lanRelayAvailable) this.patch({ lastTransportError: sanitizeTransportError(error) });
@@ -335,6 +341,17 @@ export class ClientRuntime implements ClientModel {
     if (!['auto', 'lan', 'cloud'].includes(connectionMode)) return;
     if (this.busy()) { this.patch({ problem: 'busy' }); return; }
     this.stop(); savePreference('connectionMode', connectionMode); this.patch({ connectionMode, problem: null }); this.start();
+  }
+  recoverLan(): void {
+    if (this.busy() || this.selection || this.snapshot.connectionMode === 'cloud' || this.snapshot.serverOverride || this.snapshot.pairTicket || this.snapshot.pairRequest || this.snapshot.pairPending) return;
+    if (this.snapshot.status !== 'online') { this.rescanLan(); return; }
+    const selection = new AbortController(); this.selection = selection;
+    const discovery = nativeAndroid() ? discoverLan(selection.signal) : cachedLanDiscovery(selection.signal, async () => undefined);
+    void discovery.then((endpoint) => {
+      if (selection.signal.aborted || this.selection !== selection) return;
+      this.selection = undefined;
+      if (endpoint && endpoint !== this.endpoint && !this.busy()) { this.stop(); this.connectSignaling(endpoint); }
+    }).catch(() => { if (this.selection === selection) this.selection = undefined; });
   }
   rescanLan(): void { if (this.client?.connectionStatus === 'online') return; if (this.busy()) { this.patch({ problem: 'busy' }); return; } this.stop(); this.start(); }
   rename(value: string): void {
@@ -439,6 +456,10 @@ export class ClientRuntime implements ClientModel {
     savePreference('trustedPeers', JSON.stringify(trustedPeers));
   }
   private message(message: ServerMessage): void {
+    if (message.type === 'lan-stream.control') {
+      if (message.sessionId === this.httpSession?.sessionId && message.from === this.httpSession.peerId && message.transferId === this.snapshot.active?.id) this.setHttpPaused(message.paused);
+      return;
+    }
     if (message.type === 'lan-stream.offer') {
       if (this.httpSession?.sessionId !== message.sessionId) void this.receiveHttp(message);
       return;
@@ -494,6 +515,7 @@ export class ClientRuntime implements ClientModel {
     const controller = new AbortController(); this.controller = controller;
     const generation = this.generation;
     this.httpSession = { sessionId: message.sessionId, peerId: message.from, incoming: true };
+    const pause = new HttpPauseController(); this.httpPause = pause;
     try {
       const manifest = streamManifest(message);
       this.patch({ active: { ...this.summary(manifest), id: message.transferId, peer: device, direction: 'receive', state: 'awaiting-consent', transportKind: 'lan-http', progress: null, verified: false }, problem: null });
@@ -521,10 +543,10 @@ export class ClientRuntime implements ClientModel {
           if (controller.signal.aborted) cancel();
         });
       }, (progress) => {
-        if (generation === this.generation) { this.active({ progress, state: progress.state, ...this.summary(manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
+        if (generation === this.generation && !this.httpPause?.paused) { this.active({ progress, state: progress.state, ...this.summary(manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
       }, (downloads, published) => {
         if (generation === this.generation) this.active({ state: 'complete', verified: true, httpDownloads: downloads, ...(published ? { publishedUri: published.uri, mimeType: published.mime } : {}) });
-      });
+      }, pause);
       void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
     } catch (error) { if (generation === this.generation && !controller.signal.aborted) { if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); this.fail(); } }
     finally { if (generation === this.generation) this.release(); }
@@ -701,13 +723,14 @@ export class ClientRuntime implements ClientModel {
       if (client?.lanStreamAvailable && this.endpoint && !isTextManifest(tree.manifest) && tree.manifest.fileCount) {
         const controller = new AbortController(); this.controller = controller;
         const sessionId = randomTransferId(); this.httpSession = { sessionId, peerId: device.id, incoming: false };
+        const pause = new HttpPauseController(); this.httpPause = pause;
         this.active({ transportKind: 'lan-http' });
         await sendLanHttp(client, tree, device.id, id, sessionId, this.endpoint, controller.signal, {
           state: (state) => this.active({ state }),
           progress: (progress) => {
-            if (token === this.generation) { this.active({ progress, state: progress.state, ...this.summary(tree.manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
+            if (token === this.generation && !this.httpPause?.paused) { this.active({ progress, state: progress.state, ...this.summary(tree.manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
           },
-        });
+        }, pause);
         if (this.snapshot.active?.state === 'declined') return;
       } else {
         const peer = await this.connect(device, true);
@@ -726,7 +749,7 @@ export class ClientRuntime implements ClientModel {
     }
   }
   private release(preserve = false): void {
-    const http = this.httpSession; this.httpSession = undefined;
+    const http = this.httpSession; this.httpSession = undefined; this.httpPause = undefined;
     if (http) { try { this.client?.closeSession(http.peerId, http.sessionId); } catch { /* The server expires disconnected sessions. */ } }
     this.generation++;
     this.resuming = false;
@@ -796,7 +819,23 @@ export class ClientRuntime implements ClientModel {
       else this.scheduleResume(Math.min(delay * 2, 4000));
     }, delay);
   }
+  private setHttpPaused(paused: boolean): void {
+    if (!this.httpPause || !this.busy()) return;
+    this.httpPause.setPaused(paused); this.active({ paused });
+    if (paused) void this.transferService?.stop().catch(() => undefined);
+    else void this.beginNativeService();
+  }
+  pause(): void {
+    const session = this.httpSession; const active = this.snapshot.active;
+    if (!session || !active || active.state !== 'transferring') return;
+    this.client?.controlLanStream(session.peerId, session.sessionId, active.id, true);
+    this.setHttpPaused(true);
+  }
   async resume(): Promise<void> {
+    if (this.httpPause?.paused && this.httpSession && this.snapshot.active) {
+      this.client?.controlLanStream(this.httpSession.peerId, this.httpSession.sessionId, this.snapshot.active.id, false);
+      this.setHttpPaused(false); return;
+    }
     const active = this.snapshot.active;
     if (!active?.resumable || this.resuming) return;
     if (active.direction === 'receive') {

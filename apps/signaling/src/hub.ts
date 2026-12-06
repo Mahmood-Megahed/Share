@@ -22,7 +22,7 @@ interface Peer {
 }
 interface Ticket { ownerId: string; code: string; token: string; expiresAt: number; }
 interface PendingPair { id: string; ticket: Ticket; joinerId: string; expiresAt: number; }
-interface Session { id: string; initiator: string; receiver: string; answered: boolean; updatedAt: number; relayPeers?: Set<string>; streamTransferId?: string; }
+interface Session { id: string; initiator: string; receiver: string; answered: boolean; updatedAt: number; relayPeers?: Set<string>; streamTransferId?: string; paused?: boolean; }
 
 const tokenHash = (token: string): string => createHash('sha256').update(token).digest('hex');
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -146,6 +146,7 @@ export class SignalingHub {
       case 'lan-stream.create': void this.createStream(peer, message); break;
       case 'lan-stream.respond': this.respondStream(peer, message); break;
       case 'lan-stream.publish': this.publishStream(peer, message); break;
+      case 'lan-stream.control': this.controlStream(peer, message); break;
       case 'lan-stream.received': this.receivedStream(peer, message); break;
       case 'relay.open': this.openRelay(peer, message.to, message.sessionId); break;
       case 'session.close': this.closeSession(peer, message.to, message.sessionId); break;
@@ -450,6 +451,14 @@ export class SignalingHub {
     this.send(receiver, { version: 1, type: 'lan-stream.complete', from: peer.id, sessionId: session.id, transferId: message.transferId, fileIndex: message.fileIndex, sha256: message.sha256, sourceUrl: message.sourceUrl });
   }
 
+  private controlStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.control' }>): void {
+    const session = this.sessions.get(message.sessionId); const other = this.peers.get(message.to);
+    if (!session?.answered || session.streamTransferId !== message.transferId || !other || !this.canReach(peer, other) || !((session.initiator === peer.id && session.receiver === other.id) || (session.receiver === peer.id && session.initiator === other.id))) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid HTTP control'); return; }
+    session.updatedAt = Date.now();
+    session.paused = message.paused; this.streams?.setPaused(session.id, message.paused);
+    this.send(other, { version: 1, type: 'lan-stream.control', from: peer.id, sessionId: session.id, transferId: message.transferId, paused: message.paused });
+  }
+
   private receivedStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.received' }>): void {
     const session = this.sessions.get(message.sessionId);
     if (!session || session.receiver !== peer.id || session.initiator !== message.to || !this.streams?.received(session.id, peer.id, message.transferId, message.fileIndex, message.sha256)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid direct HTTP receipt'); return; }
@@ -573,7 +582,7 @@ export class SignalingHub {
       if (now >= ticket.expiresAt || pending !== undefined && now >= pending.expiresAt) this.cancelPeerPairs(ticket.ownerId, 'pair.expired');
     }
     for (const session of this.sessions.values()) {
-      if (!session.relayPeers?.size && now - session.updatedAt > (session.streamTransferId ? 20 * 60_000 : 90000)) {
+      if (!session.paused && !session.relayPeers?.size && now - session.updatedAt > (session.streamTransferId ? 20 * 60_000 : 90000)) {
         this.sessions.delete(session.id);
         this.streams?.cancel(session.id, true);
         for (const [targetId, from] of [[session.initiator, session.receiver], [session.receiver, session.initiator]] as const) {

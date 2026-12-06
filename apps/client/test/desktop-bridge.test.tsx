@@ -12,6 +12,7 @@ import type { ClientModel, ClientSnapshot } from '../src/runtime';
 
 function bridge(): DesktopBridge {
   return {
+    setHttpPaused: vi.fn(async () => {}), setTransferPaused: vi.fn(async () => {}),
     setSendToEnabled: vi.fn(async (enabled: boolean) => ({ downloadsFolder: 'Downloads', hotkeyEnabled: true, hotkeyRegistered: true, sendToAvailable: true, sendToEnabled: enabled })),
     openLink: vi.fn(async () => {}), copyText: vi.fn(async () => {}),
     setHotkeyEnabled: vi.fn(async (enabled: boolean) => ({ downloadsFolder: 'C:', hotkeyEnabled: enabled, hotkeyRegistered: enabled })),

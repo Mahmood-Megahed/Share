@@ -57,6 +57,8 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
       response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ urls })); return;
     }
     if (request.url !== '/healthz' && request.url !== '/readyz') { response.writeHead(404); response.end('{"error":"not_found"}'); return; }
+    const origin = request.headers.origin;
+    if (origin && (config.allowedOrigins.has(origin) || ['http://localhost', 'https://localhost', 'capacitor://localhost'].includes(origin))) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); }
     response.writeHead(stopping ? 503 : 200);
     response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ status: stopping ? 'stopping' : 'ok', version: 1 }));
   });

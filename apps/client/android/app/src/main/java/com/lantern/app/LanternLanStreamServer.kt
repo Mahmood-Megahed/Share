@@ -34,6 +34,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
     }
     private class Session(val id: String, val transferId: String, val sender: String, val receiver: String, val token: String, val directory: File, val files: Map<Int, Entry>) {
         @Volatile var accepted: Set<Int>? = null
+        @Volatile var paused = false
         @Volatile var expiresAt = System.currentTimeMillis() + 60000
         val stopped = AtomicBoolean(false)
         val sockets = ConcurrentHashMap.newKeySet<Socket>()
@@ -61,7 +62,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                     catch (_: Exception) { if (stopped.get()) break }
                 }
             }
-            expiry.scheduleAtFixedRate({ sessions.values.filter { it.expiresAt <= System.currentTimeMillis() }.forEach(::remove) }, 1, 1, TimeUnit.SECONDS)
+            expiry.scheduleAtFixedRate({ sessions.values.filter { !it.paused && it.expiresAt <= System.currentTimeMillis() }.forEach(::remove) }, 1, 1, TimeUnit.SECONDS)
         } catch (error: Exception) { close(); throw error }
     }
     fun prepare(sender: String, receiver: String, id: String, transferId: String, entries: JSONArray): JSONObject {
@@ -103,6 +104,9 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
         if (session.accepted?.contains(index) != true || file.sha256 != sha256 || file.received) return false
         file.received = true; return true
     }
+    fun setPaused(id: String, paused: Boolean) {
+        sessions.values.filter { it.id == id }.forEach { it.paused = paused; it.expiresAt = System.currentTimeMillis() + TTL }
+    }
     fun cancel(id: String, preserveCompleted: Boolean = false) {
         sessions.values.filter { it.id == id }.forEach { session ->
             val accepted = session.accepted
@@ -140,7 +144,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
         val origin = headers["origin"]
         val cors = if (origin == null) emptyMap() else {
             val allowed = origin in setOf("http://localhost", "https://localhost", "capacitor://localhost") || runCatching { val uri = URI(origin); uri.scheme == "http" && local(uri.host.orEmpty()) && uri.rawAuthority != null && origin == "http://${uri.rawAuthority}" }.getOrDefault(false)
-            if (!allowed) { reply(socket, 403); return }; mapOf("Access-Control-Allow-Origin" to origin, "Vary" to "Origin", "Access-Control-Expose-Headers" to "X-LanShare-SHA256, Content-Range, Accept-Ranges, Upload-Offset")
+            if (!allowed) { reply(socket, 403); return }; mapOf("Access-Control-Allow-Origin" to origin, "Vary" to "Origin", "Access-Control-Expose-Headers" to "X-LanShare-SHA256, Content-Range, Accept-Ranges, Upload-Offset, Upload-In-Progress")
         }
         if (first[0] == "OPTIONS") { reply(socket, 204, headers = cors + mapOf("Access-Control-Allow-Methods" to "GET, HEAD, POST, OPTIONS", "Access-Control-Allow-Headers" to "Content-Type, X-LanShare-File-Index, X-LanShare-Peer, X-LanShare-Session, X-LanShare-SHA256, Upload-Offset, Range")); return }
         val uri = URI(first[1]); val token = uri.path.removePrefix("/api/lan-stream/")
@@ -150,7 +154,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
         val index = (headers["x-lanshare-file-index"] ?: query["fileIndex"])?.toIntOrNull()
         val file = session?.files?.get(index)
         val peer = headers["x-lanshare-peer"] ?: query["peer"]
-        if (session == null || file == null || session.stopped.get() || session.expiresAt <= System.currentTimeMillis() || (headers["x-lanshare-session"] ?: query["sessionId"]) != session.id) { reply(socket, 404, headers = cors); return }
+        if (session == null || file == null || session.stopped.get() || (!session.paused && session.expiresAt <= System.currentTimeMillis()) || (headers["x-lanshare-session"] ?: query["sessionId"]) != session.id) { reply(socket, 404, headers = cors); return }
         if (session.accepted?.contains(file.index) != true) { reply(socket, 403, headers = cors); return }
         session.sockets.add(socket)
         var transferLocks: LanternTransferLocks? = null
@@ -160,7 +164,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
             when {
                 first[0] == "HEAD" && peer == session.sender -> {
                     val completed = file.sha256
-                    reply(socket, 200, headers = cors + mapOf("Upload-Offset" to (if (completed == null) file.file.length() else file.size).toString()) +
+                    reply(socket, 200, headers = cors + mapOf("Upload-In-Progress" to (file.uploading.get() && completed == null).toString(), "Upload-Offset" to (if (completed == null) file.file.length() else file.size).toString()) +
                         (completed?.let { mapOf("X-LanShare-SHA256" to it) } ?: emptyMap()))
                 }
                 first[0] == "POST" && peer == session.sender -> {

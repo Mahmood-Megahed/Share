@@ -15,7 +15,7 @@ const STREAM_TTL_MS = 20 * 60 * 1000;
 const MAX_FILE_BYTES = 1n << 40n;
 export interface LanStreamFile { fileIndex: number; path: string; size: string; mime: string; }
 interface FileState extends LanStreamFile { pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; savePath?: string; }
-interface StreamSession { layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
+interface StreamSession { paused?: boolean; layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
 export interface StreamEvent { sessionId: string; transferId: string; senderId: string; receiverId: string; fileIndex: number; bytes?: string; sha256?: string; }
 const privateIpv4 = (value: string): boolean => {
   if (!isIPv4(value)) return false;
@@ -109,7 +109,7 @@ export class LanStreamManager {
     if (!this.localRequest(request)) { this.json(response, 403, { error: 'lan_only' }); return; }
     const origin = request.headers.origin;
     if (origin && !this.config.allowedOrigins.has(origin) && !['http://localhost', 'https://localhost', 'capacitor://localhost', `http://${request.headers.host}`].includes(origin)) { this.json(response, 403, { error: 'origin_forbidden' }); return; }
-    if (origin) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); response.setHeader('Access-Control-Expose-Headers', 'X-LanShare-SHA256, Content-Range, Accept-Ranges, Upload-Offset'); }
+    if (origin) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); response.setHeader('Access-Control-Expose-Headers', 'X-LanShare-SHA256, Content-Range, Accept-Ranges, Upload-Offset, Upload-In-Progress'); }
     if (request.method === 'OPTIONS') { response.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, X-LanShare-File-Index, X-LanShare-Peer, X-LanShare-Session, X-LanShare-SHA256, Upload-Offset, Range' }); response.end(); return; }
     const url = new URL(request.url ?? '', 'http://localhost');
     const token = url.pathname.slice('/api/lan-stream/'.length);
@@ -119,10 +119,11 @@ export class LanStreamManager {
     const session = this.sessions.get(token);
     const fileIndex = typeof index === 'string' && /^(0|[1-9][0-9]*)$/u.test(index) ? Number(index) : -1;
     const file = session?.files.get(fileIndex);
-    if (!session || session.expiresAt <= Date.now() || session.sessionId !== sessionId || !file) { this.json(response, 404, { error: 'not_found' }); return; }
+    if (!session || !session.paused && session.expiresAt <= Date.now() || session.sessionId !== sessionId || !file) { this.json(response, 404, { error: 'not_found' }); return; }
     if (!session.accepted?.has(fileIndex)) { this.json(response, 403, { error: 'not_accepted' }); return; }
     request.socket.setNoDelay(true);
     if (request.method === 'HEAD' && peerId === session.senderId) {
+      response.setHeader('Upload-In-Progress', String(file.uploading && !file.sha256));
       const offset = file.sha256 ? file.size : String(await stat(file.pathOnDisk).then((value) => value.size).catch(() => 0));
       response.writeHead(200, { 'Upload-Offset': offset, ...(file.sha256 ? { 'X-LanShare-SHA256': file.sha256 } : {}) }); response.end(); return;
     }
@@ -186,6 +187,9 @@ export class LanStreamManager {
     await pipeline(createReadStream(file.pathOnDisk, { start: offset, highWaterMark: 256 * 1024 }), response, { signal: session.controller.signal });
     session.expiresAt = Date.now() + STREAM_TTL_MS;
   }
+  setPaused(sessionId: string, paused: boolean): void {
+    for (const session of this.sessions.values()) if (session.sessionId === sessionId) { session.paused = paused; session.expiresAt = Date.now() + STREAM_TTL_MS; }
+  }
   cancel(sessionId: string, preserveCompleted = false): void {
     for (const session of this.sessions.values()) if (session.sessionId === sessionId && !(preserveCompleted && session.accepted && [...session.accepted].every((index) => session.files.get(index)?.received))) {
       const operation = this.remove(session); this.cleanup.add(operation); void operation.finally(() => this.cleanup.delete(operation));
@@ -198,7 +202,7 @@ export class LanStreamManager {
     await rm(session.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
   private async sweep(): Promise<void> {
-    await Promise.all([...this.sessions.values()].filter((session) => session.expiresAt <= Date.now()).map((session) => this.remove(session)));
+    await Promise.all([...this.sessions.values()].filter((session) => !session.paused && session.expiresAt <= Date.now()).map((session) => this.remove(session)));
   }
   async close(): Promise<void> {
     this.stopped = true; clearInterval(this.timer);
