@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Detect release signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_KEY_PASSWORD" ]] || { echo "Release signing secrets are required" >&2; exit 1; }
+      - name: Accept Android SDK licenses
+        run: yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - name: Install dependencies
+        run: npm ci
+      - name: Verify workspace
+        env:
+          VITE_DEFAULT_CLOUD_WS_URL: ${{ vars.LANTERN_CLOUD_WS_URL }}
+        run: npm run check
+      - name: Verify worker
+        run: npx tsc --noEmit -p apps/worker/tsconfig.json
+      - name: Validate release version
+        run: node -e 'const fs = require("node:fs"); const v = require("./apps/client/package.json").version; if (process.env.GITHUB_REF_NAME !== `v${v}` || require("./apps/desktop/package.json").version !== v || !fs.readFileSync("apps/client/android/app/build.gradle", "utf8").includes(`versionName "${v}"`)) process.exit(1)'
+      - name: Sync Android
+        working-directory: apps/client
+        run: npx cap sync android
+      - name: Decode release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/lanshare-release.keystore"
+      - name: Assemble release APK
+        working-directory: apps/client/android
+        env:
+          LANSHARE_KEYSTORE_PATH: ${{ runner.temp }}/lanshare-release.keystore
+          LANSHARE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LANSHARE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          LANSHARE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: chmod +x gradlew && ./gradlew assembleRelease --no-daemon
+      - name: Name release APK
+        shell: bash
+        run: cp apps/client/android/app/build/outputs/apk/release/app-release.apk "LanShare-${GITHUB_REF_NAME}-release.apk"
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: LanShare-${{ github.ref_name }}-release.apk
+          if-no-files-found: error
+      - name: Delete release keystore
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/lanshare-release.keystore" ]]; then
+            shred --remove --zero "$RUNNER_TEMP/lanshare-release.keystore"
+          fi
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Verify workspace
+        run: npm run check
+      - name: Verify worker
+        run: npx tsc --noEmit -p apps/worker/tsconfig.json
+      - name: Build desktop bundles
+        run: npm run build --workspace @lantern/desktop
+      - name: Smoke test bundled server and client
+        run: npm run smoke --workspace @lantern/desktop
+      - name: Package portable Windows EXE
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run package:win --workspace @lantern/desktop
+      - name: Verify packaged app resources
+        working-directory: apps/desktop
+        run: node verify-package.mjs
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: apps/desktop/release/LanShare-${{ github.ref_name }}-win-x64.exe
+          if-no-files-found: error
+
+  publish-release:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify binaries and generate combined checksums
+        working-directory: release-assets
+        shell: bash
+        run: |
+          test -s "LanShare-${GITHUB_REF_NAME}-release.apk"
+          test -s "LanShare-${GITHUB_REF_NAME}-win-x64.exe"
+          sha256sum "LanShare-${GITHUB_REF_NAME}-release.apk" "LanShare-${GITHUB_REF_NAME}-win-x64.exe" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - name: Publish GitHub Release
+        working-directory: release-assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "LanShare-${GITHUB_REF_NAME}-release.apk" "LanShare-${GITHUB_REF_NAME}-win-x64.exe" SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "LanShare-${GITHUB_REF_NAME}-release.apk" "LanShare-${GITHUB_REF_NAME}-win-x64.exe" SHA256SUMS.txt --verify-tag --title "LanShare ${GITHUB_REF_NAME}" --generate-notes
+          fi

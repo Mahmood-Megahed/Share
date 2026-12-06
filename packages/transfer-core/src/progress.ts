@@ -21,7 +21,11 @@ export interface ProgressUpdate {
 export class ProgressTracker {
   private readonly intervalMs: number;
   private readonly now: () => number;
-  private readonly samples: Array<{ at: number; bytes: bigint }> = [];
+  private previous: { at: number; bytes: bigint } | undefined;
+  private smoothedSpeed = 0;
+  private smoothedEta: number | undefined;
+  private pausedAt: number | undefined;
+  private pausedDuration = 0;
   private readonly acceptedFileIndices: number[] | undefined;
   private baseline: { at: number; bytes: bigint } | undefined;
   private completedSpeed: number | undefined;
@@ -39,9 +43,15 @@ export class ProgressTracker {
     this.now = options.now ?? Date.now;
   }
 
+  setPaused(paused: boolean): void {
+    if (this.disposed || paused === (this.pausedAt !== undefined)) return;
+    if (paused) this.pausedAt = this.now();
+    else { this.pausedDuration += Math.max(0, this.now() - (this.pausedAt ?? this.now())); this.pausedAt = undefined; }
+  }
+
   update(data: ProgressUpdate, force = false): void {
     if (this.disposed) return;
-    const at = this.now();
+    const at = (this.pausedAt ?? this.now()) - this.pausedDuration;
     const bytes = clampBigInt(data.bytesTransferred, this.options.totalBytes);
     if (data.state === 'transferring') this.baseline ??= { at, bytes };
     const total = this.options.totalBytes;
@@ -54,14 +64,24 @@ export class ProgressTracker {
     }
     const final = data.state === 'complete';
     if (!force && !final && !reachedEnd && at - this.lastEmitAt < this.intervalMs) return;
-    this.samples.push({ at, bytes });
-    while (this.samples.length > 21 || this.samples.length > 2 && at - this.samples[1]!.at > 2_000) this.samples.shift();
+    const elapsed = this.previous ? Math.max(0, at - this.previous.at) : 0;
+    const alpha = 1 - Math.exp(-Math.min(elapsed, 1000) / 3000);
+    if (this.pausedAt === undefined && this.completedSpeed === undefined) {
+      if (this.previous && elapsed > 0) {
+        const instant = safeRatio(bytes - this.previous.bytes, elapsed) * 1000;
+        // Bound outliers before EMA so one buffered burst cannot swing the ETA by hours.
+        const sample = this.smoothedSpeed > 0 ? Math.min(this.smoothedSpeed * 2, Math.max(this.smoothedSpeed / 2, instant)) : instant;
+        this.smoothedSpeed = this.smoothedSpeed > 0 ? this.smoothedSpeed + alpha * (sample - this.smoothedSpeed) : sample;
+      }
+      this.previous = { at, bytes };
+    }
     const completedPercent = total === 0n ? (final ? 100 : 0) : boundedRatio(bytes, total) * 100;
     const remainingBytes = total - bytes;
-    const speedBytesPerSec = this.completedSpeed ?? this.speed();
-    const etaSeconds = speedBytesPerSec > 0 && remainingBytes > 0n
-      ? safeRatio(remainingBytes, speedBytesPerSec)
-      : null;
+    const speedBytesPerSec = this.completedSpeed ?? (this.pausedAt !== undefined ? 0 : this.speed());
+    const targetEta = speedBytesPerSec > 0 && remainingBytes > 0n && this.pausedAt === undefined
+      ? safeRatio(remainingBytes, speedBytesPerSec) : null;
+    if (targetEta !== null) this.smoothedEta = this.smoothedEta === undefined ? targetEta : this.smoothedEta + alpha * (targetEta - this.smoothedEta);
+    const etaSeconds = targetEta === null ? null : this.smoothedEta ?? targetEta;
     const snapshot: ProgressSnapshot = {
       transferId: this.options.transferId,
       bytesTransferred: bytes,
@@ -85,17 +105,10 @@ export class ProgressTracker {
 
   dispose(): void {
     this.disposed = true;
-    this.samples.length = 0;
+    this.previous = undefined;
   }
 
-  private speed(): number {
-    if (this.samples.length < 2) return 0;
-    const first = this.samples[0]!;
-    const last = this.samples[this.samples.length - 1]!;
-    const elapsedMs = last.at - first.at;
-    if (elapsedMs <= 0 || last.bytes <= first.bytes) return 0;
-    return safeRatio(last.bytes - first.bytes, elapsedMs) * 1_000;
-  }
+  private speed(): number { return Number.isFinite(this.smoothedSpeed) ? Math.max(0, this.smoothedSpeed) : 0; }
 }
 
 function clampInteger(value: number, min: number, max: number, fallback: number): number {

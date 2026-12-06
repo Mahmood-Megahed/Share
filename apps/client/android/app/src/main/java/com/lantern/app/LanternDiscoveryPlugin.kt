@@ -74,6 +74,31 @@ class LanternDiscoveryPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun checkConnection(call: PluginCall) {
+        val host = call.getString("host").orEmpty()
+        val parts = host.split('.').mapNotNull { it.toIntOrNull() }
+        val privateHost = parts.size == 4 && parts.all { it in 0..255 } &&
+            (parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && parts[1] in 16..31)
+        if (!host.matches(Regex("(?:[0-9]{1,3}[.]){3}[0-9]{1,3}")) || !(privateHost || host == "127.0.0.1")) {
+            call.reject("Only local LAN checks are allowed"); return
+        }
+        cachedProbes.execute {
+            val ready = runCatching { Socket().use { it.connect(InetSocketAddress(host, 8787), 1500); true } }.getOrDefault(false)
+            var connection: java.net.HttpURLConnection? = null
+            val healthy = try {
+                val request = java.net.URL("http://$host:8787/healthz").openConnection() as java.net.HttpURLConnection
+                connection = request
+                request.connectTimeout = 1500; request.readTimeout = 1500; request.instanceFollowRedirects = false
+                request.responseCode == 200 && request.inputStream.bufferedReader().use { reader ->
+                    val bytes = CharArray(1025); val count = reader.read(bytes)
+                    count in 1..1024 && org.json.JSONObject(String(bytes, 0, count)).optString("status") == "ok"
+                }
+            } catch (_: Exception) { false } finally { connection?.disconnect() }
+            call.resolve(JSObject().put("health", healthy).put("portReady", ready))
+        }
+    }
+
+    @PluginMethod
     fun scan(call: PluginCall) {
         handler.post {
             active?.let(::finish)

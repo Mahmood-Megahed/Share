@@ -5,7 +5,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
@@ -18,8 +25,40 @@ import com.getcapacitor.annotation.CapacitorPlugin
 
 @CapacitorPlugin(name = "LanternNativeUi")
 class LanternNativeUiPlugin : Plugin() {
+    private val networkHandler = Handler(Looper.getMainLooper())
+    @Volatile private var networkDestroyed = false
+    private var networkRegistered = false
+    private val refreshNetwork = Runnable { if (!networkDestroyed) notifyListeners("networkChanged", JSObject()) }
+    private fun networkChanged() {
+        if (networkDestroyed) return
+        networkHandler.removeCallbacks(refreshNetwork)
+        networkHandler.postDelayed(refreshNetwork, 750)
+    }
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = networkChanged()
+        override fun onLost(network: Network) = networkChanged()
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = networkChanged()
+    }
+    private val hotspotReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = networkChanged()
+    }
+    private var hotspotRegistered = false
+
     override fun load() {
         instance = this
+        try {
+            val manager = context.getSystemService(ConnectivityManager::class.java)
+            // Include Wi-Fi without Internet; LAN transfers and hotspots work offline.
+            val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+            manager?.registerNetworkCallback(request, networkCallback)
+            networkRegistered = manager != null
+        } catch (_: Exception) { /* Resume and manual rescan remain available. */ }
+        try {
+            val filter = android.content.IntentFilter("android.net.wifi.WIFI_AP_STATE_CHANGED")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) context.registerReceiver(hotspotReceiver, filter, Context.RECEIVER_EXPORTED)
+            else context.registerReceiver(hotspotReceiver, filter)
+            hotspotRegistered = true
+        } catch (_: Exception) { /* Some OEMs do not expose hotspot broadcasts. */ }
     }
 
     override fun handleOnResume() {
@@ -28,6 +67,12 @@ class LanternNativeUiPlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
+        networkDestroyed = true
+        networkHandler.removeCallbacks(refreshNetwork)
+        if (networkRegistered) runCatching { context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback) }
+        networkRegistered = false
+        if (hotspotRegistered) runCatching { context.unregisterReceiver(hotspotReceiver) }
+        hotspotRegistered = false
         if (instance === this) instance = null
         backHandlerEnabled = false
         transferActive = false

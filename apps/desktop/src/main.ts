@@ -1,3 +1,5 @@
+import { TransferQuitGuard, validateTaskbarProgress } from './transfer-ui.js';
+import { runDesktopSelfCheck } from './self-check.js';
 import { readClipboard } from './clipboard.js';
 import { openSavedFile } from './open-saved-file.js';
 import { watchWake } from './wake.js';
@@ -14,6 +16,16 @@ import { randomUUID } from 'node:crypto';
 import { DownloadLayout, isInsideDirectory, identicalDownload, type DuplicatePolicy } from '../../signaling/src/disk-storage.js';
 import { downloadToDisk, validateStreamUrl, type DesktopDownload } from './downloads.js';
 
+const quitGuard = new TransferQuitGuard();
+let progressTimer: ReturnType<typeof setTimeout> | undefined;
+async function requestTrayQuit(): Promise<void> {
+  await quitGuard.request(transferActive || operations.size > 0 || sources.size > 0, async () => {
+    const result = await dialog.showMessageBox({ type: 'warning', title: 'LanShare',
+      message: 'Transfer in progress — Quit anyway? / يوجد نقل قيد التنفيذ — هل تريد الإغلاق؟',
+      buttons: ['Keep transferring / متابعة النقل', 'Quit / إغلاق'], defaultId: 0, cancelId: 0, noLink: true });
+    return result.response === 1;
+  }, () => app.quit());
+}
 const origin = 'http://127.0.0.1:8787';
 const here = fileURLToPath(new URL('.', import.meta.url));
 let window: BrowserWindow | undefined;
@@ -64,6 +76,13 @@ async function settings(): Promise<void> {
   await mkdir(downloads, { recursive: true }); downloads = await realpath(downloads);
 }
 function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostics, firewallCommand: string): void {
+  handle('desktop:self-check', () => runDesktopSelfCheck(downloads));
+  handle('desktop:taskbar-progress', (input) => {
+    const progress = validateTaskbarProgress(input);
+    clearTimeout(progressTimer);
+    window?.setProgressBar(progress.value, { mode: progress.mode });
+    if (progress.mode === 'error') progressTimer = setTimeout(() => window?.setProgressBar(-1), 5000);
+  });
   handle('desktop:diagnostics', () => getDiagnostics());
   handle('desktop:copy-firewall', () => clipboard.writeText(firewallCommand));
   handle('desktop:clean-temp', () => { if (!server) throw new Error('Desktop server unavailable'); return server.cleanTempFiles(); });
@@ -197,7 +216,7 @@ function menu(): void {
     } },
     { label: 'Open Downloads Folder', click: () => { void shell.openPath(downloads); } },
     { label: 'Start with Windows', type: 'checkbox', checked: app.getLoginItemSettings({ path: stableExe() }).openAtLogin, click: (item) => { app.setLoginItemSettings({ openAtLogin: item.checked, path: stableExe() }); menu(); } },
-    { type: 'separator' }, { label: 'Quit', click: () => app.quit() },
+    { type: 'separator' }, { label: 'Quit', click: () => { void requestTrayQuit().catch(() => undefined); } },
   ]));
 }
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -205,7 +224,7 @@ else {
   app.on('second-instance', (_event, argv, cwd) => { void enqueueLaunchFiles(argv, cwd).catch(() => focus()); });
   app.on('window-all-closed', () => {});
   app.on('before-quit', (event) => {
-    if (quitting) return; event.preventDefault(); quitting = true; stopWake?.(); summon.dispose(); releasePower();
+    if (quitting) return; event.preventDefault(); quitting = true; clearTimeout(progressTimer); stopWake?.(); summon.dispose(); releasePower();
     for (const operation of operations.values()) operation.abort();
     void (server?.close() ?? Promise.resolve()).finally(() => { tray?.destroy(); app.quit(); });
   });

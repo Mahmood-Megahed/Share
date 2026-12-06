@@ -14,6 +14,9 @@ export interface AndroidStoragePlugin {
   downloadHttp(options: { operationId: string; url: string; path: string; size: string; mime: string; sha256: string }): Promise<{ uri: string; path: string; size: string; sha256: string }>;
   setHttpPaused(options: { operationId: string; paused: boolean }): Promise<void>;
   cancelHttp(options: { operationId: string }): Promise<void>;
+  getBatteryOptimizationStatus(): Promise<{ ignoring: boolean }>;
+  requestBatteryOptimizationExemption(): Promise<void>;
+  checkDownloadsStorage(): Promise<{ downloadsWritable: boolean; freeBytes?: string }>;
   getAvailableStorageBytes(): Promise<{ bytes: string }>;
   checkpointDestination(options: { handle: string; close?: boolean }): Promise<{ offset: string }>;
   readDestination(options: { handle: string; offset: string; length: number }): Promise<{ data: string }>;

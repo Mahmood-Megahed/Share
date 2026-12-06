@@ -1,3 +1,4 @@
+import { taskbarProgress } from './taskbar-progress';
 import { LanternStorage } from './android-plugins';
 import { useEffect, useRef, useState } from 'react';
 import type { Language } from './preferences';
@@ -59,6 +60,9 @@ export function ClipboardNotice({ state, language }: { state: ClientSnapshot; la
 export function DesktopLifecycle({ state }: { state: ClientSnapshot }) {
   const desktop = desktopBridge();
   const active = !!state.active && !['complete', 'cancelled', 'failed', 'interrupted', 'partial-failure', 'declined'].includes(state.active.state);
+  const progress = taskbarProgress(state.active);
+  useEffect(() => { void desktop?.setTaskbarProgress?.(progress).catch(() => undefined); }, [desktop, progress.value, progress.mode]);
+  useEffect(() => () => { void desktop?.setTaskbarProgress?.({ value: -1, mode: 'none' }).catch(() => undefined); }, [desktop]);
   const incoming = state.incoming?.offer.transferId;
   const sender = state.incoming?.peer.name;
   useEffect(() => { void desktop?.setTransferPaused(state.active?.paused === true).catch(() => undefined); }, [desktop, state.active?.paused]);

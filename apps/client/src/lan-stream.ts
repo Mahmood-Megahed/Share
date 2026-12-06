@@ -152,6 +152,7 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
 }
 export async function sendLanHttp(client: SignalingClient, tree: SourceTree, peerId: string, transferId: string, sessionId: string, endpoint: string, signal: AbortSignal, hooks: StreamHooks, pause = new HttpPauseController()): Promise<void> {
   let tracker: ProgressTracker | undefined;
+  const stopPause = pause.subscribe((paused) => tracker?.setPaused(paused));
   let completedBytes = 0n; let verifiedFiles = 0;
   const box = mailbox(client, peerId, sessionId, signal, pause, (event) => {
     const file = tree.manifest.entries.find((entry) => entry.kind === 'file' && entry.fileIndex === event.fileIndex);
@@ -199,7 +200,7 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
       completedBytes += BigInt(file.size); verifiedFiles++;
       tracker.update({ bytesTransferred: completedBytes, currentFileIndex: file.fileIndex, currentFileName: file.path, state: verifiedFiles === files.length ? 'complete' : 'transferring', verifiedFiles }, true);
     }
-  } finally { box.close(); tracker?.dispose(); }
+  } finally { stopPause(); box.close(); tracker?.dispose(); }
 }
 export function streamManifest(offer: LanStreamOffer): Manifest {
   const manifest = buildManifest(offer.entries);
@@ -208,6 +209,7 @@ export function streamManifest(offer: LanStreamOffer): Manifest {
 }
 export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOffer, manifest: Manifest, endpoint: string, signal: AbortSignal, consent: () => Promise<false | number[]>, progress: (progress: ProgressSnapshot) => void, ready: (files: HttpDownload[], published?: { uri: string; mime: string }) => void, pause = new HttpPauseController()): Promise<void> {
   let tracker: ProgressTracker | undefined;
+  const stopPause = pause.subscribe((paused) => tracker?.setPaused(paused));
   let completedBytes = 0n; let verifiedFiles = 0;
   const box = mailbox(client, offer.from, offer.sessionId, signal, pause, (event) => {
     const file = manifest.entries.find((entry) => entry.kind === 'file' && entry.fileIndex === event.fileIndex);
@@ -272,5 +274,5 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
       tracker.update({ bytesTransferred: completedBytes, currentFileIndex: file.fileIndex, currentFileName: file.path, state: verifiedFiles === files.length ? 'completing' : 'transferring', verifiedFiles }, true);
     }
     ready(downloads, published);
-  } finally { box.close(); tracker?.dispose(); }
+  } finally { stopPause(); box.close(); tracker?.dispose(); }
 }

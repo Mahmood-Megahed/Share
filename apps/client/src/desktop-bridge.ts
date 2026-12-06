@@ -1,3 +1,5 @@
+import type { TaskbarProgress } from './taskbar-progress.js';
+import type { SelfCheckInput } from './self-check.js';
 export interface DesktopSettings { downloadsFolder: string; duplicatePolicy?: 'auto-rename' | 'skip-identical'; hotkeyEnabled: boolean; hotkeyRegistered: boolean; sendToAvailable?: boolean; sendToEnabled?: boolean; }
 export interface DesktopLaunchFile { id: string; name: string; size: string; mime: string; }
 export interface DesktopSourceMetadata { sessionId: string; peerId: string; receiverId: string; fileIndex: number; path: string; size: string; }
@@ -8,6 +10,8 @@ export interface DesktopDiagnostics {
   addresses: Array<{ address: string; url: string; reachable: boolean }>;
 }
 export interface DesktopBridge {
+  runQuickSelfCheck(): Promise<SelfCheckInput>;
+  setTaskbarProgress(progress: TaskbarProgress): Promise<void>;
   getDiagnostics(): Promise<DesktopDiagnostics>;
   copyFirewallFixCommand(): Promise<void>;
   cleanTempFiles(): Promise<{ reclaimedBytes: number; removedFiles: number; failedFiles: number }>;

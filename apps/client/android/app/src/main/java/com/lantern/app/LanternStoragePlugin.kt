@@ -9,6 +9,8 @@ import android.database.Cursor
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.os.StatFs
 import android.os.Environment
 import android.provider.DocumentsContract
@@ -738,6 +740,52 @@ class LanternStoragePlugin : Plugin() {
     private fun legacyStoragePermission(call: PluginCall) {
         if (getPermissionState("legacyStorage") == PermissionState.GRANTED) getAvailableStorageBytes(call)
         else call.reject("Allow storage access to save files in Downloads / اسمح بالوصول للتخزين لحفظ الملفات")
+    }
+
+    @PluginMethod
+    fun getBatteryOptimizationStatus(call: PluginCall) {
+        try {
+            val manager = context.getSystemService(PowerManager::class.java)
+            call.resolve(JSObject().put("ignoring", manager?.isIgnoringBatteryOptimizations(context.packageName) == true))
+        } catch (error: Exception) { call.reject("Could not query battery optimization", error) }
+    }
+
+    @PluginMethod
+    fun requestBatteryOptimizationExemption(call: PluginCall) {
+        activity.runOnUiThread {
+            try {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+                activity.startActivity(intent)
+                call.resolve()
+            } catch (_: Exception) {
+                try {
+                    activity.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    call.resolve()
+                } catch (error: Exception) { call.reject("Battery settings unavailable", error) }
+            }
+        }
+    }
+
+    @PluginMethod
+    fun checkDownloadsStorage(call: PluginCall) {
+        io.execute {
+            var writable = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || getPermissionState("legacyStorage") == PermissionState.GRANTED) {
+                runCatching {
+                    val target = createPending("LanShare-self-check.tmp", 1L, "application/octet-stream")
+                    try { target.output.write(0); target.output.flush() } finally { deleteDestination(target) }
+                    writable = true
+                }
+            }
+            val result = JSObject().put("downloadsWritable", writable)
+            runCatching {
+                @Suppress("DEPRECATION")
+                val root = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).takeIf { it.isDirectory }
+                    ?: Environment.getExternalStorageDirectory()
+                result.put("freeBytes", StatFs(root.absolutePath).availableBytes.toString())
+            }
+            call.resolve(result)
+        }
     }
 
     @PluginMethod

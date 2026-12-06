@@ -1,3 +1,4 @@
+import { AndroidBackgroundSettings, FriendlyNameSettings, QuickSelfCheck } from './native-polish';
 import { copyText, safeHttpLink, openReceivedLink } from './text-ux';
 export { safeHttpLink } from './text-ux';
 import { desktopBridge } from './desktop-bridge';
@@ -113,7 +114,7 @@ function Transfer({ transfer, t, language, cancel, pause, resume, discard, retry
     <div className='progress-heading'><strong dir='ltr' className='bidi-isolate'>{formatBytes(done ? p?.totalBytes ?? 0n : p?.bytesTransferred ?? 0n)} <span>/ {formatBytes(p?.totalBytes ?? 0n)}</span></strong><span>{completed}%</span></div>
     <div className='progress-track' role='progressbar' aria-valuemin={0} aria-valuemax={100} aria-valuenow={completed} aria-label={t.completed}><motion.div animate={{ width: `${completed}%` }} transition={{ duration: 0.25, ease: 'linear' }} /></div>
     <p className='percentages'>{language === 'ar' ? `${t.completed} ${completed}% · ${t.remaining} ${remaining}%` : `${completed}% ${t.completed} · ${remaining}% ${t.remaining}`}</p>
-    <div className='transfer-metrics'><div><span>{t.speed}</span><strong dir='ltr' className='bidi-isolate'>{formatSpeed(transfer.paused ? 0 : p?.speedBytesPerSec ?? 0, language)}</strong></div><div><span>{t.eta}</span><strong dir='ltr' className='bidi-isolate'>{formatEta(done ? 0 : p?.etaSeconds ?? null, language)}</strong></div></div>
+    <div className='transfer-metrics'><div><span>{t.speed}</span><strong dir='ltr' className='bidi-isolate'>{formatSpeed(transfer.paused ? 0 : p?.speedBytesPerSec ?? 0, language)}</strong></div><div><span>{t.eta}</span><strong dir='ltr' className='bidi-isolate'>{formatEta(done ? 0 : transfer.paused ? null : p?.etaSeconds ?? null, language)}</strong></div></div>
     {transfer.kind === 'text' && <p className='muted'>{t.textDrop}</p>}{p && transfer.kind !== 'text' && <div className='current-file'><FileIcon size={15} /><span dir='ltr' className='bidi-isolate'>{p.currentFileName}</span><small>{t.file} {Math.min(transfer.acceptedFileIndices ? transfer.acceptedFileIndices.indexOf(p.currentFileIndex) + 1 : p.currentFileIndex + 1, p.totalFiles)} {t.of} {p.totalFiles}</small></div>}
     {transfer.detail && <p role='alert'>{transfer.detail}</p>}
     {transfer.transportKind === 'lan-http' && (transfer.paused || transfer.state === 'transferring') && <button className='secondary-button' onClick={transfer.paused ? resume : pause}>{transfer.paused ? (language === 'ar' ? 'استكمال' : 'Resume') : (language === 'ar' ? 'إيقاف مؤقت' : 'Pause')}</button>}
@@ -259,6 +260,9 @@ function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; 
   const transferBusy = !!state.active && !['complete', 'declined', 'cancelled', 'interrupted', 'partial-failure', 'failed'].includes(state.active.state);
   const [serverUrlStatus, setServerUrlStatus] = useState('');
   return <Sheet title={t.settings} onClose={onClose}>
+    <FriendlyNameSettings state={state} runtime={runtime} language={language} />
+    <AndroidBackgroundSettings />
+    <QuickSelfCheck state={state} />
     <label className='input-label' htmlFor='connection-mode'>{t.connectionMode}</label>
     <select id='connection-mode' className='name-input' value={state.connectionMode ?? 'auto'} disabled={transferBusy} onChange={(event) => runtime.setConnectionMode?.(event.target.value as 'auto' | 'lan' | 'cloud')}>
       <option value='auto'>{t.modeAuto}</option><option value='lan'>{t.modeLan}</option><option value='cloud'>{t.modeCloud}</option>
@@ -431,9 +435,11 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     const stopDesktop = desktopBridge()?.onNetworkRefresh?.(() => { setNetworkRevision((value) => value + 1); recover(); });
     window.addEventListener('online', recover);
     const listener = isNativeAndroid() ? LanternNativeUi.addListener('resume', recover) : undefined;
-    void listener?.catch(() => undefined);
-    return () => { disposed = true; stopDesktop?.(); window.removeEventListener('online', recover); void listener?.then((handle) => handle.remove()).catch(() => undefined); };
+    const networkListener = isNativeAndroid() ? LanternNativeUi.addListener('networkChanged', () => { setNetworkRevision((value) => value + 1); recover(); }) : undefined;
+    void listener?.catch(() => undefined); void networkListener?.catch(() => undefined);
+    return () => { disposed = true; stopDesktop?.(); window.removeEventListener('online', recover); void listener?.then((handle) => handle.remove()).catch(() => undefined); void networkListener?.then((handle) => handle.remove()).catch(() => undefined); };
   }, [runtime]);
+  useEffect(() => { if (networkRevision > 0 && !busy) runtime.recoverLan?.(); }, [runtime, networkRevision, busy]);
   useEffect(() => { document.documentElement.lang = language; document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr'; savePreference('language', language); }, [language]);
   useEffect(() => { document.documentElement.dataset['theme'] = dark ? 'dark' : 'light'; }, [dark]);
   useEffect(() => { const media = window.matchMedia('(prefers-color-scheme: dark)'); const update = () => setSystemDark(media.matches); media.addEventListener('change', update); return () => media.removeEventListener('change', update); }, []);

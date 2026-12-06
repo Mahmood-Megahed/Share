@@ -25,7 +25,7 @@ export interface AndroidNativeUiPlugin {
   getDeviceName?(): Promise<{ name: string }>;
   setBackHandlerEnabled(options: { enabled: boolean }): Promise<void>;
   haptic(options?: { kind: 'offer' | 'complete' | 'error' | 'tap' }): Promise<void>;
-  addListener(eventName: 'backButton' | 'resume', listener: () => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'backButton' | 'resume' | 'networkChanged', listener: () => void): Promise<PluginListenerHandle>;
 }
 
 export const LanternShare = registerPlugin<AndroidSharePlugin>('LanternShare');

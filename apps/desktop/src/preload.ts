@@ -15,6 +15,8 @@ function deliverLaunchFiles(): void {
   if (callback && pendingLaunchFiles.length) callback(pendingLaunchFiles.splice(0));
 }
 const bridge: DesktopBridge = {
+  runQuickSelfCheck: () => ipcRenderer.invoke('desktop:self-check'),
+  setTaskbarProgress: (progress) => ipcRenderer.invoke('desktop:taskbar-progress', progress),
   getDiagnostics: () => ipcRenderer.invoke('desktop:diagnostics'),
   copyFirewallFixCommand: () => ipcRenderer.invoke('desktop:copy-firewall'),
   cleanTempFiles: () => ipcRenderer.invoke('desktop:clean-temp'),

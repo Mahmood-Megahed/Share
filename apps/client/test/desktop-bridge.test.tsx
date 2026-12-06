@@ -12,6 +12,7 @@ import type { ClientModel, ClientSnapshot } from '../src/runtime';
 
 function bridge(): DesktopBridge {
   return {
+    runQuickSelfCheck: vi.fn(async () => ({ health: true })), setTaskbarProgress: vi.fn(async () => {}),
     openSavedFile: vi.fn(async () => {}), onNetworkRefresh: vi.fn(() => vi.fn()), onClipboard: vi.fn(() => vi.fn()),
     setDuplicatePolicy: vi.fn(async (duplicatePolicy) => ({ downloadsFolder: 'Downloads', hotkeyEnabled: true, hotkeyRegistered: true, duplicatePolicy })),
     setHttpPaused: vi.fn(async () => {}), setTransferPaused: vi.fn(async () => {}),

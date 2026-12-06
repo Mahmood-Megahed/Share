@@ -1,3 +1,4 @@
+import { readDeviceName, persistDeviceName } from './device-name';
 import { cachedLanDiscovery, rememberLanHost } from './last-lan-host';
 import { HttpPauseController } from '@lantern/transfer-core';
 import { autoCopyReceivedText } from './text-ux';
@@ -67,7 +68,7 @@ function profile(): DeviceProfile {
   const ua = navigator.userAgent;
   const os = /Android/u.test(ua) ? 'Android' : /iPhone|iPad/u.test(ua) ? 'iOS' : /Windows/u.test(ua) ? 'Windows' : /Mac/u.test(ua) ? 'macOS' : /Linux/u.test(ua) ? 'Linux' : 'Browser';
   const type = /iPhone|Android.*Mobile/u.test(ua) ? 'phone' : /iPad|Android/u.test(ua) ? 'tablet' : /Mac/u.test(ua) ? 'laptop' : 'desktop';
-  return { name: readPreference('name') || (os + ' ' + type), os, type };
+  return { name: readDeviceName(os + ' ' + type), os, type };
 }
 function stableDeviceId(): string | undefined {
   const saved = readPreference('deviceId');
@@ -351,7 +352,12 @@ export class ClientRuntime implements ClientModel {
     if (this.busy() || this.selection || this.snapshot.connectionMode === 'cloud' || this.snapshot.serverOverride || this.snapshot.pairTicket || this.snapshot.pairRequest || this.snapshot.pairPending) return;
     if (this.snapshot.status !== 'online') { this.rescanLan(); return; }
     const selection = new AbortController(); this.selection = selection;
-    const discovery = nativeAndroid() ? discoverLan(selection.signal) : cachedLanDiscovery(selection.signal, async () => undefined);
+    const discovery = nativeAndroid() ? (async () => {
+      const host = this.snapshot.hostingOffline ? await localHost.getLocalHostStatus().catch(() => undefined) : undefined;
+      if (selection.signal.aborted || this.selection !== selection) return undefined;
+      if (host?.lanUrl) this.localLanUrl = host.lanUrl;
+      return discoverLan(selection.signal, host?.lanUrl ? [host.lanUrl] : []);
+    })() : cachedLanDiscovery(selection.signal, async () => undefined);
     void discovery.then((endpoint) => {
       if (selection.signal.aborted || this.selection !== selection) return;
       this.selection = undefined;
@@ -360,9 +366,10 @@ export class ClientRuntime implements ClientModel {
   }
   rescanLan(): void { if (this.client?.connectionStatus === 'online') return; if (this.busy()) { this.patch({ problem: 'busy' }); return; } this.stop(); this.start(); }
   rename(value: string): void {
-    const name = value.trim();
-    if (!name || name.length > 48 || Array.from(name).some((c) => { const n = c.charCodeAt(0); return n < 32 || n === 127 || n >= 0x202a && n <= 0x202e || n >= 0x2066 && n <= 0x2069; })) return;
-    try { if (this.client?.connectionStatus === 'online') this.client.rename(name); savePreference('name', name); this.patch({ profile: { ...this.snapshot.profile, name } }); } catch { this.patch({ problem: 'failed' }); }
+    const name = persistDeviceName(value);
+    if (!name) return;
+    this.patch({ profile: { ...this.snapshot.profile, name } });
+    try { if (this.client?.connectionStatus === 'online') this.client.rename(name); } catch { this.patch({ problem: 'failed' }); }
   }
   dismiss(): void { this.patch({ problem: null }); }
   decline(): void { this.consent?.(false); }

@@ -115,7 +115,11 @@ class LanternLocalHostPlugin : Plugin() {
         server?.let {
             result.put("url", "ws://127.0.0.1:${it.port}/ws")
             result.put("port", it.port)
-            lanAddress()?.let { address -> result.put("lanUrl", "ws://$address:${it.port}/ws") }
+            lanAddress()?.let { address ->
+                val url = "ws://$address:${it.port}/ws"
+                it.advertisedUrl = url
+                result.put("lanUrl", url)
+            }
         }
         return result
     }
