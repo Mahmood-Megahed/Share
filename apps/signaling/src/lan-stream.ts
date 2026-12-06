@@ -207,6 +207,8 @@ export class LanStreamManager {
   private async sweep(): Promise<void> {
     await Promise.all([...this.sessions.values()].filter((session) => !session.paused && session.expiresAt <= Date.now()).map((session) => this.remove(session)));
   }
+  get activeSessions(): number { return this.sessions.size; }
+  async settle(): Promise<void> { await Promise.allSettled([...this.pending, ...this.cleanup]); }
   async close(): Promise<void> {
     this.stopped = true; clearInterval(this.timer);
     await Promise.all([...this.sessions.values()].map((session) => this.remove(session)));

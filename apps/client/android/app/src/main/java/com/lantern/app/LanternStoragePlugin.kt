@@ -15,7 +15,6 @@ import android.os.StatFs
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import android.widget.Toast
@@ -65,7 +64,7 @@ class LanternStoragePlugin : Plugin() {
     )
     private val sources = ConcurrentHashMap<String, SourceHandle>()
     private val guestLock = Any()
-    private var destroyed = false
+    @Volatile private var destroyed = false
     @Volatile private var guestDrop: LanternGuestDropServer? = null
     private val destinations = ConcurrentHashMap<String, DestinationHandle>()
     // Accessed only by writer, including pruning, resume, publication and close.
@@ -93,7 +92,7 @@ class LanternStoragePlugin : Plugin() {
 
     private data class Metadata(val name: String, val size: Long, val mime: String)
 
-    private class SourceHandle(val uri: Uri, val size: Long) {
+    private class SourceHandle(val uri: Uri, val size: Long, val name: String? = null, private val staged: File? = null) {
         private var input: InputStream? = null
         private var position = 0L
 
@@ -122,7 +121,7 @@ class LanternStoragePlugin : Plugin() {
 
         @Synchronized
         fun close() {
-            try { input?.close() } finally { input = null; position = 0L }
+            try { input?.close() } finally { input = null; position = 0L; staged?.delete() }
         }
 
         private fun reopen(resolver: android.content.ContentResolver) {
@@ -269,7 +268,7 @@ class LanternStoragePlugin : Plugin() {
         val fileIndex = call.getInt("fileIndex") ?: return call.reject("Missing file index")
         runHttp(call) { task ->
             val source = sources[handle] ?: error("Source expired")
-            task.progress = httpProgress(call, task, metadata(source.uri).name, source.size)
+            task.progress = httpProgress(call, task, source.name ?: metadata(source.uri).name, source.size)
             fun connect(method: String): java.net.HttpURLConnection = httpConnection(url).also { connection ->
                 task.connection = connection; task.check(); connection.requestMethod = method
                 connection.setRequestProperty("X-LanShare-Peer", peerId)
@@ -409,7 +408,7 @@ class LanternStoragePlugin : Plugin() {
                 val source = sources[handle] ?: throw IllegalStateException("Source expired")
                 guestDrop?.close()
                 guestDrop = null
-                val name = metadata(source.uri).name
+                val name = source.name ?: metadata(source.uri).name
                 val server = LanternGuestDropServer(context, context.contentResolver, source.uri, name, source.size, call.getBoolean("oneTime") == true)
                 synchronized(guestLock) {
                     if (destroyed) { server.close(); throw IllegalStateException("Plugin destroyed") }
@@ -563,28 +562,66 @@ class LanternStoragePlugin : Plugin() {
     fun registerSharedFiles(call: PluginCall) {
         val uris = call.getArray("uris") ?: return call.reject("Missing shared file URIs")
         if (uris.length() !in 1..MAX_SHARED_FILES) return call.reject("Invalid number of shared files")
-        io.execute {
+        try { LanternSharedFiles.worker.execute {
             val registered = mutableListOf<String>()
+            val copied = mutableListOf<File>()
             try {
                 val entries = JSArray()
+                val usedNames = mutableSetOf<String>()
                 for (index in 0 until uris.length()) {
+                    check(!destroyed) { "Storage is closed" }
                     val uri = Uri.parse(uris.optString(index))
                     if (uri.scheme != "content" && uri.scheme != "file") throw IllegalArgumentException("Unsupported shared file URI")
-                    context.contentResolver.openInputStream(uri)?.use { it.read() }
-                        ?: throw IllegalStateException("Shared file is no longer readable")
+                    if (uri.scheme == "file") {
+                        val file = File(uri.path ?: "").canonicalFile
+                        require(file.path.startsWith(Environment.getExternalStorageDirectory().canonicalPath + File.separator)) { "Shared file must be on external storage" }
+                    }
+                    require(uri.authority != "${context.packageName}.fileprovider") { "Cannot import private app content" }
                     val item = metadata(uri)
-                    if (item.size < 0 || item.size > MAX_FILE_SIZE) throw IllegalArgumentException("Shared file has an unsupported size")
+                    if (item.size > MAX_FILE_SIZE) throw IllegalArgumentException("Shared file has an unsupported size")
+                    val base = safeSegment(item.name)
+                    var name = base
+                    var collision = 1
+                    while (!usedNames.add(name.lowercase(Locale.ROOT))) {
+                        val extension = base.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+                        name = safeSegment("${base.removeSuffix(extension)} (${++collision})$extension")
+                    }
+                    // ACTION_SEND grants are often temporary and not persistable.
+                    // Own a private copy before acknowledging the grant-bearing batch.
+                    val file = File.createTempFile("shared-", ".part", context.cacheDir)
+                    copied.add(file)
+                    val free = StatFs(context.cacheDir.absolutePath).availableBytes - 16L * 1024 * 1024
+                    require(free >= 0 && (item.size < 0 || item.size <= free)) { "Insufficient shared-file storage" }
+                    var size = 0L
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(file).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                check(!destroyed) { "Storage is closed" }
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                size += count
+                                require(size <= MAX_FILE_SIZE && size <= free) { "Shared file exceeds storage limits" }
+                                output.write(buffer, 0, count)
+                            }
+                        }
+                    } ?: throw IllegalStateException("Shared file is no longer readable")
+                    require(item.size < 0 || size == item.size) { "Shared file size changed" }
                     val handle = UUID.randomUUID().toString()
-                    sources[handle] = SourceHandle(uri, item.size)
-                    registered.add(handle)
-                    entries.put(sourceEntry(handle, safeSegment(item.name), item.size, item.mime))
+                    synchronized(guestLock) {
+                        check(!destroyed) { "Storage is closed" }
+                        sources[handle] = SourceHandle(Uri.fromFile(file), size, name, file)
+                        registered.add(handle)
+                    }
+                    entries.put(sourceEntry(handle, name, size, item.mime))
                 }
                 call.resolve(JSObject().put("entries", entries))
             } catch (error: Exception) {
                 registered.forEach { handle -> sources.remove(handle)?.let { source -> runCatching { source.close() } } }
+                copied.forEach { it.delete() }
                 call.reject("Could not register shared files", error)
             }
-        }
+        } } catch (error: RejectedExecutionException) { call.reject("Shared file queue is full", error) }
     }
 
     @PluginMethod
@@ -1107,16 +1144,12 @@ class LanternStoragePlugin : Plugin() {
     }
 
     private fun metadata(uri: Uri): Metadata {
-        val projection = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-        context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val name = cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) ?: "file"
-                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else -1L
-                return Metadata(name, size, context.contentResolver.getType(uri) ?: "application/octet-stream")
-            }
+        if (uri.scheme == "file") {
+            val file = File(uri.path ?: throw IllegalArgumentException("Missing file path"))
+            return Metadata(file.name, file.length(), MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase(Locale.ROOT)) ?: "application/octet-stream")
         }
-        throw IllegalStateException("Document metadata is unavailable")
+        val item = LanternSharedFiles.metadata(context.contentResolver, uri)
+        return Metadata(item.name, item.size, item.mime)
     }
 
     private fun sourceEntry(handle: String, path: String, size: Long, mime: String): JSObject = JSObject()

@@ -210,7 +210,7 @@ describe('client transport preference and session ownership', () => {
     const { value } = online(); value.setPreferLocalTcp(true);
     connectPeer.mockResolvedValue(connected('lan-tcp'));
     const tree = { manifest: { entries: [], fileCount: 0, totalBytes: 0n }, close: vi.fn(async () => {}) } as unknown as SourceTree;
-    await (value as unknown as { runSend(tree: SourceTree, peer: Device): Promise<void> }).runSend(tree, device);
+    await (value as unknown as { runSend(tree: SourceTree, peer: Device, signal: AbortSignal): Promise<unknown> }).runSend(tree, device, new AbortController().signal);
     expect(connectPeer.mock.calls[0]?.[0]).toMatchObject({ initiator: true, preferLocalTcp: true });
   });
 
@@ -224,7 +224,7 @@ describe('client transport preference and session ownership', () => {
     });
     connectPeer.mockResolvedValue(peer);
     const tree = { manifest: { entries: [], fileCount: 0, totalBytes: 0n }, close: vi.fn(async () => {}) } as unknown as SourceTree;
-    await (value as unknown as { runSend(tree: SourceTree, peer: Device): Promise<void> }).runSend(tree, device);
+    await (value as unknown as { runSend(tree: SourceTree, peer: Device, signal: AbortSignal): Promise<unknown> }).runSend(tree, device, new AbortController().signal);
     expect(value.getSnapshot().active).toMatchObject({ state: 'complete', verified: true });
     expect(peer.close).toHaveBeenCalledOnce();
   });
@@ -252,7 +252,7 @@ describe('client transport preference and session ownership', () => {
     const next = connected('lan-tcp');
     connectPeer.mockReturnValueOnce(abandoned.promise).mockResolvedValue(next);
     const tree = { manifest: { entries: [], fileCount: 0, totalBytes: 0n }, close: vi.fn(async () => {}) } as unknown as SourceTree;
-    const sending = (value as unknown as { runSend(tree: SourceTree, peer: Device): Promise<void> }).runSend(tree, device);
+    const sending = (value as unknown as { runSend(tree: SourceTree, peer: Device, signal: AbortSignal): Promise<unknown> }).runSend(tree, device, new AbortController().signal);
     await vi.waitFor(() => expect(connectPeer).toHaveBeenCalledOnce());
     value.cancel(); await vi.waitFor(() => expect(value.getSnapshot().active?.resumable).toBe(false));
     deliver(value, relay('32345678-1234-4123-8123-123456789012'));

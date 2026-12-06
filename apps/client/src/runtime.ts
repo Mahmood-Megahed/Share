@@ -8,7 +8,7 @@ export { shouldAutoAcceptTrusted } from './trusted-devices';
 import { sendLanHttp, receiveLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from './lan-stream';
 import type { ReceivedFile } from './storage';
 import { PeerPresence } from './peer-presence';
-import { leaseSourceTree, TransferQueue, type QueuedTransfer } from './transfer-queue';
+import { leaseSourceTree, TransferQueue, type QueuedTransfer, type QueueOutcome, type QueueResult } from './transfer-queue';
 import { readLanSavings, recordCompletedLanTransfer, resetLanSavings } from './history';
 import { ClientResumeJournal } from './resume-journal';
 import { InsufficientStorageError, updateTransferTitle } from './transfer-presentation';
@@ -36,6 +36,7 @@ export interface TransferHistoryEntry extends TransferSummary { transport?: 'LAN
 export interface ClientSnapshot {
   preferLocalTcp?: boolean; lanRelayAvailable?: boolean; lastTransportError?: string | null;
   queue?: readonly QueuedTransfer[];
+  queueOutcomes?: readonly QueueOutcome[];
   devices: readonly Device[]; status: ConnectionStatus; profile: DeviceProfile; serverUrl: string; connectionMode?: ConnectionMode; connectionRoute?: ConnectionRoute | null; serverOverride?: string; discovering?: boolean; hostingOffline?: boolean; active: TransferView | null; incoming: IncomingView | null; problem: ProblemKey | null;
   pairTicket: { code: string; expiresAt: number; qrPayload: string } | null;
   pairRequest: { requestId: string; from: Device; expiresAt: number } | null;
@@ -129,7 +130,9 @@ export class ClientRuntime implements ClientModel {
     visibility: readPreference('visibility') === 'trusted' ? 'trusted' : 'network', trustedPeers: readTrustedPeers(), history: readHistory()
   };
   private cleanupBarrier: Promise<unknown> = Promise.resolve();
-  private readonly queue = new TransferQueue((tree, peer) => this.runSend(tree, peer), () => this.busy() || this.snapshot.active?.resumable === true || this.snapshot.status !== 'online', (queue) => this.patch({ queue }));
+  private readonly queue = new TransferQueue(async (tree, peer, signal) => {
+    return await this.runSend(tree, peer, signal) ?? { status: 'failed' };
+  }, () => this.busy() || this.snapshot.active?.resumable === true || this.snapshot.status !== 'online', (queue) => this.patch({ queue }), (queueOutcomes) => this.patch({ queueOutcomes }));
   private listeners = new Set<() => void>();
   private readonly presence = new PeerPresence((devices) => this.patch({ devices }));
   private client: SignalingClient | undefined;
@@ -715,30 +718,45 @@ export class ClientRuntime implements ClientModel {
   sendMany(tree: SourceTree, peers: readonly Device[]): void { this.queue.enqueue(tree, peers); }
   sendTextMany(text: string, peers: readonly Device[]): void { try { const tree = createTextTree(text); this.textSources.set(tree.manifest, text); this.sendMany(tree, peers); } catch { this.patch({ problem: 'textLimit' }); } }
   removeQueued(id: string): void { this.queue.remove(id); }
-  clearQueue(): void { this.queue.clear(); }
+  clearQueue(): void {
+    this.queue.clear();
+    for (const payload of this.retryPayloads.values()) void payload.tree.close();
+    this.retryPayloads.clear();
+    if (this.snapshot.active?.retryable) this.active({ retryable: false });
+  }
   async retry(id: string): Promise<void> {
     const payload = this.retryPayloads.get(id);
-    if (!payload || this.busy() || this.snapshot.status !== 'online') return;
+    if (!payload || this.snapshot.status !== 'online') return;
     const peer = this.snapshot.devices.find((device) => device.id === payload.peer.id);
     if (!peer) { this.patch({ problem: 'connectionFailed' }); return; }
+    this.queue.markRetried(id);
     this.queue.enqueue(payload.tree, [peer]);
     this.retryPayloads.delete(id); await payload.tree.close();
   }
   async send(tree: SourceTree, device: Device): Promise<void> { this.sendMany(tree, [device]); }
-  private async runSend(tree: SourceTree, device: Device): Promise<void> {
+  private async runSend(tree: SourceTree, device: Device, signal: AbortSignal): Promise<QueueResult | void> {
+    if (signal.aborted) return;
     if (this.busy() || this.snapshot.active?.resumable || this.snapshot.status !== 'online') { await tree.close(); this.patch({ problem: 'busy' }); return; }
     await this.cleanupBarrier;
+    if (signal.aborted) return;
     this.journal.setRole('send');
     const text = this.textSources.get(tree.manifest);
     const summary = { ...this.summary(tree.manifest), ...(text !== undefined ? { text } : {}) };
     const id = randomTransferId();
     this.release();
     await this.cleanupBarrier;
+    if (signal.aborted) return;
     this.patch({ active: { ...summary, id, peer: device, direction: 'send', state: 'connecting', progress: null, verified: false }, problem: null });
     this.sourceTree = tree;
     const token = this.generation;
+    let result: QueueResult = { status: 'cancelled' };
+    const abort = () => { if (this.snapshot.active?.id === id) this.cancel(); };
+    signal.addEventListener('abort', abort, { once: true });
     try {
+      if (signal.aborted) { abort(); return; }
       await this.beginNativeService();
+      signal.throwIfAborted();
+      if (token !== this.generation) return;
       const client = this.client;
       if (client?.lanStreamAvailable && this.endpoint && !isTextManifest(tree.manifest) && tree.manifest.fileCount) {
         const controller = new AbortController(); this.controller = controller;
@@ -760,7 +778,7 @@ export class ClientRuntime implements ClientModel {
       void this.transferService?.stop().catch(() => undefined);
     } catch { if (token === this.generation && !this.snapshot.active?.resumable) this.fail(); }
     finally {
-      if (this.snapshot.active?.resumable) {
+      if (this.snapshot.active?.id === id && this.snapshot.active.resumable) {
         await new Promise<void>((resolve) => { const unsubscribe = this.subscribe(() => { if (!this.snapshot.active?.resumable) { unsubscribe(); resolve(); } }); });
       }
       if (this.snapshot.active?.id === id && ['failed', 'interrupted', 'partial-failure'].includes(this.snapshot.active.state)) {
@@ -768,14 +786,18 @@ export class ClientRuntime implements ClientModel {
         while (this.retryPayloads.size > 8) {
           const oldest = this.retryPayloads.keys().next().value;
           if (!oldest) break;
-          const payload = this.retryPayloads.get(oldest); this.retryPayloads.delete(oldest); await payload?.tree.close();
+          const payload = this.retryPayloads.get(oldest); this.retryPayloads.delete(oldest); this.queue.markRetried(oldest); await payload?.tree.close();
         }
         this.active({ retryable: true });
       }
+      const active = this.snapshot.active;
+      if (active?.id === id) result = { status: active.state === 'complete' ? 'complete' : active.state === 'cancelled' ? 'cancelled' : 'failed', ...(active.retryable ? { retryId: id } : {}) };
       await tree.close();
       // A cancelled send may settle after a new receive has taken ownership.
       if (this.snapshot.active?.id === id) { if (this.sourceTree === tree) this.sourceTree = undefined; this.release(); await this.cleanupBarrier; }
+      signal.removeEventListener('abort', abort);
     }
+    return result;
   }
   private release(preserve = false): void {
     const http = this.httpSession; this.httpSession = undefined; this.httpPause = undefined;
@@ -905,10 +927,14 @@ export class ClientRuntime implements ClientModel {
     clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer); this.resumeDeadline = 0; this.resuming = false;
     const active = this.snapshot.active;
     if (!active) return;
+    const tree = this.sourceTree; this.sourceTree = undefined;
     this.release();
-    await this.journal.discard(active.id);
-    await this.sourceTree?.close(); this.sourceTree = undefined;
-    this.active({ state: 'cancelled', resumable: false, reconnecting: false });
+    const cleanup = this.cleanupBarrier.then(async () => {
+      await this.journal.discard(active.id); await tree?.close();
+      if (this.snapshot.active?.id === active.id) this.active({ state: 'cancelled', resumable: false, reconnecting: false });
+    });
+    this.cleanupBarrier = cleanup.catch(() => this.patch({ problem: 'failed' }));
+    await cleanup;
   }
   private async beginNativeService(): Promise<void> {
     try { await this.transferService?.start(() => this.cancel()); }

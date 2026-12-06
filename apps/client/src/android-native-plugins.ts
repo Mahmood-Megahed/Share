@@ -11,6 +11,7 @@ export interface SharedFileBatch {
   id: string;
   files: SharedFileMetadata[];
   text?: string;
+  error?: string;
 }
 
 export interface AndroidSharePlugin {

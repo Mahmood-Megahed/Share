@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createSourceTree } from '@lantern/transfer-core';
 import type { Device } from '@lantern/client-sdk';
-import { TransferQueue, deferSourceCleanup } from '../src/transfer-queue';
+import { TransferQueue, deferSourceCleanup, type QueueOutcome } from '../src/transfer-queue';
 import { ClientRuntime } from '../src/runtime';
 const peers: Device[] = ['a', 'b', 'c'].map((id) => ({ id, name: id, os: 'Browser', type: 'phone' }));
 const tick = async () => { for (let i = 0; i < 60; i++) await Promise.resolve(); };
@@ -58,4 +58,86 @@ describe('FIFO shared source queue', () => {
     finish.shift()?.(); await tick(); expect(events).toEqual(['connect:a', 'close:a', 'connect:b']); expect(first.close).not.toHaveBeenCalled();
     finish.shift()?.(); await tick(); expect(first.close).toHaveBeenCalledTimes(1); expect(events).toContain('connect:c'); finish.shift()?.(); await tick(); expect(second.close).toHaveBeenCalledTimes(1); runtime.stop();
   });
+});
+
+it.each(['pending', 'active', 'last'] as const)('isolates cancellation of the %s peer and settles every shared source exactly once', async (mode) => {
+  const { tree, close } = source(); const order: string[] = []; const finish: Array<() => void> = []; let outcomes: readonly QueueOutcome[] = [];
+  const queue = new TransferQueue(async (_tree, peer, signal) => {
+    order.push(peer.id);
+    await new Promise<void>((resolve) => { finish.push(resolve); signal.addEventListener('abort', () => resolve(), { once: true }); });
+  }, () => false, () => {}, (value) => { outcomes = value; });
+  queue.enqueue(tree, peers);
+  if (mode === 'pending') queue.remove('2');
+  if (mode === 'active') queue.remove('1'); else finish.shift()?.();
+  await tick();
+  if (mode === 'active') finish.shift();
+  expect(order).toEqual(mode === 'pending' ? ['a', 'c'] : ['a', 'b']);
+  expect(close).not.toHaveBeenCalled();
+  finish.shift()?.(); await tick();
+  if (mode !== 'pending') { if (mode === 'last') queue.remove('3'); else finish.shift()?.(); await tick(); }
+  expect(order).toEqual(mode === 'pending' ? ['a', 'c'] : ['a', 'b', 'c']);
+  expect(outcomes.filter((job) => job.status === 'cancelled').map((job) => job.peer.id)).toEqual([mode === 'pending' ? 'b' : mode === 'active' ? 'a' : 'c']);
+  expect(outcomes.filter((job) => job.status === 'complete')).toHaveLength(2);
+  expect(queue.executing).toBe(false); expect(close).toHaveBeenCalledTimes(1);
+});
+it('runtime reports a failed peer, completes later peers, and retries only the failed peer with retained sources', async () => {
+  const runtime = new ClientRuntime();
+  type Connection = { engine: { sendTree(): Promise<void> }; close(): Promise<void> };
+  const internal = runtime as unknown as { patch(value: object): void; connect(peer: Device): Promise<Connection>; peer: Connection };
+  internal.patch({ status: 'online', devices: peers });
+  const order: string[] = []; let failed = false;
+  vi.spyOn(internal, 'connect').mockImplementation(async (peer) => {
+    order.push(peer.id);
+    const connection = { engine: { sendTree: async () => { if (peer.id === 'b' && !failed) { failed = true; throw new Error('offline'); } } }, close: async () => {} };
+    internal.peer = connection; return connection;
+  });
+  const { tree, close } = source(); runtime.sendMany(tree, peers); await tick();
+  await vi.waitFor(() => expect(runtime.getSnapshot().queueOutcomes?.map((job) => job.status)).toEqual(['complete', 'failed', 'complete']));
+  expect(order).toEqual(['a', 'b', 'c']); expect(close).not.toHaveBeenCalled();
+  const result = runtime.getSnapshot().queueOutcomes?.find((job) => job.peer.id === 'b');
+  expect(result?.status).toBe('failed'); expect(result?.retryId).toBeTruthy();
+  await runtime.retry(result?.retryId ?? ''); await tick();
+  await vi.waitFor(() => expect(runtime.getSnapshot().queueOutcomes?.at(-1)?.status).toBe('complete'));
+  expect(order).toEqual(['a', 'b', 'c', 'b']); expect(runtime.getSnapshot().queueOutcomes?.at(-1)?.status).toBe('complete');
+  expect(close).toHaveBeenCalledTimes(1); runtime.stop();
+});
+it('runtime aborts only the active queue peer and waits for teardown before continuing', async () => {
+  const runtime = new ClientRuntime();
+  type Connection = { engine: { sendTree(): Promise<void>; cancel(): Promise<void> }; close(): Promise<void> };
+  const internal = runtime as unknown as { patch(value: object): void; connect(peer: Device): Promise<Connection>; peer: Connection };
+  internal.patch({ status: 'online' });
+  const events: string[] = []; let rejectActive: (error: Error) => void = () => {};
+  vi.spyOn(internal, 'connect').mockImplementation(async (peer) => {
+    events.push('start:' + peer.id);
+    const connection = { engine: { sendTree: async () => { if (peer.id === 'a') await new Promise<void>((_resolve, reject) => { rejectActive = reject; }); }, cancel: async () => { events.push('cancel:' + peer.id); rejectActive(new Error('cancelled')); } }, close: async () => { events.push('close:' + peer.id); } };
+    internal.peer = connection; return connection;
+  });
+  const { tree, close } = source(); runtime.sendMany(tree, peers); await tick(); runtime.removeQueued('1'); await tick();
+  await vi.waitFor(() => expect(runtime.getSnapshot().queueOutcomes?.map((job) => job.status)).toEqual(['cancelled', 'complete', 'complete']));
+  expect(events).toEqual(['start:a', 'cancel:a', 'close:a', 'start:b', 'close:b', 'start:c', 'close:c']);
+  expect(runtime.getSnapshot().queueOutcomes?.map((job) => job.status)).toEqual(['cancelled', 'complete', 'complete']);
+  expect(close).toHaveBeenCalledTimes(1); runtime.stop();
+});
+
+it('clearing queue outcomes releases retained failed-peer retry sources', async () => {
+  const runtime = new ClientRuntime();
+  const internal = runtime as unknown as { patch(value: object): void; connect(): Promise<never> };
+  internal.patch({ status: 'online' }); vi.spyOn(internal, 'connect').mockRejectedValue(new Error('offline'));
+  const { tree, close } = source(); runtime.sendMany(tree, peers.slice(0, 1));
+  await vi.waitFor(() => expect(runtime.getSnapshot().queueOutcomes?.[0]?.status).toBe('failed'));
+  expect(close).not.toHaveBeenCalled(); runtime.clearQueue();
+  await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+  expect(runtime.getSnapshot().queueOutcomes).toEqual([]); runtime.stop();
+});
+it('cancels an active peer during initial setup without connecting it or skipping the other peers', async () => {
+  const runtime = new ClientRuntime();
+  type Connection = { engine: { sendTree(): Promise<void> }; close(): Promise<void> };
+  const internal = runtime as unknown as { patch(value: object): void; connect(peer: Device): Promise<Connection>; peer: Connection };
+  internal.patch({ status: 'online' }); const order: string[] = [];
+  vi.spyOn(internal, 'connect').mockImplementation(async (peer) => {
+    order.push(peer.id); const connection = { engine: { sendTree: async () => {} }, close: async () => {} }; internal.peer = connection; return connection;
+  });
+  const { tree, close } = source(); runtime.sendMany(tree, peers); runtime.removeQueued('1');
+  await vi.waitFor(() => expect(runtime.getSnapshot().queueOutcomes?.map((job) => job.status)).toEqual(['cancelled', 'complete', 'complete']));
+  expect(order).toEqual(['b', 'c']); expect(close).toHaveBeenCalledTimes(1); runtime.stop();
 });

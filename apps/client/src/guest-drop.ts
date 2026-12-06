@@ -1,7 +1,7 @@
 import { LanternStorage } from './android-plugins';
 import type { SourceTree } from '@lantern/transfer-core';
 import { sourcePreview } from './sources';
-export interface GuestDrop { sha256?: string; token: string; urls: string[]; expiresAt: number; downloads?: number; running?: boolean; }
+export interface GuestDrop { ownerToken?: string; sha256?: string; token: string; urls: string[]; expiresAt: number; downloads?: number; running?: boolean; }
 const native = LanternStorage as unknown as { startGuestDrop(options: { handle: string; oneTime: boolean }): Promise<GuestDrop>; getGuestDropStatus(options: { token: string }): Promise<GuestDrop>; stopGuestDrop(options: { token: string }): Promise<void> };
 export interface DropSession extends GuestDrop { status(): Promise<Partial<GuestDrop>>; stop(): Promise<void>; }
 export async function createGuestDrop(tree: SourceTree, android: boolean, oneTime: boolean): Promise<DropSession> {
@@ -23,12 +23,12 @@ export async function createGuestDrop(tree: SourceTree, android: boolean, oneTim
   if (!drop.urls.length) throw new Error('No Wi-Fi address');
   return { ...drop, status: async () => {
     if (android) return native.getGuestDropStatus({ token: drop.token });
-    const response = await fetch(`/api/drops/${drop.token}`, { cache: 'no-store', credentials: 'same-origin' });
+    const response = await fetch(`/api/drops/${drop.token}`, { cache: 'no-store', credentials: 'same-origin', headers: { 'X-LanShare-Owner': drop.ownerToken ?? '' } });
     if (response.status === 404) return { running: false };
     if (!response.ok) throw new Error('Status unavailable');
     return response.json() as Promise<GuestDrop>;
   }, stop: async () => {
     if (android) await native.stopGuestDrop({ token: drop.token });
-    else { const response = await fetch(`/api/drops/${drop.token}`, { method: 'DELETE', credentials: 'same-origin' }); if (!response.ok && response.status !== 404) throw new Error('Could not stop sharing'); }
+    else { const response = await fetch(`/api/drops/${drop.token}`, { method: 'DELETE', credentials: 'same-origin', headers: { 'X-LanShare-Owner': drop.ownerToken ?? '' } }); if (!response.ok && response.status !== 404) throw new Error('Could not stop sharing'); }
   } };
 }

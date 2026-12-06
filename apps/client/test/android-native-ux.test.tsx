@@ -124,3 +124,22 @@ describe('Android native client flows', () => {
     expect(native.storage.openFile).toHaveBeenCalledWith({ uri: entry.publishedUri, mime: entry.mimeType });
   });
 });
+
+it('preserves a mixed caption and thirty native files in one selection and releases every source on dismissal', async () => {
+  const files = Array.from({ length: 30 }, (_, index) => ({ uri: `content://provider/document:${index}`, name: `صورة (${index + 1}).jpg`, size: '5', mime: 'image/jpeg' }));
+  const native = nativeBridge([{ id: 'mixed', files, text: 'Shared caption مرحبا' }]);
+  vi.mocked(native.storage.registerSharedFiles).mockResolvedValue({ entries: files.map((file, index) => ({ kind: 'file', handle: `source-${index}`, path: file.name, size: '5', mime: file.mime })) });
+  render(<App runtime={runtime()} androidBridge={native.bridge} />);
+  const dialog = await screen.findByRole('dialog', { name: 'Send to a device' });
+  expect(dialog.textContent).toContain('31 files'); expect(screen.getByText('text.txt')).toBeTruthy();
+  expect(native.share.acknowledgeSharedFileBatch).toHaveBeenCalledWith({ id: 'mixed' });
+  await userEvent.click(screen.getByRole('button', { name: 'Close' }));
+  await waitFor(() => expect(native.storage.releaseSource).toHaveBeenCalledTimes(30));
+});
+it('releases successfully staged native sources if acknowledging the grant batch fails', async () => {
+  const native = nativeBridge([sharedBatch]);
+  vi.mocked(native.share.acknowledgeSharedFileBatch).mockRejectedValue(new Error('Bridge closed'));
+  render(<App runtime={runtime()} androidBridge={native.bridge} />);
+  await waitFor(() => expect(native.storage.releaseSource).toHaveBeenCalledWith({ handle: 'source-1' }));
+  expect(screen.queryByRole('dialog', { name: 'Send to a device' })).toBeNull();
+});

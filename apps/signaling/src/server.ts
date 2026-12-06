@@ -128,7 +128,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     return addresses;
   };
   return {
-    http, hub, streams, cleanTempFiles, refreshNetwork,
+    http, hub, streams, drops, cleanTempFiles, refreshNetwork,
     async listen(): Promise<{ host: string; port: number; url: string }> {
       await new Promise<void>((resolve, rejectListen) => {
         const onError = (error: Error): void => { rejectListen(error); };

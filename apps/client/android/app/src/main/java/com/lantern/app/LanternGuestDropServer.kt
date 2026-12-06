@@ -49,7 +49,7 @@ class LanternGuestDropServer(
 
     init {
         try {
-            require(uri.scheme == "content" && size >= 0 && addresses.isNotEmpty()) { "A Wi-Fi content source is required" }
+            require(uri.scheme in setOf("content", "file") && size >= 0 && addresses.isNotEmpty()) { "A Wi-Fi source is required" }
             val digest = MessageDigest.getInstance("SHA-256")
             resolver.openInputStream(uri)?.use { input ->
                 val buffer = ByteArray(64 * 1024); var remaining = size
@@ -107,9 +107,13 @@ class LanternGuestDropServer(
                 val ranges = request.toString().split("\r\n").drop(1).filter { it.substringBefore(':').equals("Range", ignoreCase = true) }
                 val rawRange = ranges.singleOrNull()?.substringAfter(':')?.trim()
                 val range = rawRange?.takeUnless { size == 0L && it == "bytes=0-" }
-                val match = range?.let { Regex("bytes=(0|[1-9][0-9]*)-").matchEntire(it) }
-                val offset = if (ranges.isEmpty() || ranges.size == 1 && range == null) 0L else match?.groupValues?.get(1)?.toLongOrNull()
-                if (offset == null || ranges.size > 1 || range != null && offset >= size) {
+                val match = range?.let { Regex("bytes=([0-9]*)-([0-9]*)").matchEntire(it) }
+                val first = match?.groupValues?.get(1)?.takeIf { it.isNotEmpty() }
+                val last = match?.groupValues?.get(2)?.takeIf { it.isNotEmpty() }
+                val suffix = if (first == null) last?.toLongOrNull() else null
+                val offset = if (range == null) 0L else if (first != null) first.toLongOrNull() else suffix?.takeIf { it > 0 }?.let { maxOf(0L, size - it) }
+                val end = if (range == null || first == null || last == null) size - 1 else last.toLongOrNull()?.let { minOf(it, size - 1) }
+                if (offset == null || end == null || ranges.size > 1 || range != null && (offset >= size || end < offset)) {
                     socket.getOutputStream().write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     return
                 }
@@ -123,8 +127,8 @@ class LanternGuestDropServer(
                         val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20").replace("*", "%2A")
                         val fallback = filename.map { if (it.code in 32..126 && it !in "\"\\;") it else '_' }.joinToString("")
                         val status = if (range == null) "200 OK" else "206 Partial Content"
-                        val rangeHeader = if (range == null) "" else "Content-Range: bytes $offset-${size - 1}/$size\r\n"
-                        val header = "HTTP/1.1 $status\r\nAccept-Ranges: bytes\r\nX-LanShare-SHA256: $sha256\r\n${rangeHeader}Content-Type: application/octet-stream\r\nContent-Length: ${size - offset}\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+                        val rangeHeader = if (range == null) "" else "Content-Range: bytes $offset-$end/$size\r\n"
+                        val header = "HTTP/1.1 $status\r\nAccept-Ranges: bytes\r\nX-LanShare-SHA256: $sha256\r\n${rangeHeader}Content-Type: application/octet-stream\r\nContent-Length: ${if (size == 0L) 0L else end - offset + 1}\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
                         val output = socket.getOutputStream()
                         output.write(header.toByteArray(Charsets.US_ASCII))
                         val buffer = ByteArray(64 * 1024)
@@ -136,7 +140,7 @@ class LanternGuestDropServer(
                             check(count >= 0) { "Source ended early" }; if (count == 0) continue
                             digest.update(buffer, 0, count); skipped += count
                         }
-                        var remaining = size - offset
+                        var remaining = if (size == 0L) 0L else end - offset + 1
                         while (remaining > 0 && !stopped.get()) {
                             val count = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
                             if (count < 0) return
@@ -144,9 +148,9 @@ class LanternGuestDropServer(
                             digest.update(buffer, 0, count)
                             output.write(buffer, 0, count)
                             remaining -= count
-                            progress?.update(size - remaining)
+                            progress?.update(end + 1 - remaining)
                         }
-                        if (remaining == 0L && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
+                        if (remaining == 0L && end == size - 1 && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
                             output.flush()
                             downloads.incrementAndGet()
                             if (oneTime) close()
@@ -179,9 +183,12 @@ class LanternGuestDropServer(
             return Collections.list(interfaces).filter { network ->
                 val name = network.name.lowercase(java.util.Locale.ROOT)
                 network.isUp && !network.isLoopback && !network.isVirtual &&
-                    listOf("wlan", "swlan", "ap", "softap", "wifi", "p2p").any { name.startsWith(it) } &&
-                    listOf("rmnet", "ccmni", "pdp", "tun", "ppp").none { name.startsWith(it) }
-            }.flatMap { Collections.list(it.inetAddresses) }.filterIsInstance<Inet4Address>()
+                    listOf("wlan", "swlan", "eth", "en", "ap", "softap", "wifi", "p2p").any { name.startsWith(it) } &&
+                    listOf("rmnet", "ccmni", "pdp", "tun", "ppp", "vpn", "wsl", "veth", "docker", "tap").none { name.startsWith(it) }
+            }.sortedWith(compareBy<NetworkInterface> {
+                val name = it.name.lowercase(java.util.Locale.ROOT)
+                when { name.startsWith("wlan") || name.startsWith("wifi") -> 0; name.startsWith("eth") || name.startsWith("en") -> 1; else -> 2 }
+            }.thenBy { it.name }).flatMap { Collections.list(it.inetAddresses).sortedBy { address -> address.hostAddress } }.filterIsInstance<Inet4Address>()
                 .filterNot { it.isLoopbackAddress }.mapNotNull { it.hostAddress }.filter { privateIpv4(it) }.distinct()
         }
     }

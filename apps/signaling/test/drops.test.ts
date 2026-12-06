@@ -33,13 +33,14 @@ async function setup(env: NodeJS.ProcessEnv = {}, maxBytes = MAX_DROP_BYTES) {
   const http = createServer((req, res) => { if (!drops.handle(req, res)) { res.writeHead(404); res.end(); } });
   await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
   const bound = http.address(); if (!bound || typeof bound === 'string') throw new Error(); port = bound.port;
+  const owners = new Map<string, string>();
   const close = async () => { await drops.close(); await new Promise<void>(resolve => http.close(() => resolve())); };
   cleanup.push(close);
-  const send = (path = '/api/drops', method = 'POST', body: string | Buffer = 'abcd', headers: IncomingHttpHeaders = {}) => new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer; json: { token?: string; url?: string; urls?: string[]; expiresAt?: number; downloads?: number; running?: boolean; activeDownloads?: number } }>((resolve, reject) => {
-    const outgoing = Object.fromEntries(Object.entries({ Origin: `http://127.0.0.1:${port}`, 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent('hello.txt'), ...headers }).filter(([, value]) => value !== undefined));
+  const send = (path = '/api/drops', method = 'POST', body: string | Buffer = 'abcd', headers: IncomingHttpHeaders = {}) => new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer; json: { token?: string; ownerToken?: string; url?: string; urls?: string[]; expiresAt?: number; downloads?: number; running?: boolean; activeDownloads?: number } }>((resolve, reject) => {
+    const outgoing = Object.fromEntries(Object.entries({ 'X-LanShare-Owner': owners.get(path.split('/').pop() ?? ''), Origin: `http://127.0.0.1:${port}`, 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent('hello.txt'), ...headers }).filter(([, value]) => value !== undefined));
     const req = request({ host: '127.0.0.1', port, path, method, headers: outgoing }, res => {
       const chunks: Buffer[] = []; res.on('data', chunk => chunks.push(Buffer.from(chunk))); res.on('end', () => {
-        const result = Buffer.concat(chunks); let json = {}; try { json = JSON.parse(result.toString()); } catch { /* Binary. */ }
+        const result = Buffer.concat(chunks); let json: { token?: string; ownerToken?: string } = {}; try { json = JSON.parse(result.toString()); if (json.token && json.ownerToken) owners.set(json.token, json.ownerToken); } catch { /* Binary. */ }
         resolve({ status: res.statusCode ?? 0, headers: res.headers, body: result, json });
       }); res.on('error', reject);
     }); req.on('error', reject); req.end(method === 'POST' ? body : undefined);
@@ -61,7 +62,7 @@ describe('LAN guest drops', () => {
     const upload = await send(undefined, undefined, 'abcd', { 'X-Filename': encodeURIComponent(name) });
     expect(upload.status).toBe(201); expect(upload.json.expiresAt).toBe(1000 + DROP_TTL_MS);
     expect(upload.json.token).toMatch(/^[A-Za-z0-9_-]{32}$/); expect(Buffer.from(String(upload.json.token), 'base64url')).toHaveLength(24);
-    expect(upload.json.url).toMatch(/^http:\/\/10\.2\.3\.4:\d+\/drop\//);
+    expect(upload.json.url).toMatch(/^http:\/\/192\.168\.1\.2:\d+\/drop\//);
     expect((await send()).json.token).not.toBe(upload.json.token);
     const path = `/drop/${upload.json.token}`;
     for (let index = 0; index < 2; index++) {
@@ -160,4 +161,55 @@ describe('LAN guest drops', () => {
     const result = await fetch(`http://127.0.0.1:${bound.port}/api/drops`, { method: 'POST', headers: { Origin: `http://127.0.0.1:${bound.port}` } });
     expect(result.status).toBe(503); await result.text();
   });
+});
+
+it.each([
+  ['bytes=2-', 206, 'cdefgh', 'bytes 2-7/8'],
+  ['bytes=1-3', 206, 'bcd', 'bytes 1-3/8'],
+  ['bytes=-3', 206, 'fgh', 'bytes 5-7/8'],
+  ['bytes=6-999', 206, 'gh', 'bytes 6-7/8'],
+  ['bytes=8-', 416, '', 'bytes */8'],
+  ['bytes=4-2', 416, '', 'bytes */8'],
+  ['bytes=-0', 416, '', 'bytes */8'],
+  ['bytes=0-1,3-4', 416, '', 'bytes */8'],
+  ['bytes=9007199254740992-', 416, '', 'bytes */8'],
+] as const)('serves Arabic guest-drop range %s safely', async (range, status, body, contentRange) => {
+  const { send } = await setup();
+  const uploaded = await send(undefined, undefined, 'abcdefgh', { 'X-Filename': encodeURIComponent('تقرير عربي.pdf') });
+  const result = await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: range });
+  expect(result.status).toBe(status); expect(result.body.toString()).toBe(body);
+  expect(result.headers['content-range']).toBe(contentRange);
+  if (status === 206) {
+    expect(result.headers['content-length']).toBe(String(body.length)); expect(result.headers['accept-ranges']).toBe('bytes');
+    expect(result.headers['content-disposition']).toContain("filename*=UTF-8''" + encodeURIComponent('تقرير عربي.pdf'));
+  }
+});
+it('keeps public download tokens separate from owner and other-drop revocation secrets', async () => {
+  const { send } = await setup(); const first = await send(), second = await send();
+  expect(first.json.ownerToken).toMatch(/^[A-Za-z0-9_-]{32}$/u); expect(first.json.ownerToken).not.toBe(first.json.token);
+  expect(first.json.url).not.toContain(first.json.ownerToken);
+  for (const method of ['GET', 'DELETE']) {
+    expect((await send(`/api/drops/${first.json.token}`, method, '', { 'X-LanShare-Owner': undefined })).status).toBe(403);
+    expect((await send(`/api/drops/${first.json.token}`, method, '', { 'X-LanShare-Owner': second.json.ownerToken })).status).toBe(403);
+  }
+  expect((await send(`/drop/${first.json.ownerToken}`, 'GET')).status).toBe(404);
+  expect((await send(`/drop/${first.json.token}`, 'GET')).body.toString()).toBe('abcd');
+  expect((await send(`/api/drops/${first.json.token}`, 'DELETE')).status).toBe(200);
+  expect((await send(`/drop/${first.json.token}`, 'GET')).status).toBe(404);
+  expect((await send(`/drop/${second.json.token}`, 'GET')).status).toBe(200);
+});
+it('does not advertise virtual adapters even when they precede physical Wi-Fi', async () => {
+  const { rankedLanIpv4 } = await import('../src/lan-addresses.js');
+  const nic = (address: string) => [{ address, family: 'IPv4', internal: false }] as OsModule.NetworkInterfaceInfo[];
+  expect(rankedLanIpv4({ 'vEthernet (WSL)': nic('172.20.0.1'), 'Hyper-V': nic('192.168.50.1'), 'VPN adapter': nic('10.0.0.1'), WireGuard: nic('10.1.0.1'), 'Wi-Fi': nic('192.168.1.10'), Ethernet: nic('10.2.0.5') })).toEqual(['192.168.1.10', '10.2.0.5']);
+});
+
+it('retains a one-time guest drop after a bounded preview and revokes after the resumed tail', async () => {
+  const { send } = await setup(); const uploaded = await send(undefined, undefined, 'abcdefgh', { 'X-One-Time': 'true' });
+  expect((await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: 'bytes=0-2' })).body.toString()).toBe('abc');
+  expect((await send(`/api/drops/${uploaded.json.token}`, 'GET')).json).toMatchObject({ running: true, downloads: 0 });
+  expect((await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: 'bytes=3-' })).body.toString()).toBe('defgh');
+  await expect.poll(async () => (await send(`/drop/${uploaded.json.token}`, 'GET')).status).toBe(404);
+  await expect.poll(async () => (await send(`/api/drops/${uploaded.json.token}`, 'GET')).json.activeDownloads).toBe(0);
+  await absent(await directories());
 });

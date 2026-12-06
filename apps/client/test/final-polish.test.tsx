@@ -62,3 +62,16 @@ it('isolates offer filenames and selected sizes before accepting in Arabic', () 
   isolated(screen.getByText('مسار افتتاحية.mp4'));
   for (const size of screen.getAllByText(formatBytes(1234n))) isolated(size);
 });
+
+it('shows individual successful, cancelled and failed queue peers and retries the failed peer in one click', () => {
+  const runtime = model({ queueOutcomes: [
+    { id: '1', peer: { ...peer, id: 'a', name: 'Phone A' }, name: 'file.pdf', status: 'complete' },
+    { id: '2', peer: { ...peer, id: 'b', name: 'Phone B' }, name: 'file.pdf', status: 'cancelled' },
+    { id: '3', peer: { ...peer, id: 'c', name: 'Phone C' }, name: 'file.pdf', status: 'failed', retryId: 'failed-c' },
+  ], queue: [{ id: '4', peer: { ...peer, name: 'Phone D' }, name: 'file.pdf' }] });
+  runtime.retry = vi.fn(async () => {}); runtime.removeQueued = vi.fn();
+  render(<App runtime={runtime} />);
+  expect(screen.getByText('Succeeded')).toBeTruthy(); expect(screen.getByText('Cancelled')).toBeTruthy(); expect(screen.getByText('Failed')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' })); expect(runtime.retry).toHaveBeenCalledWith('failed-c');
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel Phone D' })); expect(runtime.removeQueued).toHaveBeenCalledWith('4');
+});

@@ -3,10 +3,11 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIPv4, type AddressInfo } from 'node:net';
-import { networkInterfaces } from 'node:os';
+import { rankedLanIpv4 } from './lan-addresses.js';
+import { byteRange } from './http-range.js';
 import { join } from 'node:path';
 import { Transform, type Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { finished, pipeline } from 'node:stream/promises';
 import type { Config } from './config.js';
 import { createStagingDirectory, safeDownloadName } from './disk-storage.js';
 
@@ -21,7 +22,7 @@ function localHost(host: string): boolean {
   return privateIpv4(host) || ['localhost', '127.0.0.1', '[::1]'].includes(host);
 }
 interface Drop {
-  token: string; filename: string; directory: string; path: string; size: number;
+  token: string; ownerToken: string; filename: string; directory: string; path: string; size: number;
   expiresAt: number; oneTime: boolean; downloads: number; running: number; available: boolean; streams: Set<Readable | ServerResponse>;
 }
 class TooLarge extends Error {}
@@ -42,10 +43,8 @@ export class GuestDrops {
   urls(): string[] {
     const bound = this.bound();
     if (this.stopped || this.config.discoveryMode !== 'lan' || !localHost(new URL(this.config.publicWsUrl).hostname) || !bound || typeof bound === 'string') return [];
-    return [...new Set(Object.values(networkInterfaces()).flatMap((list) => list ?? [])
-      .filter((entry) => !entry.internal && entry.family === 'IPv4' && privateIpv4(entry.address) &&
-        (['0.0.0.0', '::'].includes(bound.address) || entry.address === bound.address))
-      .map((entry) => `http://${entry.address}:${bound.port}`))];
+    return rankedLanIpv4().filter((address) => ['0.0.0.0', '::'].includes(bound.address) || address === bound.address)
+      .map((address) => `http://${address}:${bound.port}`);
   }
   private localRequest(request: IncomingMessage): boolean {
     const bound = this.bound();
@@ -89,8 +88,10 @@ export class GuestDrops {
   }
   private async remove(drop: Drop): Promise<void> {
     drop.available = false;
-    for (const stream of drop.streams) stream.destroy();
-    await rm(drop.directory, { recursive: true, force: true });
+    const streams = [...drop.streams];
+    for (const stream of streams) stream.destroy();
+    await Promise.allSettled(streams.map((stream) => finished(stream)));
+    await rm(drop.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     this.directories.delete(drop.directory);
   }
   async sweep(): Promise<void> {
@@ -113,16 +114,18 @@ export class GuestDrops {
     if (!/^[A-Za-z0-9_-]{32}$/u.test(token)) { this.json(response, 404, { error: 'not_found' }); return; }
     const drop = this.entries.get(token);
     if (!drop || drop.expiresAt <= this.now()) { await this.sweep(); this.json(response, 404, { error: 'not_found' }); return; }
+    if (!download && request.headers['x-lanshare-owner'] !== drop.ownerToken) { this.json(response, 403, { error: 'owner_required' }); return; }
     if (!download && request.method === 'GET') { this.json(response, 200, this.status(drop)); return; }
     if (!download && request.method === 'DELETE') {
       this.entries.delete(token); await this.remove(drop); this.json(response, 200, { revoked: true }); return;
     }
-    if (download && request.method === 'GET') { await this.download(drop, response); return; }
+    if (download && request.method === 'GET') { await this.download(drop, request, response); return; }
     response.setHeader('Allow', download ? 'GET' : 'GET, DELETE');
     this.json(response, 405, { error: 'method_not_allowed' });
   }
   private async upload(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const urls = this.urls();
+    if (this.entries.size >= 64) { this.json(response, 429, { error: 'too_many_drops' }); return; }
     if (!urls.length) { this.json(response, 503, { error: 'no_lan_address' }); return; }
     let filename: string;
     try {
@@ -156,29 +159,31 @@ export class GuestDrops {
       await pipeline(limiter, createWriteStream(path, { flags: 'wx', mode: 0o600 }));
       if (this.stopped) throw new Error('Stopped');
       const token = randomBytes(24).toString('base64url');
-      const drop: Drop = { token, filename, directory, path, size, expiresAt: this.now() + DROP_TTL_MS,
+      const drop: Drop = { token, ownerToken: randomBytes(24).toString('base64url'), filename, directory, path, size, expiresAt: this.now() + DROP_TTL_MS,
         oneTime: once === 'true', downloads: 0, running: 0, available: true, streams: new Set() };
       this.entries.set(token, drop);
-      this.json(response, 201, { ...this.status(drop), url: `${urls[0]}/drop/${token}`, urls: urls.map((url) => `${url}/drop/${token}`) });
+      this.json(response, 201, { ...this.status(drop), ownerToken: drop.ownerToken, url: `${urls[0]}/drop/${token}`, urls: urls.map((url) => `${url}/drop/${token}`) });
     } catch (error) {
       request.unpipe(limiter); request.resume();
       await rm(directory, { recursive: true, force: true }); this.directories.delete(directory);
       if (!response.destroyed) { response.setHeader('Connection', 'close'); this.json(response, error instanceof TooLarge ? 413 : 400, { error: error instanceof TooLarge ? 'too_large' : 'upload_failed' }); }
     } finally { request.off('aborted', aborted); this.active.delete(request); this.active.delete(limiter); }
   }
-  private async download(drop: Drop, response: ServerResponse): Promise<void> {
+  private async download(drop: Drop, request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (!drop.available || drop.oneTime && drop.running > 0) { this.json(response, 404, { error: 'not_found' }); return; }
+    const range = byteRange(request.headers.range, drop.size);
+    if (range === null) { response.writeHead(416, { 'Content-Range': `bytes */${drop.size}`, 'Content-Length': '0', 'Accept-Ranges': 'bytes' }); response.end(); return; }
     drop.running += 1;
-    const source = createReadStream(drop.path);
+    const source = createReadStream(drop.path, range ? { start: range.start, end: range.end } : {});
     this.active.add(source); this.active.add(response); drop.streams.add(source); drop.streams.add(response);
     const fallback = drop.filename.replace(/[^\x20-\x7e]|["\\;]/gu, '_');
     const encoded = encodeURIComponent(drop.filename).replace(/['()*]/gu, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
-    response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': drop.size,
+    response.writeHead(range ? 206 : 200, { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${range.start}-${range.end}/${drop.size}` } : {}), 'Content-Type': 'application/octet-stream', 'Content-Length': range ? range.end - range.start + 1 : drop.size,
       'Content-Disposition': `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`,
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' });
     try {
       await pipeline(source, response);
-      if (response.writableFinished) { drop.downloads += 1; if (drop.oneTime) await this.remove(drop); }
+      if (response.writableFinished && (!range || range.end === drop.size - 1)) { drop.downloads += 1; if (drop.oneTime) await this.remove(drop); }
     } catch { /* Aborted downloads do not consume a one-time link. */ }
     finally { drop.running -= 1; this.active.delete(source); this.active.delete(response); drop.streams.delete(source); drop.streams.delete(response); }
   }
