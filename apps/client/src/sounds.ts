@@ -1,6 +1,13 @@
 import { readPreference, savePreference } from './preferences';
-export function soundEffectsEnabled(): boolean { return readPreference('soundEffects') !== 'false'; }
+import { nativeAndroid } from './server-url';
+export function soundEffectsEnabled(android = nativeAndroid()): boolean { const saved = readPreference('soundEffects'); return saved === null ? !android : saved !== 'false'; }
 export function saveSoundEffects(enabled: boolean): void { savePreference('soundEffects', String(enabled)); }
+export async function completionFeedback(android: boolean, haptic?: () => Promise<void>): Promise<void> {
+  if (!soundEffectsEnabled(android)) return;
+  if (!android) { await playChime('complete'); return; }
+  try { if (haptic) { await haptic(); return; } } catch { /* Fall back when native feedback is unavailable. */ }
+  try { navigator.vibrate?.(25); } catch { /* Haptics are optional. */ }
+}
 export async function playChime(kind: 'offer' | 'complete'): Promise<void> {
   if (!soundEffectsEnabled() || typeof globalThis.AudioContext !== 'function') return;
   let context: AudioContext | undefined;

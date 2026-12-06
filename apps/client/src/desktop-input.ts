@@ -44,7 +44,8 @@ export function watchDesktopInput(handlers: DesktopInput): () => void {
       if (text.trim()) { event.preventDefault(); revision++; handlers.text(text); }
     }
   };
-  const hasFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes('Files');
+  const hasFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes('Files') ||
+    Boolean(event.dataTransfer?.files.length) || Array.from(event.dataTransfer?.items ?? []).some((item) => item.kind === 'file');
   const enter = (event: DragEvent) => {
     if (!hasFiles(event)) return;
     event.preventDefault();
@@ -58,8 +59,8 @@ export function watchDesktopInput(handlers: DesktopInput): () => void {
   };
   const leave = (event: DragEvent) => { if (depth > 0 && (--depth === 0 || event.relatedTarget === null)) reset(); };
   const drop = (event: DragEvent) => {
-    if (!hasFiles(event)) return;
     event.preventDefault(); reset();
+    if (!hasFiles(event)) return;
     if (handlers.busy || !event.dataTransfer) return;
     const current = ++revision;
     void droppedFiles(event.dataTransfer.items, event.dataTransfer.files).then((tree) => {
@@ -67,18 +68,18 @@ export function watchDesktopInput(handlers: DesktopInput): () => void {
     }).catch(() => { if (!disposed && current === revision) handlers.error(); });
   };
   window.addEventListener('paste', paste);
-  window.addEventListener('dragenter', enter);
-  window.addEventListener('dragover', over);
-  window.addEventListener('dragleave', leave);
-  window.addEventListener('drop', drop);
+  window.addEventListener('dragenter', enter, true);
+  window.addEventListener('dragover', over, true);
+  window.addEventListener('dragleave', leave, true);
+  window.addEventListener('drop', drop, true);
   window.addEventListener('blur', reset);
   return () => {
     disposed = true; reset();
     window.removeEventListener('paste', paste);
-    window.removeEventListener('dragenter', enter);
-    window.removeEventListener('dragover', over);
-    window.removeEventListener('dragleave', leave);
-    window.removeEventListener('drop', drop);
+    window.removeEventListener('dragenter', enter, true);
+    window.removeEventListener('dragover', over, true);
+    window.removeEventListener('dragleave', leave, true);
+    window.removeEventListener('drop', drop, true);
     window.removeEventListener('blur', reset);
   };
 }

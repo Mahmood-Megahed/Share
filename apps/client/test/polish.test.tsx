@@ -54,7 +54,7 @@ describe('diagnostics privacy', () => {
     expect(summary.websocket).toBe('wss://host.example/ws');
     const payload = diagnosticsPayload(summary);
     for (const secret of ['password', 'private', 'secret', '0427', 'trust-secret']) expect(payload).not.toContain(secret);
-    expect(JSON.parse(payload).version).toBe('LanShare v1.7.0');
+    expect(JSON.parse(payload).version).toBe('LanShare v1.8.0');
   });
   it('includes the actual transport and only the sanitized last failure in copied health data', () => {
     const state = { status: 'online', serverUrl: '', devices: [], preferLocalTcp: true, lanRelayAvailable: true, active: { transportKind: 'lan-tcp' }, lastTransportError: 'ICE connection failed: [endpoint] [redacted]' } as unknown as ClientSnapshot;

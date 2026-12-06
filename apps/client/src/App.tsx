@@ -9,7 +9,9 @@ import { DesktopLifecycle, DesktopSavedFile, DesktopSettings, DesktopDiagnostics
 import { TrustedDeviceSettings } from './trusted-device-settings';
 import { APP_VERSION, UpdateSettings } from './updates';
 import { createGuestDrop, type DropSession } from './guest-drop';
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { BackNavigationStack } from './back-navigation';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import { ArrowUpRight, Check, File as FileIcon, Folder, Globe, Laptop, LoaderCircle, Monitor, Moon, Pencil, Radio, Settings2, ShieldCheck, Smartphone, Sun, Tablet, Wifi, X } from 'lucide-react';
 import type { Device } from '@lantern/client-sdk';
@@ -20,7 +22,7 @@ import { formatBytes, formatEta, formatSpeed, readPreference, savePreference, wo
 import { canForwardHistory, filterHistory, formatLanSavings, forwardHistory, type HistoryFilter } from './history';
 import { StagingPreview, DiagnosticsCard, PeerSelection } from './composer-polish';
 import { appendStaged, removeStaged } from './staging';
-import { playChime, soundEffectsEnabled, saveSoundEffects } from './sounds';
+import { completionFeedback, playChime, soundEffectsEnabled, saveSoundEffects } from './sounds';
 import { selectFiles } from './sources';
 import { watchDesktopInput, keepScreenAwake } from './desktop-input';
 import { currentPlatform } from './platform';
@@ -35,7 +37,9 @@ export function DeviceIcon({ type, size = 26 }: { type: Device['type']; size?: n
   const Icon = type === 'phone' ? Smartphone : type === 'tablet' ? Tablet : type === 'laptop' ? Laptop : Monitor;
   return <Icon size={size} strokeWidth={1.5} aria-hidden='true' />;
 }
-function Sheet({ title, children, onClose }: { title: string; children: ReactNode; onClose: () => void }) {
+const SheetStack = createContext<BackNavigationStack | null>(null);
+function Sheet({ title, children, onClose, staging = false }: { title: string; children: ReactNode; onClose: () => void; staging?: boolean }) {
+  const stack = useContext(SheetStack);
   const ref = useRef<HTMLDialogElement>(null);
   const suppressClose = useRef(false);
   useEffect(() => {
@@ -49,7 +53,13 @@ function Sheet({ title, children, onClose }: { title: string; children: ReactNod
     return () => document.removeEventListener('keydown', escape, true);
   }, []);
   const id = useId();
-  useEffect(() => { const dialog = ref.current; suppressClose.current = false; dialog?.showModal(); return () => { if (dialog?.open) { suppressClose.current = true; dialog.close(); } }; }, []);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    suppressClose.current = false; dialog.showModal();
+    const unregister = stack?.register(dialog, staging);
+    return () => { unregister?.(); if (dialog.open) { suppressClose.current = true; dialog.close(); } };
+  }, [stack, staging]);
   return <dialog ref={ref} aria-labelledby={id} onClose={() => { if (!suppressClose.current) onClose(); }}>
     <motion.div initial={{ y: 22, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ duration: 0.22 }} className='sheet-content'>
       <div className='sheet-grip' /><div className='flex items-center gap-4'><h1 id={id} className='sheet-title'>{title}</h1><button className='icon-button ms-auto' onClick={() => ref.current?.close()} aria-label={words[document.documentElement.lang === 'ar' ? 'ar' : 'en'].close}><X size={20} /></button></div>
@@ -149,7 +159,7 @@ function PhoneJoinSheet({ urls, t, onClose }: { urls: readonly string[]; t: Text
   const [selected, setSelected] = useState(urls[0] ?? '');
   return <Sheet title={t.openPhone} onClose={onClose}><div className='pair-display'><p className='muted'>{t.phoneHint}</p>{selected && <QrDisplay payload={selected} label={t.openPhone} />}<label className='input-label' htmlFor='lan-address'>{t.lanAddress}</label><select id='lan-address' className='name-input bidi-isolate' dir='ltr' value={selected} onChange={(event) => setSelected(event.target.value)}>{urls.map((url) => <option key={url} value={url}>{url}</option>)}</select><CopyButton value={selected} t={t} />{selected.startsWith('http:') && <p className='muted settings-empty'>{t.lanSecureHint}</p>}</div></Sheet>;
 }
-function GuestDropSheet({ session, language, t, onClose }: { session: DropSession; language: Language; t: Text; onClose: () => void }) {
+function GuestDropSheet({ session, language, t, onClose }: { session: DropSession; language: Language; t: Text; onClose: (clear: boolean) => void }) {
   const [status, setStatus] = useState({ running: true, downloads: 0 });
   const [now, setNow] = useState(Date.now());
   const [error, setError] = useState(false);
@@ -164,14 +174,14 @@ function GuestDropSheet({ session, language, t, onClose }: { session: DropSessio
     return () => { active = false; clearInterval(timer); };
   }, [session]);
   const seconds = Math.max(0, Math.ceil((session.expiresAt - now) / 1000));
-  const stop = () => { void session.stop().then(onClose).catch(() => setError(true)); };
-  return <Sheet title={ar ? 'مشاركة برابط مباشر' : 'Share via Direct Link'} onClose={stop}><div className='pair-display'>
+  const stop = (clear = false) => { void session.stop().then(() => onClose(clear)).catch(() => setError(true)); };
+  return <Sheet title={ar ? 'مشاركة برابط مباشر' : 'Share via Direct Link'} onClose={() => stop()}><div className='pair-display'>
     {status.running && seconds > 0 && <QrDisplay payload={url} label={t.qrCode} />}
     <select className='name-input bidi-isolate' aria-label={t.lanAddress} dir='ltr' value={url} onChange={(event) => setUrl(event.target.value)}>{session.urls.map((value) => <option key={value}>{value}</option>)}</select><CopyButton value={url} t={t} label={ar ? 'نسخ الرابط' : 'Copy Link'} />
     <p role='status'>{seconds}s · {!status.running || !seconds ? (ar ? 'انتهت المشاركة' : 'Sharing ended') : (ar ? 'جاهز للتنزيل' : 'Ready to download')} · {status.downloads} {ar ? 'تنزيلات مكتملة' : 'completed downloads'}</p>
     <p className='muted'>{ar ? 'افتح الرابط على نفس شبكة Wi-Fi. الرابط متاح لمن يملكه لمدة 10 دقائق.' : 'Open on the same Wi-Fi network. Anyone with this link can download for 10 minutes.'}</p>
     {error && <p role='alert'>{ar ? 'تعذر تحديث الرابط أو إيقافه.' : 'Could not update or stop the link. Try again.'}</p>}
-    <button className='secondary-button' onClick={stop}>{ar ? 'إيقاف المشاركة' : 'Stop Sharing'}</button>
+    <button className='secondary-button' onClick={() => stop(true)}>{ar ? 'إيقاف المشاركة' : 'Stop Sharing'}</button>
   </div></Sheet>;
 }
 function cameraAvailable(): boolean {
@@ -253,8 +263,8 @@ function PairRequestSheet({ request, runtime, t, now }: { request: NonNullable<C
   </Sheet>;
 }
 
-function SettingsSheet({ state, runtime, t, onClose }: { state: ClientSnapshot; runtime: ClientModel; t: Text; onClose: () => void }) {
-  const [sound, setSound] = useState(soundEffectsEnabled);
+function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientSnapshot; runtime: ClientModel; t: Text; onClose: () => void; android: boolean }) {
+  const [sound, setSound] = useState(() => soundEffectsEnabled(android));
   const language = t === words.ar ? 'ar' : 'en';
   const [serverUrl, setServerUrl] = useState(state.serverOverride ?? '');
   const transferBusy = !!state.active && !['complete', 'declined', 'cancelled', 'interrupted', 'partial-failure', 'failed'].includes(state.active.state);
@@ -307,7 +317,7 @@ function HistorySection({ history, runtime, t, language, adapter, android, busy,
   const statusText: Record<TransferHistoryEntry['status'], string> = { complete: t.statusComplete, cancelled: t.statusCancelled, declined: t.statusDeclined, interrupted: t.statusInterrupted, 'partial-failure': t.statusFailed, failed: t.statusFailed };
   return <section className='history-section'>
     <div className='section-heading'><h2>{t.recentTransfers}<span className='count-badge'>{history.length}</span></h2>{history.length > 0 && <button className='quiet-button' onClick={() => runtime.clearHistory()}>{t.clearHistory}</button>}</div>
-    {history.length > 0 && <div className='history-tools'><div className='history-filters' role='group' aria-label={language === 'ar' ? 'نوع النقل' : 'Transfer type'}>{(['all', 'files', 'text'] as const).map((value) => <button key={value} className='quiet-button' aria-pressed={filter === value} onClick={() => setFilter(value)}>{language === 'ar' ? { all: 'الكل', files: 'الملفات', text: 'النصوص' }[value] : { all: 'All', files: 'Files', text: 'Text' }[value]}</button>)}</div><input className='name-input history-search' type='search' dir='auto' aria-label={language === 'ar' ? 'البحث في السجل' : 'Search history'} placeholder={language === 'ar' ? 'اسم الملف أو الجهاز أو النص' : 'Filename, peer or text'} value={query} onChange={(event) => setQuery(event.target.value)} /></div>}
+    {history.length > 0 && <div className='history-tools'><div className='history-filters' role='group' aria-label={language === 'ar' ? 'نوع النقل' : 'Transfer type'}>{(['all', 'files', 'text'] as const).map((value) => <button key={value} className='quiet-button' aria-pressed={filter === value} onClick={() => setFilter(value)}>{language === 'ar' ? { all: 'الكل', files: 'ملفات', text: 'نصوص' }[value] : { all: 'All', files: 'Files', text: 'Text' }[value]}</button>)}</div><input className='name-input history-search' type='search' dir='auto' aria-label={language === 'ar' ? 'البحث في السجل' : 'Search history'} placeholder={language === 'ar' ? 'اسم الملف أو الجهاز أو النص' : 'Filename, peer or text'} value={query} onChange={(event) => setQuery(event.target.value)} /></div>}
     {forwardError && <p className='muted settings-empty' role='alert'>{language === 'ar' ? 'الملف غير متاح. ربما تم نقله أو حذفه؛ اختره مجددًا.' : 'File unavailable. It may have been moved or deleted; choose it again.'}</p>}
     {!filtered.length ? <p className='history-empty'>{history.length ? (language === 'ar' ? 'لا توجد نتائج' : 'No matching transfers') : t.noHistory}</p> : <div className='history-list'>{filtered.map((entry) => <article className='history-item' key={entry.id}>
       <div className='history-top'><span className={'status-badge status-' + entry.status}>{statusText[entry.status]}</span><time dateTime={new Date(entry.timestamp).toISOString()}>{new Intl.DateTimeFormat(language === 'ar' ? 'ar' : 'en', { dateStyle: 'medium', timeStyle: 'short' }).format(entry.timestamp)}</time></div>
@@ -318,7 +328,7 @@ function HistorySection({ history, runtime, t, language, adapter, android, busy,
       {entry.savedPaths?.map((path) => <div className='history-actions' key={path}>{!(path === entry.publishedUri && (adapter?.openFile || adapter?.showInFolder)) && <DesktopSavedFile path={path} mimeType={entry.mimeType} />}</div>)}
       {entry.kind === 'text' && entry.direction === 'send' && entry.text !== undefined && <div className='text-drop-card'><p dir='auto'>{entry.text}</p></div>}
       {entry.kind === 'text' && entry.direction === 'receive' && entry.status === 'complete' && entry.text !== undefined && <TextCard text={entry.text} t={t} />}
-      {canForwardHistory(entry, android) && <div className='history-actions'><button className='quiet-button' disabled={busy || forwarding} onClick={() => { setForwardError(false); setForwarding(true); void onForward(entry).catch(() => setForwardError(true)).finally(() => setForwarding(false)); }}>{language === 'ar' ? 'إعادة إرسال' : 'Forward'}</button></div>}
+      {canForwardHistory(entry, android) && <div className='history-actions'><button className='quiet-button' disabled={busy || forwarding} onClick={() => { setForwardError(false); setForwarding(true); void onForward(entry).catch(() => setForwardError(true)).finally(() => setForwarding(false)); }}>{language === 'ar' ? 'إعادة إرسال' : entry.kind === 'text' ? 'Load in Composer' : 'Forward'}</button></div>}
       {!!entry.skippedPaths?.length && <p role='status'>{language === 'ar' ? 'تم التحقق وتخطي الملفات المطابقة' : 'Identical files verified and skipped'}: {entry.skippedPaths.length}</p>}
       {entry.verified && <span className='verified history-verified'><ShieldCheck size={15} />{t.verifiedBadge}</span>}
       {entry.publishedUri && (adapter?.openFile || adapter?.showInFolder) && <div className='history-actions'>{adapter.openFile && <button className='quiet-button' onClick={() => { void Promise.resolve().then(() => adapter.openFile?.(entry)).catch(() => setForwardError(true)); }}>{t.openFile}</button>}{adapter.showInFolder && <button className='quiet-button' onClick={() => { void Promise.resolve().then(() => adapter.showInFolder?.(entry)).catch(() => setForwardError(true)); }}>{t.showInFolder}</button>}</div>}
@@ -326,6 +336,8 @@ function HistorySection({ history, runtime, t, language, adapter, android, busy,
   </section>;
 }
 export function App({ runtime, platformAdapter, androidBridge }: { runtime: ClientModel; platformAdapter?: PlatformAdapter; androidBridge?: AndroidClientBridge }) {
+  const backStack = useRef(new BackNavigationStack());
+  const [transferGuard, setTransferGuard] = useState(false);
   const state = useSyncExternalStore(runtime.subscribe, runtime.getSnapshot);
   const [language, setLanguage] = useState<Language>(() => readPreference('language') === 'ar' ? 'ar' : 'en');
   const [theme, setTheme] = useState(() => readPreference('theme') || 'system');
@@ -452,7 +464,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       setLocalError(false);
     }, (reason) => { if (reason === 'text') setTextError(true); else setLocalError(true); }, (text) => { setTextDraft(text); setTextComposer(true); setLocalError(false); setTextError(false); });
   }, [androidBridge]);
-  const backHandlerEnabled = !!(textComposer || phoneJoin || selection || renaming || settings || pairing || state.pairRequest || state.incoming || state.problem);
+  const backHandlerEnabled = !!(textComposer || textDraft || phoneJoin || selection || renaming || settings || pairing || state.pairRequest || state.incoming || state.problem || multi || busy || transferGuard || state.queue?.length);
   useEffect(() => {
     if (!androidBridge) return;
     void androidBridge.ui.setBackHandlerEnabled({ enabled: backHandlerEnabled }).catch(() => undefined);
@@ -477,8 +489,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     const active = state.active;
     if (active?.state !== 'complete' || !active.verified || verifiedHaptics.current.has(active.id)) return;
     verifiedHaptics.current.add(active.id);
-    if (nativeAndroid) void (androidBridge?.ui ?? LanternNativeUi).haptic({ kind: 'complete' }).catch(() => undefined);
-    else void playChime('complete');
+    void completionFeedback(nativeAndroid, () => (androidBridge?.ui ?? LanternNativeUi).haptic({ kind: 'complete' }));
   }, [androidBridge, state.active]);
   useEffect(() => {
     const active = state.active;
@@ -516,15 +527,12 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     void runtime.send(tree, device);
   }
   backHandler.current = () => {
-    if (state.incoming) runtime.decline();
-    else if (textComposer) setTextComposer(false);
-    else if (phoneJoin) setPhoneJoin(false);
-    else if (settings) setSettings(false);
-    else if (state.pairRequest) runtime.respondPair(state.pairRequest.requestId, false);
-    else if (pairing) { runtime.cancelPair(); setPairing(false); }
+    if (backStack.current.dismissOverlay()) return;
+    if (multi) { setMulti(false); setSelectedPeers([]); }
     else if (selection) closeSelection();
-    else if (renaming) setRenaming(false);
+    else if (textDraft) setTextDraft('');
     else if (state.problem) runtime.dismiss();
+    else if (busy || state.queue?.length) setTransferGuard(true);
   };
   useEffect(() => {
     const submit = (event: KeyboardEvent) => {
@@ -546,7 +554,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   }}>{language === 'ar' ? `إرسال إلى ${selectedPeers.length} أجهزة` : `Send to ${selectedPeers.length} devices`}</button></div>}</>;
   const peerPicker = <select className='name-input' title='Ctrl / ⌘ + Enter' aria-label={t.choose} value={selectedPeer} onChange={(event) => setSelectedPeer(event.target.value)}><option value=''>{t.choose}</option>{state.devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select>;
   const incoming = state.incoming;
-  return <><DesktopLifecycle state={state} /><AutoAcceptedNotice state={state} language={language} /><ClipboardNotice state={state} language={language} /><MotionConfig reducedMotion='user'><div className='app-shell'>
+  return <SheetStack.Provider value={backStack.current}><DesktopLifecycle state={state} /><AutoAcceptedNotice state={state} language={language} /><ClipboardNotice state={state} language={language} /><MotionConfig reducedMotion='user'><div className='app-shell'>
     <header className='site-header'><a className='wordmark' href='/' aria-label='LanShare'><span className='logo-mark'><Radio size={23} /></span>LanShare<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
     <main>
       <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
@@ -567,14 +575,15 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       <div className='trust-row'><span><ShieldCheck size={15} />{t.private}</span><span><Wifi size={15} />{t.direct}</span><span><Check size={15} />{t.encrypted}</span></div>
     </main><footer><span className='footer-mark'>LanShare.</span><span>{t.footer}</span><span className='footer-hint'>{t.hint}</span></footer>
     {textComposer && !incoming && <Sheet title={t.sendText} onClose={() => setTextComposer(false)}><label className='input-label' htmlFor='text-drop'>{t.textHint}</label><textarea autoFocus id='text-drop' className='payload-input text-composer' dir='auto' value={textDraft} maxLength={MAX_TEXT_BYTES} onChange={(event) => setTextDraft(event.target.value)} aria-describedby='text-budget' /><p id='text-budget' className='muted text-budget' role='status'>{textBytes > MAX_TEXT_BYTES ? t.textLimit : `${textBytes.toLocaleString()} / 65,536 B`}</p><h2 className='settings-subtitle'>{t.choose}</h2>{multiControls}{!multi && <>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} t={t} disabled={state.status !== 'online' || !textDraft.trim() || textBytes > MAX_TEXT_BYTES} onClick={() => { if (multi) return; const text = textDraft; setTextComposer(false); setTextDraft(''); void runtime.sendText?.(text, device); }} />)}{!state.devices.length && <p className='muted settings-empty'>{t.emptyHint}</p>}</div></>}</Sheet>}
-    {guestDrop && <GuestDropSheet session={guestDrop} language={language} t={t} onClose={() => { guestRef.current = null; setGuestDrop(null); closeSelection(); }} />}
+    {guestDrop && <GuestDropSheet session={guestDrop} language={language} t={t} onClose={(clear) => { guestRef.current = null; setGuestDrop(null); if (clear) closeSelection(); }} />}
     {phoneJoin && lanUrls.length > 0 && <PhoneJoinSheet urls={lanUrls} t={t} onClose={() => setPhoneJoin(false)} />}
-    {selection && !guestDrop && !textComposer && !incoming && <Sheet title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p><StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><label><input type='checkbox' checked={oneTime} onChange={(event) => setOneTime(event.target.checked)} />{language === 'ar' ? 'تنزيل لمرة واحدة' : 'One-time download'}</label><button className='secondary-button' disabled={creatingDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid, oneTime).then(async (session) => { if (!mounted.current) { await session.stop(); return; } guestRef.current = session; setGuestDrop(session); }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{!multi && <>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} onClick={() => target(device)} t={t} disabled={state.status !== 'online'} />)}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</div></>}</Sheet>}
+    {selection && !guestDrop && !textComposer && !incoming && <Sheet staging title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p><StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><label><input type='checkbox' checked={oneTime} onChange={(event) => setOneTime(event.target.checked)} />{language === 'ar' ? 'تنزيل لمرة واحدة' : 'One-time download'}</label><button className='secondary-button' disabled={creatingDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid, oneTime).then(async (session) => { if (!mounted.current) { await session.stop(); return; } guestRef.current = session; setGuestDrop(session); }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{!multi && <>{peerPicker}<div className='target-list'>{state.devices.map((device) => <DeviceCard key={device.id} device={device} onClick={() => target(device)} t={t} disabled={state.status !== 'online'} />)}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</div></>}</Sheet>}
     {pairing && !state.pairRequest && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}
     {state.pairRequest && <PairRequestSheet request={state.pairRequest} runtime={runtime} t={t} now={now} />}
-    {settings && <SettingsSheet state={state} runtime={runtime} t={t} onClose={() => setSettings(false)} />}
+    {settings && <SettingsSheet android={nativeAndroid} state={state} runtime={runtime} t={t} onClose={() => setSettings(false)} />}
     {incoming && <IncomingConsent key={incoming.offer.transferId} incoming={incoming} runtime={runtime} t={t} now={now} />}
     {renaming && !selection && !incoming && <Sheet title={t.rename} onClose={() => setRenaming(false)}><form onSubmit={(event) => { event.preventDefault(); runtime.rename(draft); setRenaming(false); }}><label className='input-label' htmlFor='device-name'>{t.thisDevice}</label><input autoFocus id='device-name' className='name-input' value={draft} maxLength={48} required onChange={(event) => setDraft(event.target.value)} /><button className='primary-button w-full' type='submit'>{t.save}</button></form></Sheet>}
-    <AnimatePresence>{dragging && <motion.div className='drop-overlay' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><div><ArrowUpRight size={48} /><h2>{t.dropTitle}</h2><p>{t.dropHint}</p></div></motion.div>}</AnimatePresence>
-  </div></MotionConfig></>;
+    {transferGuard && <Sheet title={language === 'ar' ? 'يوجد نقل قيد التنفيذ' : 'Transfer in progress'} onClose={() => setTransferGuard(false)}><p className='sheet-description'>{language === 'ar' ? 'أبقِ التطبيق مفتوحًا حتى ينتهي النقل. يمكنك استخدام زر الشاشة الرئيسية للمتابعة في الخلفية.' : 'Keep LanShare open until the transfer finishes. Use Home to continue in the background.'}</p><button autoFocus className='primary-button' onClick={() => setTransferGuard(false)}>{language === 'ar' ? 'متابعة النقل' : 'Keep transferring'}</button></Sheet>}
+    {createPortal(<AnimatePresence>{dragging && <motion.div className='drop-overlay' role='status' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><div><ArrowUpRight size={48} /><h2>{t.dropTitle}</h2><p>{t.dropHint}</p></div></motion.div>}</AnimatePresence>, backStack.current.dropTarget)}
+  </div></MotionConfig></SheetStack.Provider>;
 }

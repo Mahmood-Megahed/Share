@@ -8,12 +8,13 @@ export type HistoryFilter = 'all' | 'files' | 'text';
 export function filterHistory(history: readonly TransferHistoryEntry[], filter: HistoryFilter, query: string): TransferHistoryEntry[] {
   const needle = query.trim().normalize('NFKC').toLocaleLowerCase();
   return history.filter((entry) => (filter === 'all' || (filter === 'text') === (entry.kind === 'text')) &&
-    (!needle || [entry.primaryName, entry.peerName, entry.text ?? ''].some((value) => value.normalize('NFKC').toLocaleLowerCase().includes(needle))));
+    (!needle || [entry.primaryName, entry.peerName, entry.text ?? '', ...(entry.files?.map((file) => file.path) ?? [])].some((value) => value.normalize('NFKC').toLocaleLowerCase().includes(needle))));
 }
 
 export function canForwardHistory(entry: TransferHistoryEntry, android: boolean): boolean {
+  if (entry.kind === 'text') return entry.text !== undefined && (entry.direction === 'send' || entry.status === 'complete' && entry.verified);
   return entry.direction === 'receive' && entry.status === 'complete' && entry.verified &&
-    (entry.kind === 'text' ? entry.text !== undefined : android && Boolean(entry.publishedUri?.startsWith('content://')));
+    android && Boolean(entry.publishedUri?.startsWith('content://'));
 }
 export async function forwardHistory(entry: TransferHistoryEntry, storage?: AndroidStoragePlugin): Promise<{ kind: 'text'; text: string } | { kind: 'file'; tree: SourceTree }> {
   if (!canForwardHistory(entry, Boolean(storage))) throw new Error('History item unavailable');

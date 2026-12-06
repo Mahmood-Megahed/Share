@@ -25,7 +25,7 @@ export function formatEta(seconds: number | null, language: Language = 'en'): st
 export const words = {
   en: {
     preferLocalTcp: 'Prefer Local TCP on LAN (Skip WebRTC wait)', preferLocalTcpHint: 'Off by default. Use local TCP when the LAN server supports it. Applies to the next connection.', activeTransport: 'Active transport', lanTcpCapability: 'LAN TCP server support', lastTransportError: 'Last transport error', webRtcUnavailable: 'Unavailable — local TCP may still work on LAN',
-    stagedItems: 'items staged', removeItem: 'Remove', addMore: 'Add More', clearStaged: 'Clear', diagnostics: 'Connection Diagnostics', localIPs: 'Local LAN IPs', available: 'Available', unavailable: 'Unavailable', copyDiagnostics: 'Copy Diagnostics', copyLanUrl: 'Copy LAN URL', networkHints: 'Open LanShare on both devices on the same Wi-Fi. On Windows, use a Private network and allow TCP 8787 through Windows Firewall. Check router client isolation.', soundEffects: 'Sound effects', soundHint: 'Soft chimes for incoming offers and completed transfers.',
+    stagedItems: 'items staged', removeItem: 'Remove', addMore: 'Add More', clearStaged: 'Clear', diagnostics: 'Connection Diagnostics', localIPs: 'Local LAN IPs', available: 'Available', unavailable: 'Unavailable', copyDiagnostics: 'Copy Diagnostics', copyLanUrl: 'Copy LAN URL', networkHints: 'Open LanShare on both devices on the same Wi-Fi. On Windows, use a Private network and allow TCP 8787 through Windows Firewall. Check router client isolation.', soundEffects: 'Completion Sound', soundHint: 'A soft chime when a transfer completes; gentle haptic feedback on Android.',
 
     sendText: 'Send Text', textDrop: 'Text / link', textHint: 'Paste a text snippet or a link. Sent directly over the encrypted connection.', textLimit: 'Enter text up to 64 KiB (65,536 UTF-8 bytes).', copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select and copy the text.', openLink: 'Open link', textSession: 'Text is saved locally in the last 50 history items. Clear history to remove it.',
     autoAcceptTrusted: 'Auto-accept from trusted devices', autoAcceptHint: 'Saved device IDs on local LAN only; never in Cloud mode. Unknown devices always need approval. Browser files use browser-managed storage.',
@@ -45,7 +45,7 @@ export const words = {
     unsupported: 'This browser cannot stream safely to disk. Use File System Access or OPFS support over HTTPS.',
     connectionFailed: 'Could not connect directly. Check the same Wi-Fi, firewall, and router AP/client isolation, then try again.',
     failed: 'Transfer failed', cancelled: 'Transfer cancelled', declined: 'Transfer declined', interrupted: 'Connection interrupted',
-    theme: 'Toggle color theme', language: 'العربية', browse: 'Browse files', dropTitle: 'Drop it like it’s nearby.', dropHint: 'Files and nested folders are welcome',
+    theme: 'Toggle color theme', language: 'العربية', browse: 'Browse files', dropTitle: 'Drop files or folders to send', dropHint: 'Files and nested folders are welcome',
     consentHint: 'Choose where to save after accepting. Nothing is sent before your permission.', busy: 'Finish or cancel the current transfer first.',
     storage: 'Preparing destination…', countLimit: 'Select up to 4,096 files and folders.', error: 'Something needs your attention', unknown: 'Nearby device',
     hint: 'Keep this page open on both devices during transfer.',
@@ -68,7 +68,7 @@ export const words = {
   },
   ar: {
     preferLocalTcp: 'تفضيل النقل المحلي المباشر (أكثر استقرارًا)', preferLocalTcpHint: 'معطّل افتراضياً. استخدم TCP المحلي إذا دعمه خادم الشبكة. يُطبّق على الاتصال التالي.', activeTransport: 'وسيلة النقل النشطة', lanTcpCapability: 'دعم الخادم للنقل المحلي TCP', lastTransportError: 'آخر خطأ في النقل', webRtcUnavailable: 'غير متاح — قد يعمل TCP المحلي على الشبكة المحلية',
-    stagedItems: 'عناصر جاهزة', removeItem: 'إزالة', addMore: 'إضافة المزيد', clearStaged: 'مسح', diagnostics: 'فحص الاتصال', localIPs: 'عناوين الشبكة المحلية', available: 'متاح', unavailable: 'غير متاح', copyDiagnostics: 'نسخ التشخيص', copyLanUrl: 'نسخ عنوان الشبكة', networkHints: 'افتح LanShare على الجهازين على شبكة Wi-Fi نفسها. في Windows اختر شبكة خاصة واسمح بمنفذ TCP 8787 في جدار الحماية. تحقق من تعطيل عزل الأجهزة في الموجّه.', soundEffects: 'المؤثرات الصوتية', soundHint: 'نغمات خفيفة عند وصول طلب واكتمال النقل.',
+    stagedItems: 'عناصر جاهزة', removeItem: 'إزالة', addMore: 'إضافة المزيد', clearStaged: 'مسح', diagnostics: 'فحص الاتصال', localIPs: 'عناوين الشبكة المحلية', available: 'متاح', unavailable: 'غير متاح', copyDiagnostics: 'نسخ التشخيص', copyLanUrl: 'نسخ عنوان الشبكة', networkHints: 'افتح LanShare على الجهازين على شبكة Wi-Fi نفسها. في Windows اختر شبكة خاصة واسمح بمنفذ TCP 8787 في جدار الحماية. تحقق من تعطيل عزل الأجهزة في الموجّه.', soundEffects: 'صوت عند الاكتمال', soundHint: 'نغمة خفيفة عند اكتمال النقل واهتزاز لطيف على أندرويد.',
 
     sendText: 'إرسال نص', textDrop: 'نص / رابط', textHint: 'الصق نصاً أو رابطاً. يُرسل مباشرة عبر الاتصال المشفّر.', textLimit: 'أدخل نصاً حتى ٦٤ كيلوبايت (٦٥٥٣٦ بايت UTF-8).', copy: 'نسخ', copied: 'تم النسخ', copyFailed: 'تعذّر النسخ. حدّد النص وانسخه يدوياً.', openLink: 'فتح الرابط', textSession: 'يُحفظ النص محليًا ضمن آخر ٥٠ عنصرًا. امسح السجل لإزالته.',
     autoAcceptTrusted: 'القبول التلقائي من الأجهزة الموثوقة', autoAcceptHint: 'لمعرّفات الأجهزة المحفوظة على الشبكة المحلية فقط، وليس في الوضع السحابي أبدًا. الأجهزة غير المعروفة تتطلب الموافقة دائمًا.',
@@ -88,7 +88,7 @@ export const words = {
     unsupported: 'لا يدعم المتصفح الحفظ الآمن المتدفق. استخدم متصفحاً يدعم File System Access أو OPFS عبر HTTPS.',
     connectionFailed: 'تعذّر الاتصال المباشر. تأكد من شبكة Wi-Fi والجدار الناري وتعطيل عزل الأجهزة في الموجّه ثم أعد المحاولة.',
     failed: 'فشل النقل', cancelled: 'أُلغي النقل', declined: 'رُفض النقل', interrupted: 'انقطع الاتصال',
-    theme: 'تبديل المظهر', language: 'English', browse: 'اختيار ملفات', dropTitle: 'أفلتها، فهي قريبة.', dropHint: 'الملفات والمجلدات المتداخلة مرحب بها',
+    theme: 'تبديل المظهر', language: 'English', browse: 'اختيار ملفات', dropTitle: 'أفلت الملفات أو المجلدات للإرسال', dropHint: 'الملفات والمجلدات المتداخلة مرحب بها',
     consentHint: 'اختر مكان الحفظ بعد القبول. لن يبدأ الإرسال دون موافقتك.', busy: 'أكمل النقل الحالي أو ألغِه أولاً.',
     storage: 'جارٍ تجهيز مكان الحفظ…', countLimit: 'اختر حتى ٤٠٩٦ ملف ومجلد.', error: 'أمر يحتاج انتباهك', unknown: 'جهاز قريب',
     hint: 'أبقِ الصفحة مفتوحة على الجهازين أثناء النقل.',

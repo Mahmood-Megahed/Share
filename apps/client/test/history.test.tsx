@@ -45,7 +45,7 @@ describe('searchable history and forwarding', () => {
   });
   it('pre-fills text exactly and waits for a peer tap before sending', async () => {
     const runtime = model([text]); render(<App runtime={runtime} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Forward' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Load in Composer' }));
     const input = await screen.findByRole('textbox');
     expect((input as HTMLTextAreaElement).value).toBe(text.text);
     expect(runtime.sendText).not.toHaveBeenCalled();
