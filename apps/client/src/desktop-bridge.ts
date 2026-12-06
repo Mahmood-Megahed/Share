@@ -1,4 +1,4 @@
-export interface DesktopSettings { downloadsFolder: string; hotkeyEnabled: boolean; hotkeyRegistered: boolean; sendToAvailable?: boolean; sendToEnabled?: boolean; }
+export interface DesktopSettings { downloadsFolder: string; duplicatePolicy?: 'auto-rename' | 'skip-identical'; hotkeyEnabled: boolean; hotkeyRegistered: boolean; sendToAvailable?: boolean; sendToEnabled?: boolean; }
 export interface DesktopLaunchFile { id: string; name: string; size: string; mime: string; }
 export interface DesktopSourceMetadata { sessionId: string; peerId: string; receiverId: string; fileIndex: number; path: string; size: string; }
 export interface DesktopDiagnostics {
@@ -15,6 +15,10 @@ export interface DesktopBridge {
   pickDownloadsFolder(): Promise<DesktopSettings>;
   setHotkeyEnabled(enabled: boolean): Promise<DesktopSettings>;
   setSendToEnabled(enabled: boolean): Promise<DesktopSettings>;
+  setDuplicatePolicy(policy: 'auto-rename' | 'skip-identical'): Promise<DesktopSettings>;
+  openSavedFile(path: string): Promise<void>;
+  onNetworkRefresh(callback: () => void): () => void;
+  onClipboard(callback: (value: { text?: string; png?: string }) => void): () => void;
   openLink(url: string): Promise<void>;
   copyText(text: string): Promise<void>;
   getFreeSpaceBytes(): Promise<{ bytes: string }>;
@@ -27,7 +31,7 @@ export interface DesktopBridge {
   setTransferActive(active: boolean): Promise<void>;
   notifyIncoming(body: string): Promise<void>;
   registerSource(file: File, metadata: DesktopSourceMetadata): Promise<{ sha256: string; sourceUrl: string }>;
-  download(input: { operationId: string; url: string; path: string; size: string; sha256: string }): Promise<{ savedPath: string }>;
+  download(input: { operationId: string; url: string; path: string; size: string; sha256: string }): Promise<{ savedPath: string; skipped?: boolean }>;
   setHttpPaused(operationId: string, paused: boolean): Promise<void>;
   setTransferPaused(paused: boolean): Promise<void>;
   cancel(operationId: string): Promise<void>;

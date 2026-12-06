@@ -12,6 +12,8 @@ import type { ClientModel, ClientSnapshot } from '../src/runtime';
 
 function bridge(): DesktopBridge {
   return {
+    openSavedFile: vi.fn(async () => {}), onNetworkRefresh: vi.fn(() => vi.fn()), onClipboard: vi.fn(() => vi.fn()),
+    setDuplicatePolicy: vi.fn(async (duplicatePolicy) => ({ downloadsFolder: 'Downloads', hotkeyEnabled: true, hotkeyRegistered: true, duplicatePolicy })),
     setHttpPaused: vi.fn(async () => {}), setTransferPaused: vi.fn(async () => {}),
     setSendToEnabled: vi.fn(async (enabled: boolean) => ({ downloadsFolder: 'Downloads', hotkeyEnabled: true, hotkeyRegistered: true, sendToAvailable: true, sendToEnabled: enabled })),
     openLink: vi.fn(async () => {}), copyText: vi.fn(async () => {}),
@@ -150,4 +152,16 @@ it('shows the Windows SendTo toggle and forwards a one-click opt-in', async () =
   expect((toggle as HTMLInputElement).checked).toBe(false); fireEvent.click(toggle);
   await waitFor(() => expect(desktop.setSendToEnabled).toHaveBeenCalledExactlyOnceWith(true));
   await waitFor(() => expect((toggle as HTMLInputElement).checked).toBe(true));
+});
+
+
+it('opens a saved file with one click and persists the explicit duplicate policy', async () => {
+  const desktop = bridge(); window.lanternDesktop = desktop;
+  render(<><DesktopSettings /><DesktopSavedFile path={'D:/Received/photo.png'} /></>);
+  fireEvent.click(screen.getByRole('button', { name: 'Open / فتح' })); expect(desktop.openSavedFile).toHaveBeenCalledExactlyOnceWith('D:/Received/photo.png');
+  const policy = await screen.findByRole('combobox', { name: 'Duplicate files / الملفات المكررة' });
+  await waitFor(() => expect((policy as HTMLSelectElement).disabled).toBe(false));
+  expect((policy as HTMLSelectElement).value).toBe('auto-rename'); fireEvent.change(policy, { target: { value: 'skip-identical' } });
+  await waitFor(() => expect(desktop.setDuplicatePolicy).toHaveBeenCalledExactlyOnceWith('skip-identical'));
+  await waitFor(() => expect((policy as HTMLSelectElement).value).toBe('skip-identical'));
 });

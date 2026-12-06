@@ -7,7 +7,7 @@ export function deferSourceCleanup(source: SourceTree['sources'][number], cleanu
   const resource = resources.get(source);
   if (resource && resource.refs > 0) resource.cleanup.add(cleanup); else cleanup();
 }
-function lease(tree: SourceTree): SourceTree {
+export function leaseSourceTree(tree: SourceTree): SourceTree {
   for (const source of new Set(tree.sources)) {
     const resource = resources.get(source) ?? { refs: 0, cleanup: new Set<() => void>() };
     resource.refs++; resources.set(source, resource);
@@ -33,7 +33,7 @@ export class TransferQueue {
   enqueue(tree: SourceTree, peers: readonly Device[]): void {
     const unique = [...new Map(peers.map((peer) => [peer.id, peer])).values()];
     if (!unique.length) { void tree.close(); return; }
-    this.jobs.push(...unique.map((peer) => ({ id: String(++this.sequence), peer, name: tree.manifest.entries[0]?.path ?? '', tree: lease(tree) })));
+    this.jobs.push(...unique.map((peer) => ({ id: String(++this.sequence), peer, name: tree.manifest.entries[0]?.path ?? '', tree: leaseSourceTree(tree) })));
     this.publish(); this.kick();
   }
   remove(id: string): void { const removed = this.jobs.filter((job) => job.id === id); this.jobs = this.jobs.filter((job) => job.id !== id); for (const job of removed) void job.tree.close(); this.publish(); }

@@ -1,3 +1,4 @@
+import type { DuplicatePolicy } from '../../signaling/src/disk-storage.js';
 import { connect } from 'node:net';
 import { rankedLanIpv4 } from '../../signaling/src/lan-addresses.js';
 import type { DesktopDiagnostics } from '../../client/src/desktop-bridge.js';
@@ -15,7 +16,7 @@ async function reachable(host: string, port: number): Promise<boolean> {
   });
 }
 export async function getDesktopDiagnostics(addresses = rankedLanIpv4(), port = 8787): Promise<DesktopDiagnostics> {
-  return { version: '1.5.1', port, remoteReachability: 'not-tested', addresses: await Promise.all(addresses.map(async (address) => ({ address, url: `http://${address}:${port}`, reachable: await reachable(address, port) }))) };
+  return { version: '1.6.0', port, remoteReachability: 'not-tested', addresses: await Promise.all(addresses.map(async (address) => ({ address, url: `http://${address}:${port}`, reachable: await reachable(address, port) }))) };
 }
 export async function startWithRecovery<T>(start: () => Promise<T>, recover: (port: number) => Promise<'retry' | 'exit'>, log: (value: Record<string, unknown>) => void = (value) => { process.stderr.write(`${JSON.stringify(value)}\n`); }, port = 8787): Promise<T | undefined> {
   for (;;) {
@@ -28,7 +29,7 @@ export async function startWithRecovery<T>(start: () => Promise<T>, recover: (po
     }
   }
 }
-export async function startDesktopServer(options: { port?: number; disableMdns?: boolean; downloadsDirectory?: () => string } = {}) {
+export async function startDesktopServer(options: { port?: number; disableMdns?: boolean; downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy } = {}) {
   const port = options.port ?? 8787;
   if (port && await reachable('127.0.0.1', port)) {
     const error: NodeJS.ErrnoException = new Error(`Port ${port} is already occupied`); error.code = 'EADDRINUSE'; throw error;

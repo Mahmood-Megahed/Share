@@ -1,14 +1,17 @@
+import { readClipboard } from './clipboard.js';
+import { openSavedFile } from './open-saved-file.js';
+import { watchWake } from './wake.js';
 import { HttpPauseController } from '@lantern/transfer-core';
 import { stableExecutablePath, WindowsSendTo } from './windows-integration.js';
 import { safeHttpLink } from '@lantern/protocol';
 import { LaunchFileQueue, parseFileArguments, SummonHotkey } from './launch.js';
 import type * as DesktopServer from './server.js';
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, shell, Tray, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, shell, Tray, type IpcMainInvokeEvent } from 'electron';
 import { mkdir, open, readFile, realpath, stat, statfs, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { DownloadLayout, isInsideDirectory } from '../../signaling/src/disk-storage.js';
+import { DownloadLayout, isInsideDirectory, identicalDownload, type DuplicatePolicy } from '../../signaling/src/disk-storage.js';
 import { downloadToDisk, validateStreamUrl, type DesktopDownload } from './downloads.js';
 
 const origin = 'http://127.0.0.1:8787';
@@ -21,6 +24,9 @@ let powerId: number | undefined;
 let transferActive = false;
 let transferPaused = false;
 let downloads = '';
+let duplicatePolicy: DuplicatePolicy = 'auto-rename';
+let stopWake: (() => void) | undefined;
+let pendingClipboard: { text?: string; png?: string } | undefined;
 const operations = new Map<string, AbortController>();
 const pauses = new Map<string, HttpPauseController>();
 const sources = new Set<string>();
@@ -39,9 +45,9 @@ async function enqueueLaunchFiles(argv: string[], cwd: string): Promise<void> {
 }
 async function saveSettings(): Promise<void> {
   await mkdir(app.getPath('userData'), { recursive: true });
-  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled }), { mode: 0o600 });
+  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled, duplicatePolicy }), { mode: 0o600 });
 }
-async function currentSettings() { return { downloadsFolder: downloads, ...summon.status, sendToAvailable: process.platform === 'win32', sendToEnabled: await sendTo?.enabled() ?? false }; }
+async function currentSettings() { return { downloadsFolder: downloads, duplicatePolicy, ...summon.status, sendToAvailable: process.platform === 'win32', sendToEnabled: await sendTo?.enabled() ?? false }; }
 function focus(): void { if (!window) return; if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
 function releasePower(): void { if (powerId !== undefined && powerSaveBlocker.isStarted(powerId)) powerSaveBlocker.stop(powerId); powerId = undefined; }
 function trusted(event: IpcMainInvokeEvent): void {
@@ -54,20 +60,29 @@ function string(value: unknown, limit = 4096): string { if (typeof value !== 'st
 function record(input: unknown): Record<string, unknown> { if (!input || typeof input !== 'object') throw new Error('Invalid desktop arguments'); return input as Record<string, unknown>; }
 async function settings(): Promise<void> {
   downloads = join(app.getPath('downloads'), 'LanShare');
-  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; hotkeyEnabled = record(value)['hotkeyEnabled'] !== false; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
+  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; hotkeyEnabled = record(value)['hotkeyEnabled'] !== false; duplicatePolicy = record(value)['duplicatePolicy'] === 'skip-identical' ? 'skip-identical' : 'auto-rename'; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
   await mkdir(downloads, { recursive: true }); downloads = await realpath(downloads);
 }
 function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostics, firewallCommand: string): void {
   handle('desktop:diagnostics', () => getDiagnostics());
-  handle('desktop:copy-firewall', () => { clipboard.writeText(firewallCommand); });
+  handle('desktop:copy-firewall', () => clipboard.writeText(firewallCommand));
   handle('desktop:clean-temp', () => { if (!server) throw new Error('Desktop server unavailable'); return server.cleanTempFiles(); });
   handle('desktop:settings', currentSettings);
+  handle('desktop:duplicate-policy', async (value) => {
+    if (value !== 'auto-rename' && value !== 'skip-identical') throw new Error('Invalid duplicate policy');
+    if (operations.size || transferActive) throw new Error('Wait for active transfers before changing duplicate policy');
+    const previous = duplicatePolicy; duplicatePolicy = value;
+    try { await saveSettings(); } catch (error) { duplicatePolicy = previous; throw error; }
+    return currentSettings();
+  });
+  handle('desktop:open-saved-file', (input) => openSavedFile(downloads, string(input), shell));
+  handle('desktop:take-clipboard', () => { const value = pendingClipboard; pendingClipboard = undefined; return value; });
   handle('desktop:send-to', async (enabled) => {
     if (typeof enabled !== 'boolean' || !sendTo) throw new Error('Invalid SendTo setting');
     await sendTo.setEnabled(enabled); return currentSettings();
   });
   handle('desktop:open-link', async (input) => { const url = safeHttpLink(string(input)); if (!url) throw new Error('Only HTTP(S) links are allowed'); await shell.openExternal(url); });
-  handle('desktop:copy-text', (input) => { clipboard.writeText(string(input, 65536)); });
+  handle('desktop:copy-text', (input) => clipboard.writeText(string(input, 65536)));
   handle('desktop:free-space', async () => { const info = await statfs(downloads, { bigint: true }); return { bytes: (info.bavail * info.bsize).toString() }; });
   handle('desktop:hotkey', async (enabled) => {
     if (typeof enabled !== 'boolean') throw new Error('Invalid hotkey setting');
@@ -158,13 +173,17 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     if (operations.size >= 4 || operations.has(request.operationId)) throw new Error('Download operation unavailable');
     const url = validateStreamUrl(request.url);
     const local = url.hostname === '127.0.0.1' && url.port === '8787' ? server?.streams.savedFile(url.pathname.split('/').at(-1) ?? '', Number(url.searchParams.get('fileIndex')), request.sha256) : undefined;
-    if (local && isInsideDirectory(downloads, local)) return { savedPath: local };
+    if (local && isInsideDirectory(downloads, local)) return { savedPath: local, skipped: server?.streams.wasSkipped(url.pathname.split('/').at(-1) ?? '', Number(url.searchParams.get('fileIndex'))) };
+    if (duplicatePolicy === 'skip-identical') {
+      const existing = await identicalDownload(downloads, request.path, request.size, request.sha256);
+      if (existing) return { savedPath: existing, skipped: true };
+    }
     const key = request.operationId.split(':')[0]!;
-    if (!downloadLayouts.has(key)) { if (downloadLayouts.size >= 64) throw new Error('Too many download sessions'); downloadLayouts.set(key, new DownloadLayout(downloads)); }
+    if (!downloadLayouts.has(key)) { if (downloadLayouts.size >= 64) throw new Error('Too many download sessions'); downloadLayouts.set(key, new DownloadLayout(downloads, duplicatePolicy)); }
     const controller = new AbortController(); operations.set(request.operationId, controller);
     const pause = new HttpPauseController(); pauses.set(request.operationId, pause);
     try {
-      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause);
+      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause, duplicatePolicy);
       return { savedPath };
     } finally { operations.delete(request.operationId); pauses.delete(request.operationId); }
   });
@@ -172,6 +191,10 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
 function menu(): void {
   tray?.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open LanShare', click: focus },
+    { label: 'Send Clipboard / إرسال الحافظة', click: () => {
+      focus();
+      void readClipboard(clipboard).then((payload) => { pendingClipboard = payload; window?.webContents.send('desktop:clipboard-available'); }).catch(() => { dialog.showErrorBox('Send Clipboard / إرسال الحافظة', 'Clipboard unavailable or too large / الحافظة غير متاحة أو كبيرة جداً'); });
+    } },
     { label: 'Open Downloads Folder', click: () => { void shell.openPath(downloads); } },
     { label: 'Start with Windows', type: 'checkbox', checked: app.getLoginItemSettings({ path: stableExe() }).openAtLogin, click: (item) => { app.setLoginItemSettings({ openAtLogin: item.checked, path: stableExe() }); menu(); } },
     { type: 'separator' }, { label: 'Quit', click: () => app.quit() },
@@ -182,7 +205,7 @@ else {
   app.on('second-instance', (_event, argv, cwd) => { void enqueueLaunchFiles(argv, cwd).catch(() => focus()); });
   app.on('window-all-closed', () => {});
   app.on('before-quit', (event) => {
-    if (quitting) return; event.preventDefault(); quitting = true; summon.dispose(); releasePower();
+    if (quitting) return; event.preventDefault(); quitting = true; stopWake?.(); summon.dispose(); releasePower();
     for (const operation of operations.values()) operation.abort();
     void (server?.close() ?? Promise.resolve()).finally(() => { tray?.destroy(); app.quit(); });
   });
@@ -196,12 +219,13 @@ else {
     process.env['LANSHARE_CLIENT_DIR'] = app.isPackaged ? join(process.resourcesPath, 'client') : resolve(here, '../../client/dist');
     const modulePath = './server.mjs';
     const bundled = await import(modulePath) as typeof DesktopServer;
-    server = await bundled.startWithRecovery(() => bundled.startDesktopServer({ downloadsDirectory: () => downloads }), async (port) => {
+    server = await bundled.startWithRecovery(() => bundled.startDesktopServer({ downloadsDirectory: () => downloads, duplicatePolicy: () => duplicatePolicy }), async (port) => {
       const result = await dialog.showMessageBox({ type: 'warning', title: 'LanShare — Port conflict / تعارض المنفذ', message: `Port ${port} is already in use / المنفذ ${port} مستخدم بالفعل`, detail: `Close the older LanShare or Node process using port ${port}, then choose Retry. Use Task Manager to identify your old process; do not stop unfamiliar services.
 أغلق نسخة LanShare أو عملية Node القديمة التي تستخدم المنفذ ${port} ثم اضغط إعادة المحاولة.`, buttons: ['Retry / إعادة المحاولة', 'Exit / خروج'], defaultId: 0, cancelId: 1, noLink: true });
       return result.response === 0 ? 'retry' : 'exit';
     });
     if (!server) { app.quit(); return; }
+    stopWake = watchWake(powerMonitor, () => server?.refreshNetwork(), () => window?.webContents.send('desktop:network-refreshed'));
     installBridge(bundled.getDesktopDiagnostics, bundled.FIREWALL_FIX_COMMAND);
     window = new BrowserWindow({ width: 1120, height: 800, minWidth: 720, minHeight: 560, title: 'LanShare', webPreferences: { preload: join(here, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));

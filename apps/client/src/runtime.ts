@@ -7,7 +7,7 @@ export { shouldAutoAcceptTrusted } from './trusted-devices';
 import { sendLanHttp, receiveLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from './lan-stream';
 import type { ReceivedFile } from './storage';
 import { PeerPresence } from './peer-presence';
-import { TransferQueue, type QueuedTransfer } from './transfer-queue';
+import { leaseSourceTree, TransferQueue, type QueuedTransfer } from './transfer-queue';
 import { readLanSavings, recordCompletedLanTransfer, resetLanSavings } from './history';
 import { ClientResumeJournal } from './resume-journal';
 import { InsufficientStorageError, updateTransferTitle } from './transfer-presentation';
@@ -28,10 +28,10 @@ export const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostSta
 export type ProblemKey = keyof typeof words.en;
 export type HistoryStatus = 'complete' | 'cancelled' | 'declined' | 'interrupted' | 'partial-failure' | 'failed';
 export interface TransferSummary { files?: { path: string; size: string }[]; kind?: 'text'; text?: string; fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
-export interface TransferView extends TransferSummary { startedAt?: number; finishedAt?: number; autoAccepted?: boolean; savedPaths?: string[]; acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; paused?: boolean; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
+export interface TransferView extends TransferSummary { startedAt?: number; finishedAt?: number; retryable?: boolean; autoAccepted?: boolean; savedPaths?: string[]; skippedPaths?: string[]; acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; paused?: boolean; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
 export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt: number; }
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
-export interface TransferHistoryEntry extends TransferSummary { transport?: 'LAN HTTP' | 'P2P' | 'LAN TCP'; averageSpeed?: number; savedPaths?: string[]; id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
+export interface TransferHistoryEntry extends TransferSummary { transport?: 'LAN HTTP' | 'P2P' | 'LAN TCP'; averageSpeed?: number; savedPaths?: string[]; skippedPaths?: string[]; id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
 export interface ClientSnapshot {
   preferLocalTcp?: boolean; lanRelayAvailable?: boolean; lastTransportError?: string | null;
   queue?: readonly QueuedTransfer[];
@@ -45,6 +45,7 @@ export interface ClientSnapshot {
 }
 export interface ClientModel {
   subscribe(listener: () => void): () => void; getSnapshot(): ClientSnapshot; start(): void; stop(): void;
+  retry?(id: string): Promise<void>;
   resetLanBytesSaved?(): void; pause?(): void; resume?(): Promise<void>; discard?(): Promise<void>;
   sendMany?(tree: SourceTree, peers: readonly Device[]): void; sendTextMany?(text: string, peers: readonly Device[]): void; removeQueued?(id: string): void; clearQueue?(): void;
   setAutoCopyTrustedText?(value: boolean): void;
@@ -106,6 +107,7 @@ export function historyEntryFromTransfer(transfer: TransferView, timestamp = Dat
   return {
     transport: transfer.transportKind === 'lan-http' ? 'LAN HTTP' : transfer.transportKind === 'lan-tcp' ? 'LAN TCP' : 'P2P',
     averageSpeed: elapsed > 0 && Number.isFinite(bytes / elapsed) ? bytes / elapsed : 0,
+    skippedPaths: transfer.httpDownloads?.filter((file) => file.skipped).map((file) => file.name) ?? transfer.skippedPaths ?? [],
     files: transfer.files ?? [], savedPaths: transfer.savedPaths ?? transfer.httpDownloads?.flatMap((file) => file.savedPath ? [file.savedPath] : []) ?? (transfer.publishedUri ? [transfer.publishedUri] : []),
     id: transfer.id, direction: transfer.direction, peerName: transfer.peer.name, primaryName: transfer.primaryName,
     fileCount: transfer.fileCount, folderCount: transfer.folderCount, totalBytes: transfer.totalBytes, status,
@@ -148,6 +150,7 @@ export class ClientRuntime implements ClientModel {
   private generation = 0;
   private readonly deviceId = stableDeviceId();
   private sourceTree: SourceTree | undefined;
+  private readonly retryPayloads = new Map<string, { tree: SourceTree; peer: Device }>();
   private readonly textSources = new WeakMap<Manifest, string>();
   private resumeDeadline = 0;
   private resumeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -319,6 +322,8 @@ export class ClientRuntime implements ClientModel {
     } catch { this.patch({ status: 'stopped', connectionRoute: null, problem: 'connectionFailed' }); }
   }
   stop(): void {
+    for (const payload of this.retryPayloads.values()) void payload.tree.close();
+    this.retryPayloads.clear();
     this.queue.clear(); this.presence.clear(); this.localTcpPeers.clear();
     clearInterval(this.expiryTimer); clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer);
     this.resumeDeadline = 0; this.resuming = false;
@@ -704,6 +709,14 @@ export class ClientRuntime implements ClientModel {
   sendTextMany(text: string, peers: readonly Device[]): void { try { const tree = createTextTree(text); this.textSources.set(tree.manifest, text); this.sendMany(tree, peers); } catch { this.patch({ problem: 'textLimit' }); } }
   removeQueued(id: string): void { this.queue.remove(id); }
   clearQueue(): void { this.queue.clear(); }
+  async retry(id: string): Promise<void> {
+    const payload = this.retryPayloads.get(id);
+    if (!payload || this.busy() || this.snapshot.status !== 'online') return;
+    const peer = this.snapshot.devices.find((device) => device.id === payload.peer.id);
+    if (!peer) { this.patch({ problem: 'connectionFailed' }); return; }
+    this.queue.enqueue(payload.tree, [peer]);
+    this.retryPayloads.delete(id); await payload.tree.close();
+  }
   async send(tree: SourceTree, device: Device): Promise<void> { this.sendMany(tree, [device]); }
   private async runSend(tree: SourceTree, device: Device): Promise<void> {
     if (this.busy() || this.snapshot.active?.resumable || this.snapshot.status !== 'online') { await tree.close(); this.patch({ problem: 'busy' }); return; }
@@ -742,6 +755,15 @@ export class ClientRuntime implements ClientModel {
     finally {
       if (this.snapshot.active?.resumable) {
         await new Promise<void>((resolve) => { const unsubscribe = this.subscribe(() => { if (!this.snapshot.active?.resumable) { unsubscribe(); resolve(); } }); });
+      }
+      if (this.snapshot.active?.id === id && ['failed', 'interrupted', 'partial-failure'].includes(this.snapshot.active.state)) {
+        this.retryPayloads.set(id, { tree: leaseSourceTree(tree), peer: device });
+        while (this.retryPayloads.size > 8) {
+          const oldest = this.retryPayloads.keys().next().value;
+          if (!oldest) break;
+          const payload = this.retryPayloads.get(oldest); this.retryPayloads.delete(oldest); await payload?.tree.close();
+        }
+        this.active({ retryable: true });
       }
       await tree.close();
       // A cancelled send may settle after a new receive has taken ownership.

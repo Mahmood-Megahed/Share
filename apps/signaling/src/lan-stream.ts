@@ -7,14 +7,14 @@ import { isIPv4, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DownloadLayout, createDownloadPart, createStagingDirectory, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName } from './disk-storage.js';
+import { DownloadLayout, createDownloadPart, createStagingDirectory, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName, identicalDownload, type DuplicatePolicy } from './disk-storage.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import type { Config } from './config.js';
 
 const STREAM_TTL_MS = 20 * 60 * 1000;
 const MAX_FILE_BYTES = 1n << 40n;
 export interface LanStreamFile { fileIndex: number; path: string; size: string; mime: string; }
-interface FileState extends LanStreamFile { pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; savePath?: string; }
+interface FileState extends LanStreamFile { pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; skipped?: boolean; savePath?: string; }
 interface StreamSession { paused?: boolean; layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
 export interface StreamEvent { sessionId: string; transferId: string; senderId: string; receiverId: string; fileIndex: number; bytes?: string; sha256?: string; }
 const privateIpv4 = (value: string): boolean => {
@@ -35,7 +35,7 @@ export class LanStreamManager {
   private readonly cleanup = new Set<Promise<unknown>>();
   private readonly timer: ReturnType<typeof setInterval>;
   private stopped = false;
-  constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string) {
+  constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string, private readonly duplicatePolicy: () => DuplicatePolicy = () => 'auto-rename') {
     this.timer = setInterval(() => { void this.sweep().catch(() => undefined); }, 1000); this.timer.unref();
   }
   async prepare(senderId: string, receiverId: string, sessionId: string, transferId: string, files: readonly LanStreamFile[]): Promise<{ token: string; urls: string[] }> {
@@ -72,6 +72,7 @@ export class LanStreamManager {
     const file = this.sessions.get(token)?.files.get(fileIndex);
     return file?.sha256 === sha256 ? file.savedPath : undefined;
   }
+  wasSkipped(token: string, fileIndex: number): boolean { return this.sessions.get(token)?.files.get(fileIndex)?.skipped === true; }
   respond(sessionId: string, receiverId: string, transferId: string, indices: readonly number[] | undefined): number[] {
     const session = [...this.sessions.values()].find((entry) => entry.sessionId === sessionId && entry.receiverId === receiverId && entry.transferId === transferId);
     if (!session || session.accepted) throw new Error('No pending stream');
@@ -141,7 +142,7 @@ export class LanStreamManager {
     try {
       if (!file.saveDirectory && this.downloadsDirectory && offset === 0n) {
         file.saveDirectory = this.downloadsDirectory();
-        session.layout ??= new DownloadLayout(file.saveDirectory);
+        session.layout ??= new DownloadLayout(file.saveDirectory, this.duplicatePolicy());
         file.savePath = await session.layout.path(file.path);
         file.pathOnDisk = await createDownloadPart(file.saveDirectory, file.path);
       }
@@ -165,7 +166,8 @@ export class LanStreamManager {
       const sha256 = hash.digest('hex');
       const expected = request.headers['x-lanshare-sha256'];
       if (expected !== undefined && expected !== sha256) { await rm(file.pathOnDisk, { force: true }); throw new Error('Upload SHA-256 mismatch'); }
-      if (file.saveDirectory) { file.savedPath = await publishDownload(file.pathOnDisk, file.saveDirectory, file.savePath ?? file.path); file.pathOnDisk = file.savedPath; }
+      if (file.saveDirectory && this.duplicatePolicy() === 'skip-identical') file.skipped = Boolean(await identicalDownload(file.saveDirectory, file.savePath ?? file.path, file.size, sha256));
+      if (file.saveDirectory) { file.savedPath = await publishDownload(file.pathOnDisk, file.saveDirectory, file.savePath ?? file.path, this.duplicatePolicy(), { size: file.size, sha256 }); file.pathOnDisk = file.savedPath; }
       file.sha256 = sha256; session.expiresAt = Date.now() + STREAM_TTL_MS;
       this.json(response, 201, { size: file.size, sha256 });
       this.notify({ ...session, fileIndex: file.fileIndex, sha256 });
@@ -179,7 +181,8 @@ export class LanStreamManager {
     const filename = safeDownloadName(file.path);
     const fallback = filename.replace(/[^\x20-\x7e]/gu, '_');
     const encoded = encodeURIComponent(filename).replace(/['()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
-    const range = request.headers.range;
+    // Empty files have no byte range; accept a conventional zero-offset request.
+    const range = file.size === '0' && request.headers.range === 'bytes=0-' ? undefined : request.headers.range;
     const match = range?.match(/^bytes=(0|[1-9][0-9]*)-$/u);
     const offset = match ? Number(match[1]) : 0;
     if (range && (!match || !Number.isSafeInteger(offset) || offset >= Number(file.size))) { response.writeHead(416, { 'Content-Range': `bytes */${file.size}` }); response.end(); return; }

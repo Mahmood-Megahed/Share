@@ -29,6 +29,7 @@ export interface AndroidStoragePlugin {
   writeChunk(options: { handle: string; offset: string; data: string }): Promise<void>;
   commitDestination(options: { handle: string; size: string; sha256: string }): Promise<{ path: string; uri?: string; size: string; sha256: string }>;
   abortDestination(options: { handle: string }): Promise<void>;
+  openSavedFile?(options: { uriOrPath: string; mimeType: string }): Promise<{ opened?: boolean }>;
   openFile(options: { uri: string; mime: string }): Promise<void>;
   showInDownloads(options: { uri: string }): Promise<void>;
 }

@@ -101,7 +101,7 @@ function IncomingConsent({ incoming, runtime, t, now }: { incoming: IncomingView
     <div className='consent-actions'><button autoFocus className='secondary-button' onClick={() => runtime.decline()}>{t.decline}</button><button className='primary-button' disabled={accepting || checkingSpace || !!spaceWarning || selectedFiles.length === 0 || now >= incoming.expiresAt} onClick={() => { setAccepting(true); void runtime.accept(selectedFiles.map((file) => file.fileIndex)).finally(() => setAccepting(false)); }}>{accepting ? t.storage : <>{`${t.accept} ${selectedFiles.length} ${t.of} ${files.length} ${t.files} (`}<bdi dir='ltr' className='bidi-isolate'>{formatBytes(selectedBytes)}</bdi>)</>}</button></div>
   </Sheet>;
 }
-function Transfer({ transfer, t, language, cancel, pause, resume, discard }: { transfer: TransferView; t: Text; language: Language; cancel: () => void; pause?: (() => void) | undefined; resume?: (() => void) | undefined; discard?: (() => void) | undefined }) {
+function Transfer({ transfer, t, language, cancel, pause, resume, discard, retry }: { transfer: TransferView; t: Text; language: Language; cancel: () => void; pause?: (() => void) | undefined; resume?: (() => void) | undefined; discard?: (() => void) | undefined; retry?: (() => void) | undefined }) {
   const p = transfer.progress;
   const done = transfer.state === 'complete';
   const failed = ['failed', 'interrupted', 'partial-failure', 'cancelled', 'declined'].includes(transfer.state);
@@ -118,8 +118,9 @@ function Transfer({ transfer, t, language, cancel, pause, resume, discard }: { t
     {transfer.detail && <p role='alert'>{transfer.detail}</p>}
     {transfer.transportKind === 'lan-http' && (transfer.paused || transfer.state === 'transferring') && <button className='secondary-button' onClick={transfer.paused ? resume : pause}>{transfer.paused ? (language === 'ar' ? 'استكمال' : 'Resume') : (language === 'ar' ? 'إيقاف مؤقت' : 'Pause')}</button>}
     {transfer.resumable && <div><p role='status'>{transfer.reconnecting ? (language === 'ar' ? `توقف عند ${completed}% — جاري محاولة الاستكمال...` : `Interrupted at ${completed}% — Reconnecting to resume...`) : ''}</p><button className='primary-button' onClick={resume} disabled={transfer.reconnecting}>{language === 'ar' ? `استكمال من ${completed}%` : `Resume from ${completed}%`}</button><button className='secondary-button' onClick={discard}>{language === 'ar' ? 'إلغاء وحذف' : 'Discard'}</button></div>}
+    {failed && transfer.direction === 'send' && transfer.retryable && !transfer.resumable && <button className='primary-button' onClick={retry}>{language === 'ar' ? 'إعادة المحاولة' : 'Retry'}</button>}
     {done && <div className='verified'><ShieldCheck size={17} />{t.verified}</div>}
-    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <><p className='muted text-sm'>{transfer.httpDownloads?.some((file) => !file.savedPath) ? (language === 'ar' ? 'الملفات جاهزة للتنزيل المباشر لمدة 20 دقيقة' : 'Files ready for direct download for 20 minutes') : transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.httpDownloads && <ul className='received-files'>{transfer.httpDownloads.map((file) => <li className='received-file' key={file.fileIndex}><span className='received-file-name bidi-isolate' dir='ltr'>{file.name}</span>{file.savedPath ? <DesktopSavedFile path={file.savedPath} /> : <a className='primary-button' href={file.url} download={file.name.split('/').at(-1)}>{t.downloadFile}</a>}</li>)}</ul>}{transfer.receivedFiles && <ul className='received-files'>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.receivedFiles?.length === 1} t={t} />)}</ul>}{transfer.downloadUrl && transfer.fileCount > 1 && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}</>}
+    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <>{transfer.fileCount === 1 && transfer.publishedUri && !transfer.httpDownloads && <DesktopSavedFile path={transfer.publishedUri} mimeType={transfer.mimeType} />}<p className='muted text-sm'>{transfer.httpDownloads?.some((file) => !file.savedPath) ? (language === 'ar' ? 'الملفات جاهزة للتنزيل المباشر لمدة 20 دقيقة' : 'Files ready for direct download for 20 minutes') : transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.httpDownloads && <ul className='received-files'>{transfer.httpDownloads.map((file) => <li className='received-file' key={file.fileIndex}><span className='received-file-name bidi-isolate' dir='ltr'>{file.name}</span>{file.skipped && <span role='status'>{language === 'ar' ? 'مطابق · تم التحقق والتخطي' : 'Identical · verified and skipped'}</span>}{file.savedPath ? <DesktopSavedFile path={file.savedPath} mimeType={file.mime} /> : <a className='primary-button' href={file.url} download={file.name.split('/').at(-1)}>{t.downloadFile}</a>}</li>)}</ul>}{transfer.receivedFiles && <ul className='received-files'>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.receivedFiles?.length === 1} t={t} />)}</ul>}{transfer.downloadUrl && transfer.fileCount > 1 && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}</>}
   </motion.section>;
 }
 function QrDisplay({ payload, label }: { payload: string; label: string }) {
@@ -310,12 +311,13 @@ function HistorySection({ history, runtime, t, language, adapter, android, busy,
       <p className='history-meta'><bdi>{entry.direction === 'send' ? t.sent : t.received}</bdi> · <bdi>{entry.peerName}</bdi> · {entry.fileCount} {t.transferCount} · {entry.folderCount} {t.folderCount} · <bdi dir='ltr' className='bidi-isolate'>{formatBytes(BigInt(entry.totalBytes))}</bdi></p>
       <p className='history-meta'><bdi dir='ltr' className='bidi-isolate'>{entry.transport ?? '—'}</bdi> · <bdi dir='ltr' className='bidi-isolate'>{formatSpeed(entry.averageSpeed ?? Number.NaN, language)}</bdi></p>
       {!!entry.files?.length && <ul className='file-preview'>{entry.files.map((file, index) => <li key={`${index}:${file.path}`}><bdi dir='ltr' className='bidi-isolate'>{file.path}</bdi><small dir='ltr' className='bidi-isolate'>{formatBytes(BigInt(file.size))}</small></li>)}</ul>}
-      {entry.savedPaths?.map((path) => <div className='history-actions' key={path}>{path.startsWith('content://') ? <span className='muted bidi-isolate' dir='ltr'>{path}</span> : <DesktopSavedFile path={path} />}</div>)}
+      {entry.savedPaths?.map((path) => <div className='history-actions' key={path}>{!(path === entry.publishedUri && (adapter?.openFile || adapter?.showInFolder)) && <DesktopSavedFile path={path} mimeType={entry.mimeType} />}</div>)}
       {entry.kind === 'text' && entry.direction === 'send' && entry.text !== undefined && <div className='text-drop-card'><p dir='auto'>{entry.text}</p></div>}
       {entry.kind === 'text' && entry.direction === 'receive' && entry.status === 'complete' && entry.text !== undefined && <TextCard text={entry.text} t={t} />}
       {canForwardHistory(entry, android) && <div className='history-actions'><button className='quiet-button' disabled={busy || forwarding} onClick={() => { setForwardError(false); setForwarding(true); void onForward(entry).catch(() => setForwardError(true)).finally(() => setForwarding(false)); }}>{language === 'ar' ? 'إعادة إرسال' : 'Forward'}</button></div>}
+      {!!entry.skippedPaths?.length && <p role='status'>{language === 'ar' ? 'تم التحقق وتخطي الملفات المطابقة' : 'Identical files verified and skipped'}: {entry.skippedPaths.length}</p>}
       {entry.verified && <span className='verified history-verified'><ShieldCheck size={15} />{t.verifiedBadge}</span>}
-      {entry.publishedUri && (adapter?.openFile || adapter?.showInFolder) && <div className='history-actions'>{adapter.openFile && <button className='quiet-button' onClick={() => void adapter.openFile?.(entry)}>{t.openFile}</button>}{adapter.showInFolder && <button className='quiet-button' onClick={() => void adapter.showInFolder?.(entry)}>{t.showInFolder}</button>}</div>}
+      {entry.publishedUri && (adapter?.openFile || adapter?.showInFolder) && <div className='history-actions'>{adapter.openFile && <button className='quiet-button' onClick={() => { void Promise.resolve().then(() => adapter.openFile?.(entry)).catch(() => setForwardError(true)); }}>{t.openFile}</button>}{adapter.showInFolder && <button className='quiet-button' onClick={() => { void Promise.resolve().then(() => adapter.showInFolder?.(entry)).catch(() => setForwardError(true)); }}>{t.showInFolder}</button>}</div>}
     </article>)}</div>}
   </section>;
 }
@@ -348,6 +350,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   const [textDraft, setTextDraft] = useState('');
   const [phoneJoin, setPhoneJoin] = useState(false);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
+  const [networkRevision, setNetworkRevision] = useState(0);
   const files = useRef<HTMLInputElement>(null);
   const folders = useRef<HTMLInputElement>(null);
   const backHandler = useRef<() => void>(() => {});
@@ -374,6 +377,14 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     };
   }, [runtime]);
   useEffect(() => busy && !nativeAndroid ? keepScreenAwake() : undefined, [busy, nativeAndroid]);
+  useEffect(() => desktopBridge()?.onClipboard?.((value) => {
+    if (value.text) { setTextDraft(value.text); setTextComposer(true); setTextError(false); }
+    else if (value.png) {
+      const bytes = Uint8Array.from(atob(value.png), (character) => character.charCodeAt(0));
+      const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
+      try { stage(selectFiles([new File([bytes], `clipboard-${stamp}.png`, { type: 'image/png' })])); setTextComposer(false); } catch { setLocalError(true); }
+    }
+  }), []);
   useEffect(() => watchDesktopLaunchFiles((tree) => { stage(tree); setTextComposer(false); setLocalError(false); }, () => setLocalError(true)), []);
   useEffect(() => {
     if (nativeAndroid) return;
@@ -406,7 +417,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       if (!controller.signal.aborted) setLanUrls([...new Set(urls)]);
     }).catch(() => undefined).finally(() => clearTimeout(timer));
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [state.status, state.serverUrl, state.connectionRoute]);
+  }, [state.status, state.serverUrl, state.connectionRoute, networkRevision]);
   useEffect(() => {
     let disposed = false;
     const recover = () => {
@@ -417,10 +428,11 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       if (runtime.recoverLan) runtime.recoverLan();
       else if (current.status === 'stopped' || current.status === 'reconnecting') runtime.rescanLan?.();
     };
+    const stopDesktop = desktopBridge()?.onNetworkRefresh?.(() => { setNetworkRevision((value) => value + 1); recover(); });
     window.addEventListener('online', recover);
     const listener = isNativeAndroid() ? LanternNativeUi.addListener('resume', recover) : undefined;
     void listener?.catch(() => undefined);
-    return () => { disposed = true; window.removeEventListener('online', recover); void listener?.then((handle) => handle.remove()).catch(() => undefined); };
+    return () => { disposed = true; stopDesktop?.(); window.removeEventListener('online', recover); void listener?.then((handle) => handle.remove()).catch(() => undefined); };
   }, [runtime]);
   useEffect(() => { document.documentElement.lang = language; document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr'; savePreference('language', language); }, [language]);
   useEffect(() => { document.documentElement.dataset['theme'] = dark ? 'dark' : 'light'; }, [dark]);
@@ -539,7 +551,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
         <input ref={files} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.browse} data-testid='files-input' onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} /><input ref={folders} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.folders} onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} />
       </section>
       {!!state.queue?.length && <section className='transfer-panel' aria-label={language === 'ar' ? 'الطابور' : 'Queue'}><div className='section-heading'><h2>{language === 'ar' ? 'الطابور' : 'Queue'} ({state.queue.length})</h2><button className='quiet-button' onClick={() => runtime.clearQueue?.()}>{language === 'ar' ? 'مسح الطابور' : 'Clear queue'}</button></div><ul>{state.queue.map((job) => <li className='device-card' key={job.id}><span><bdi>{job.peer.name}</bdi> · <bdi dir='ltr' className='bidi-isolate'>{job.name}</bdi></span><button className='icon-button ms-auto' aria-label={`${t.removeItem} ${job.peer.name}`} onClick={() => runtime.removeQueued?.(job.id)}>×</button></li>)}</ul></section>}
-      {state.active && <Transfer transfer={state.active} t={t} language={language} cancel={() => runtime.cancel()} pause={() => runtime.pause?.()} resume={() => { void runtime.resume?.(); }} discard={() => { void runtime.discard?.(); }} />}
+      {state.active && <Transfer transfer={state.active} t={t} language={language} cancel={() => runtime.cancel()} pause={() => runtime.pause?.()} resume={() => { void runtime.resume?.(); }} discard={() => { void runtime.discard?.(); }} retry={() => { if (state.active) void runtime.retry?.(state.active.id); }} />}
       <section className='devices-section'><div className='section-heading'><h2>{t.devices}<span className='count-badge'>{state.devices.length}</span></h2><span className='scanning-indicator'><Wifi size={14} />{t[state.status]}</span></div>
         <AnimatePresence mode='popLayout'>{state.devices.length ? <motion.div className='device-grid' initial={{ opacity: 0 }} animate={{ opacity: 1 }}>{state.devices.map((device) => <motion.div key={device.id} layout initial={{ y: 8, opacity: 0 }} animate={{ y: 0, opacity: 1 }}><DeviceCard device={device} t={t} /></motion.div>)}</motion.div> : <motion.div className='empty-devices' initial={{ opacity: 0 }} animate={{ opacity: 1 }}><span className='empty-icon'><Radio size={24} strokeWidth={1.4} /></span><strong>{t.empty}</strong><p>{t.emptyHint}</p></motion.div>}</AnimatePresence>
         <div className='self-device'><DeviceIcon type={state.profile.type} size={20} /><div><span>{t.thisDevice}</span><strong dir='auto'>{state.profile.name}</strong></div><button className='icon-button ms-auto' aria-label={t.rename} onClick={() => { setDraft(state.profile.name); setRenaming(true); }}><Pencil size={16} /></button></div>

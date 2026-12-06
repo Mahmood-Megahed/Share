@@ -9,7 +9,10 @@ export function createAndroidHistoryAdapter(
   if (platform !== 'android') return undefined;
   return {
     async openFile(entry: TransferHistoryEntry) {
-      if (entry.publishedUri) await plugin.openFile({ uri: entry.publishedUri, mime: entry.mimeType ?? 'application/octet-stream' });
+      if (entry.publishedUri) {
+        if (plugin.openSavedFile) await plugin.openSavedFile({ uriOrPath: entry.publishedUri, mimeType: entry.mimeType ?? 'application/octet-stream' });
+        else await plugin.openFile({ uri: entry.publishedUri, mime: entry.mimeType ?? 'application/octet-stream' });
+      }
     },
     async showInFolder(entry: TransferHistoryEntry) {
       if (entry.publishedUri) await plugin.showInDownloads({ uri: entry.publishedUri });

@@ -3,6 +3,13 @@ import type { DesktopBridge, DesktopLaunchFile } from '../../client/src/desktop-
 
 const launchCallbacks = new Set<(files: DesktopLaunchFile[]) => void>();
 const pendingLaunchFiles: DesktopLaunchFile[] = [];
+type ClipboardPayload = { text?: string; png?: string };
+const clipboardCallbacks = new Set<(value: ClipboardPayload) => void>();
+let pendingClipboard: ClipboardPayload | undefined;
+function deliverClipboard(): void {
+  const callback = clipboardCallbacks.values().next().value;
+  if (callback && pendingClipboard) { const value = pendingClipboard; pendingClipboard = undefined; callback(value); }
+}
 function deliverLaunchFiles(): void {
   const callback = launchCallbacks.values().next().value;
   if (callback && pendingLaunchFiles.length) callback(pendingLaunchFiles.splice(0));
@@ -12,6 +19,18 @@ const bridge: DesktopBridge = {
   copyFirewallFixCommand: () => ipcRenderer.invoke('desktop:copy-firewall'),
   cleanTempFiles: () => ipcRenderer.invoke('desktop:clean-temp'),
   getSettings: () => ipcRenderer.invoke('desktop:settings'),
+  setDuplicatePolicy: (policy) => ipcRenderer.invoke('desktop:duplicate-policy', policy),
+  openSavedFile: (path) => ipcRenderer.invoke('desktop:open-saved-file', path),
+  onNetworkRefresh: (callback) => {
+    const listener = () => callback(); ipcRenderer.on('desktop:network-refreshed', listener);
+    return () => { ipcRenderer.removeListener('desktop:network-refreshed', listener); };
+  },
+  onClipboard: (callback) => {
+    clipboardCallbacks.add(callback);
+    const listener = () => { void ipcRenderer.invoke('desktop:take-clipboard').then((value: ClipboardPayload | undefined) => { if (value) pendingClipboard = value; deliverClipboard(); }).catch(() => undefined); };
+    ipcRenderer.on('desktop:clipboard-available', listener); deliverClipboard(); listener();
+    return () => { clipboardCallbacks.delete(callback); ipcRenderer.removeListener('desktop:clipboard-available', listener); };
+  },
   setHotkeyEnabled: (enabled) => ipcRenderer.invoke('desktop:hotkey', enabled),
   setSendToEnabled: (enabled) => ipcRenderer.invoke('desktop:send-to', enabled),
   openLink: (url) => ipcRenderer.invoke('desktop:open-link', url),

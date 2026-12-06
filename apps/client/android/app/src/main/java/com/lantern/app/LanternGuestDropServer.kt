@@ -105,9 +105,10 @@ class LanternGuestDropServer(
             var progress: LanternHttpProgress? = null
             try {
                 val ranges = request.toString().split("\r\n").drop(1).filter { it.substringBefore(':').equals("Range", ignoreCase = true) }
-                val range = ranges.singleOrNull()?.substringAfter(':')?.trim()
+                val rawRange = ranges.singleOrNull()?.substringAfter(':')?.trim()
+                val range = rawRange?.takeUnless { size == 0L && it == "bytes=0-" }
                 val match = range?.let { Regex("bytes=(0|[1-9][0-9]*)-").matchEntire(it) }
-                val offset = if (ranges.isEmpty()) 0L else match?.groupValues?.get(1)?.toLongOrNull()
+                val offset = if (ranges.isEmpty() || ranges.size == 1 && range == null) 0L else match?.groupValues?.get(1)?.toLongOrNull()
                 if (offset == null || ranges.size > 1 || range != null && offset >= size) {
                     socket.getOutputStream().write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     return

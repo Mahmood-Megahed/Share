@@ -22,10 +22,24 @@ export async function createDownloadPart(directory: string, path: string): Promi
   const part = join(await realpath(directory), `.lanshare-${randomUUID()}.part`);
   await protectDownloadPart(part); return part;
 }
-export async function publishDownload(part: string, directory: string, path: string): Promise<string> {
+export type DuplicatePolicy = 'auto-rename' | 'skip-identical';
+export async function identicalDownload(directory: string, path: string, size: string, sha256: string): Promise<string | undefined> {
+  const root = await realpath(directory);
+  const target = join(root, safeRelativePath(path));
+  try {
+    const info = await lstat(target);
+    if (!info.isFile() || info.isSymbolicLink() || !isInsideDirectory(root, target) || await realpath(target) !== resolve(target) || String(info.size) !== size) return undefined;
+    return await hashDiskFile(target) === sha256 ? target : undefined;
+  } catch (error) { if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return undefined; throw error; }
+}
+export async function publishDownload(part: string, directory: string, path: string, policy: DuplicatePolicy = 'auto-rename', digest?: { size: string; sha256: string }): Promise<string> {
   const name = safeDownloadName(path);
   const root = await realpath(directory);
   if (!isInsideDirectory(root, part) || await realpath(part) !== resolve(part)) throw new Error('Unsafe partial file');
+  if (policy === 'skip-identical' && digest) {
+    const existing = await identicalDownload(root, path, digest.size, digest.sha256);
+    if (existing) { await rm(part); await releaseDownloadPart(part); return existing; }
+  }
   const parent = dirname(safeRelativePath(path));
   const directoryPath = parent === '.' ? root : await safeSubdirectory(root, parent);
   const rawExtension = extname(name);
@@ -55,7 +69,7 @@ async function safeSubdirectory(root: string, relativePath: string): Promise<str
 }
 export class DownloadLayout {
   private readonly roots = new Map<string, Promise<string>>();
-  constructor(private readonly directory: string) {}
+  constructor(private readonly directory: string, private readonly policy: DuplicatePolicy = 'auto-rename') {}
   async path(value: string): Promise<string> {
     const path = safeRelativePath(value); const parts = path.split('/'); const name = parts[0]!;
     if (parts.length === 1) return path;
@@ -65,6 +79,10 @@ export class DownloadLayout {
   }
   private async reserve(name: string): Promise<string> {
     const root = await realpath(this.directory);
+    if (this.policy === 'skip-identical') {
+      try { await safeSubdirectory(root, name); return name; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    }
     for (let suffix = 0; suffix < 10000; suffix++) {
       const label = suffix ? ` (${suffix})` : '';
       const candidate = truncateName(name, 255 - Buffer.byteLength(label), 180 - label.length) + label;

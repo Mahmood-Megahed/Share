@@ -11,7 +11,7 @@ import { LanternStorage } from './android-plugins';
 import { nativeAndroid } from './server-url';
 
 export type LanStreamOffer = Extract<ServerMessage, { type: 'lan-stream.offer' }>;
-export interface HttpDownload { fileIndex: number; name: string; url: string; sha256: string; savedPath?: string; }
+export interface HttpDownload { fileIndex: number; name: string; url: string; sha256: string; savedPath?: string; mime?: string; skipped?: boolean; }
 interface StreamHooks { progress: (progress: ProgressSnapshot) => void; state: (state: 'awaiting-consent' | 'declined') => void; }
 type StreamMessage = Extract<ServerMessage, { type: `lan-stream.${string}` }>;
 function mailbox(client: SignalingClient, peer: string, session: string, signal: AbortSignal, pause: HttpPauseController, onProgress?: (message: Extract<StreamMessage, { type: 'lan-stream.progress' }>) => void) {
@@ -98,6 +98,8 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
     sha256 = digest.digestHex();
   } finally { digest.destroy(); }
   await pause.run(signal, async (streamSignal) => {
+  for (let failure = 0; ; failure++) {
+  try {
   let head: Response;
   for (let attempt = 0; ; attempt++) {
     head = await fetch(url, { method: 'HEAD', signal: streamSignal, headers: { 'X-LanShare-Peer': peerId, 'X-LanShare-Session': sessionId, 'X-LanShare-File-Index': String(file.fileIndex) } });
@@ -133,6 +135,18 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
     streamSignal.addEventListener('abort', cancel, { once: true });
     if (streamSignal.aborted) cancel(); else xhr.send(blob.slice(offset));
   });
+  break;
+  } catch (error) {
+    streamSignal.throwIfAborted();
+    if (failure >= 5) throw error;
+    await new Promise<void>((resolve, reject) => {
+      const abort = () => { clearTimeout(timer); reject(streamSignal.reason); };
+      const timer = setTimeout(() => { streamSignal.removeEventListener('abort', abort); resolve(); }, Math.min(250 * 2 ** failure, 4000));
+      streamSignal.addEventListener('abort', abort, { once: true });
+      if (streamSignal.aborted) abort();
+    });
+  }
+  }
   });
   return sha256;
 }
@@ -232,7 +246,7 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
           signal.throwIfAborted();
           const receipt = await desktop.download({ operationId, url, path: file.path, size: file.size, sha256: complete.sha256 });
           signal.throwIfAborted();
-          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.savedPath });
+          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.savedPath, mime: file.mime, ...(receipt.skipped ? { skipped: true } : {}) });
         } finally { unpause(); stopProgress(); signal.removeEventListener('abort', cancel); }
       } else if (nativeAndroid()) {
         const operationId = `${offer.sessionId}:${file.fileIndex}:download`;
@@ -249,7 +263,7 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
           signal.throwIfAborted();
           if (receipt.sha256 !== complete.sha256 || receipt.size !== file.size) throw new Error('Native download verification failed');
           published = { uri: receipt.uri, mime: file.mime };
-          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.uri });
+          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.uri, mime: file.mime });
         } finally { unpause(); signal.removeEventListener('abort', cancel); await listener?.remove().catch(() => undefined); }
       } else downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256 });
       await pause.wait(signal);

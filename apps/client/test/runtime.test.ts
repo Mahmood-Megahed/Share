@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildManifest, connectTransferPeer, type SourceTree } from '@lantern/transfer-core';
+import { buildManifest, createSourceTree, connectTransferPeer, type SourceTree } from '@lantern/transfer-core';
 import type * as TransferCore from '@lantern/transfer-core';
 import type { Device, ServerMessage } from '@lantern/client-sdk';
 import { ClientRuntime, shouldAutoAcceptTrusted } from '../src/runtime';
@@ -364,4 +364,26 @@ describe('client runtime pairing and trusted auto-accept', () => {
     expect(shouldAutoAcceptTrusted(true, device.id, [], 'lan', 'lan')).toBe(false);
     expect(shouldAutoAcceptTrusted(true, device.id, saved, 'cloud', 'lan')).toBe(false);
   });
+});
+
+
+it('retains failed send sources and retries to the same peer without repicking, then closes the source exactly once', async () => {
+  const { value } = online(); const close = vi.fn(async () => {});
+  const source = { id: 'retry-source', size: 5n, read: vi.fn(async () => new TextEncoder().encode('hello')), close };
+  const tree = createSourceTree([{ kind: 'file', path: 'hello.txt', source }]);
+  connectPeer.mockRejectedValueOnce(new Error('hard connection failure')).mockResolvedValueOnce(connected());
+  await value.send(tree, device);
+  await vi.waitFor(() => expect(value.getSnapshot().active).toMatchObject({ state: 'failed', retryable: true }));
+  expect(close).not.toHaveBeenCalled(); const failedId = value.getSnapshot().active?.id;
+  expect(failedId).toBeTruthy(); await value.retry(failedId ?? '');
+  await vi.waitFor(() => expect(value.getSnapshot().active).toMatchObject({ state: 'complete', verified: true }));
+  expect(connectPeer).toHaveBeenCalledTimes(2); expect(connectPeer.mock.calls[1]?.[0].peerId).toBe(device.id);
+  await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+});
+it('releases retained retry sources when the runtime stops', async () => {
+  const { value } = online(); const close = vi.fn(async () => {});
+  const tree = createSourceTree([{ kind: 'file', path: 'empty.txt', source: { id: 'retry-empty', size: 0n, read: async () => new Uint8Array(), close } }]);
+  connectPeer.mockRejectedValue(new Error('offline')); await value.send(tree, device);
+  await vi.waitFor(() => expect(value.getSnapshot().active?.retryable).toBe(true)); expect(close).not.toHaveBeenCalled();
+  value.stop(); await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
 });

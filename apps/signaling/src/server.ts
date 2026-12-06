@@ -13,10 +13,11 @@ import { hasClient, serveClient } from './static.js';
 import { GuestDrops } from './drops.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import { LanStreamManager } from './lan-stream.js';
+import type { DuplicatePolicy } from './disk-storage.js';
 import { cleanupTempFiles } from './temp-cleanup.js';
 
-export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string } = {}) {
-  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory);
+export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy } = {}) {
+  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory, options.duplicatePolicy);
   const hub = new SignalingHub(config, streams);
   const admission = new RateLimiter(30, 60000);
   const httpLimits = new RateLimiter(120, 60000);
@@ -112,8 +113,22 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
   const cleanupTimer = setInterval(() => { void cleanTempFiles().catch(cleanupFailed); }, 60 * 60 * 1000);
   cleanupTimer.unref();
 
+  const refreshNetwork = (): string[] => {
+    const addresses = rankedLanIpv4();
+    const address = http.address();
+    if (stopping || !address || typeof address === 'string' || config.disableMdns || config.nodeEnv === 'test') return addresses;
+    const previous = bonjour; bonjour = undefined;
+    if (previous) previous.unpublishAll(() => previous.destroy());
+    const failed = (error: Error): void => { if (config.logLevel !== 'silent') process.stderr.write(JSON.stringify({ event: 'mdns_unavailable', message: error.message }) + '\n'); };
+    try {
+      bonjour = new Bonjour({}, failed);
+      const service = bonjour.publish({ name: `LanShare on ${hostname()}`, type: 'lantern', protocol: 'tcp', port: address.port, txt: { path: '/ws', name: hostname(), addresses: addresses.join(',') } });
+      service.on('error', failed);
+    } catch (error) { failed(error instanceof Error ? error : new Error('mDNS unavailable')); bonjour?.destroy(); bonjour = undefined; }
+    return addresses;
+  };
   return {
-    http, hub, streams, cleanTempFiles,
+    http, hub, streams, cleanTempFiles, refreshNetwork,
     async listen(): Promise<{ host: string; port: number; url: string }> {
       await new Promise<void>((resolve, rejectListen) => {
         const onError = (error: Error): void => { rejectListen(error); };
@@ -123,14 +138,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
       await cleanTempFiles().catch(cleanupFailed);
       const address = http.address();
       if (address === null || typeof address === 'string') throw new Error('Expected a TCP listener');
-      if (!config.disableMdns && config.nodeEnv !== 'test') {
-        const failed = (error: Error): void => { if (config.logLevel !== 'silent') process.stderr.write(JSON.stringify({ level: 'error', event: 'mdns_unavailable', message: error.message }) + '\\n'); };
-        try {
-          bonjour = new Bonjour({}, failed);
-          const service = bonjour.publish({ name: `LanShare on ${hostname()}`, type: 'lantern', protocol: 'tcp', port: address.port, txt: { path: '/ws', name: hostname() } });
-          service.on('error', failed);
-        } catch (error) { failed(error instanceof Error ? error : new Error('mDNS unavailable')); bonjour?.destroy(); bonjour = undefined; }
-      }
+      refreshNetwork();
       return { host: address.address, port: address.port, url: `ws://127.0.0.1:${address.port}/ws` };
     },
     close(): Promise<void> {

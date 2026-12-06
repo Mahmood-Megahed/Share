@@ -382,7 +382,7 @@ class LanternStoragePlugin : Plugin() {
                         }
                         break
                     } catch (error: java.io.IOException) {
-                        task.check(); if (received == size) break
+                        task.check(); if (received == size && size > 0L) break
                         if (revision == task.pauseRevision) { if (failures >= 5) throw error; task.retry(failures++) }
                         task.closeConnection()
                     } finally { task.closeConnection() }
@@ -593,6 +593,37 @@ class LanternStoragePlugin : Plugin() {
     }
 
     @PluginMethod
+    fun openSavedFile(call: PluginCall) {
+        val value = call.getString("uriOrPath") ?: return call.reject("Missing saved file")
+        val uri = try {
+            val parsed = Uri.parse(value)
+            if (parsed.scheme == "content") {
+                require(parsed.authority in setOf("media", "downloads", "${context.packageName}.fileprovider")) { "Invalid saved content URI" }
+                parsed
+            } else {
+                require(parsed.scheme == null || parsed.scheme == "file") { "Invalid saved file URI" }
+                val file = File(if (parsed.scheme == "file") parsed.path ?: "" else value).canonicalFile
+                val roots = listOfNotNull(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS))
+                require(file.isFile && roots.any { file.path.startsWith(it.canonicalPath + File.separator) }) { "Invalid saved file path" }
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            }
+        } catch (error: Exception) { call.reject("File unavailable / الملف غير متاح", error); return }
+        val detected = try { context.contentResolver.getType(uri) }
+            catch (error: Exception) { call.reject("File unavailable / الملف غير متاح", error); return }
+        val mime = detected?.takeIf { it != "application/octet-stream" } ?: call.getString("mimeType") ?: "application/octet-stream"
+        if (!(mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/") || mime == "application/pdf" || mime in setOf("text/plain", "text/csv"))) {
+            call.reject("No safe viewer for this file / لا يوجد عارض آمن لهذا الملف"); return
+        }
+        activity.runOnUiThread {
+            if (openFileViewer(uri, mime)) call.resolve(JSObject().put("opened", true))
+            else {
+                Toast.makeText(context, "No app can open this file / لا يوجد تطبيق لفتح هذا الملف", Toast.LENGTH_SHORT).show()
+                call.resolve(JSObject().put("opened", false))
+            }
+        }
+    }
+
+    @PluginMethod
     fun openFile(call: PluginCall) {
         val uri = parseReadableUri(call.getString("uri")) ?: return call.reject("Invalid file URI")
         val mime = call.getString("mime")?.take(128)?.ifBlank { "application/octet-stream" } ?: "application/octet-stream"
@@ -630,11 +661,8 @@ class LanternStoragePlugin : Plugin() {
     private fun openFileViewer(uri: Uri, mime: String): Boolean = try {
         val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        if (view.resolveActivity(context.packageManager) == null) false
-        else {
-            activity.startActivity(Intent.createChooser(view, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-            true
-        }
+        activity.startActivity(view)
+        true
     } catch (_: ActivityNotFoundException) { false } catch (_: SecurityException) { false }
 
     private fun parseReadableUri(value: String?): Uri? = value?.let(Uri::parse)

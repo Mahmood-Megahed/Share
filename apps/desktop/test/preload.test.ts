@@ -22,3 +22,13 @@ it('keeps clipboard Files out of the zero-copy disk registration path', async ()
   await expect(bridge.registerSource(file, { sessionId: 'session', peerId: 'sender', receiverId: 'receiver', fileIndex: 0, path: file.name, size: '6' })).rejects.toThrow('Select a file from disk');
   expect(electron.invoke.mock.calls).toHaveLength(before);
 });
+
+
+it('preserves tray clipboard payloads for the replacement subscriber while the IPC read is pending', async () => {
+  electron.invoke.mockReset(); let finish: ((value: { text: string }) => void) | undefined;
+  electron.invoke.mockReturnValueOnce(new Promise<{ text: string }>((resolve) => { finish = resolve; })).mockResolvedValueOnce(undefined);
+  const old = vi.fn(); const stopOld = bridge.onClipboard(old); stopOld();
+  const current = vi.fn(); const stopCurrent = bridge.onClipboard(current);
+  finish?.({ text: 'مرحبا clipboard' }); await vi.waitFor(() => expect(current).toHaveBeenCalledExactlyOnceWith({ text: 'مرحبا clipboard' }));
+  expect(old).not.toHaveBeenCalled(); stopCurrent();
+});

@@ -38,7 +38,7 @@ describe('transport settings and indicator', () => {
     expect(toggle.checked).toBe(false);
     fireEvent.click(toggle);
     expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
-    expect(screen.getByText('LanShare v1.5.1')).toBeTruthy();
+    expect(screen.getByText('LanShare v1.6.0')).toBeTruthy();
   });
 
   it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {
@@ -312,4 +312,12 @@ it.each([['en', 'send', 'Pause', 'Resume'], ['ar', 'receive', 'إيقاف مؤق
   view.rerender(<App runtime={paused} />);
   expect(screen.queryByRole('button', { name: pauseLabel })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: resumeLabel })); expect(paused.resume).toHaveBeenCalledOnce();
+});
+
+
+it.each([['en', 'Retry'], ['ar', 'إعادة المحاولة']] as const)('retries a failed outgoing payload with one click in %s', (language, label) => {
+  localStorage.setItem('lantern.language', language);
+  const active: TransferView = { id: 'retry-id', peer: device, direction: 'send', state: 'failed', retryable: true, primaryName: 'file.txt', fileCount: 1, folderCount: 0, totalBytes: '5', verified: false, progress: null };
+  const runtime = model({ active }); runtime.retry = vi.fn(async () => {}); render(<App runtime={runtime} />);
+  fireEvent.click(screen.getByRole('button', { name: label })); expect(runtime.retry).toHaveBeenCalledExactlyOnceWith('retry-id');
 });
