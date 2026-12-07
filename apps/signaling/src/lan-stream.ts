@@ -1,4 +1,5 @@
-import { safeRelativePath, type ServerMessage } from '@lantern/protocol';
+import { BytePacer, pacingTransform, transferRate } from './stream-pacing.js';
+import { StallWatchdog, safeRelativePath, type ServerMessage } from '@lantern/protocol';
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rm, stat, statfs } from 'node:fs/promises';
@@ -35,7 +36,29 @@ export class LanStreamManager {
   private readonly cleanup = new Set<Promise<unknown>>();
   private readonly timer: ReturnType<typeof setInterval>;
   private stopped = false;
-  constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string, private readonly duplicatePolicy: () => DuplicatePolicy = () => 'auto-rename', private readonly groupLooseFiles: () => boolean = () => true) {
+  private readonly watchdogs = new Map<string, Set<StallWatchdog>>();
+  private readonly pacers = new Map<number, BytePacer>();
+  private throttle(request: IncomingMessage) {
+    const local = transferRate(this.options.bytesPerSecond?.());
+    const requested = transferRate(Number(request.headers['x-lanshare-speed-limit']));
+    const rate = local && requested ? Math.min(local, requested) : local || requested;
+    if (!rate) return undefined;
+    let pacer = this.pacers.get(rate);
+    if (!pacer) { pacer = new BytePacer(rate); this.pacers.set(rate, pacer); }
+    return pacingTransform(rate, pacer);
+  }
+  private watch(session: StreamSession, stalled: () => void): StallWatchdog {
+    const watchdog = new StallWatchdog(stalled, this.options.stallMs);
+    watchdog.setPaused(session.paused === true);
+    let active = this.watchdogs.get(session.sessionId);
+    if (!active) { active = new Set(); this.watchdogs.set(session.sessionId, active); }
+    active.add(watchdog); return watchdog;
+  }
+  private unwatch(session: StreamSession, watchdog: StallWatchdog): void {
+    watchdog.dispose(); const active = this.watchdogs.get(session.sessionId); active?.delete(watchdog);
+    if (!active?.size) this.watchdogs.delete(session.sessionId);
+  }
+  constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string, private readonly duplicatePolicy: () => DuplicatePolicy = () => 'auto-rename', private readonly groupLooseFiles: () => boolean = () => true, private readonly options: { stallMs?: number; bytesPerSecond?: () => number } = {}) {
     this.timer = setInterval(() => { void this.sweep().catch(() => undefined); }, 1000); this.timer.unref();
   }
   async prepare(senderId: string, receiverId: string, sessionId: string, transferId: string, files: readonly LanStreamFile[], diskOnly = false): Promise<{ token: string; urls: string[] }> {
@@ -141,7 +164,7 @@ export class LanStreamManager {
     const origin = request.headers.origin;
     if (origin && !this.config.allowedOrigins.has(origin) && !['http://localhost', 'https://localhost', 'capacitor://localhost', `http://${request.headers.host}`].includes(origin)) { this.json(response, 403, { error: 'origin_forbidden' }); return; }
     if (origin) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); response.setHeader('Access-Control-Expose-Headers', 'X-LanShare-SHA256, Content-Range, Accept-Ranges, Upload-Offset, Upload-In-Progress'); }
-    if (request.method === 'OPTIONS') { response.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, X-LanShare-File-Index, X-LanShare-Peer, X-LanShare-Session, X-LanShare-SHA256, Upload-Offset, Range' }); response.end(); return; }
+    if (request.method === 'OPTIONS') { response.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, X-LanShare-File-Index, X-LanShare-Peer, X-LanShare-Session, X-LanShare-SHA256, Upload-Offset, Range, X-LanShare-Speed-Limit' }); response.end(); return; }
     const url = new URL(request.url ?? '', 'http://localhost');
     const token = url.pathname.slice('/api/lan-stream/'.length);
     const index = request.headers['x-lanshare-file-index'] ?? url.searchParams.get('fileIndex');
@@ -169,6 +192,7 @@ export class LanStreamManager {
     if (offset < 0n || offset > BigInt(file.size) || request.headers['content-type'] !== 'application/octet-stream' || request.headers['content-length'] !== (BigInt(file.size) - offset).toString()) { this.json(response, 400, { error: 'invalid_upload' }); return; }
     file.uploading = true;
     let hash: ReturnType<typeof createHash> | undefined;
+    let watchdog: StallWatchdog | undefined;
     try {
       if (!file.saveDirectory && this.downloadsDirectory && offset === 0n) {
         file.saveDirectory = this.downloadsDirectory();
@@ -180,18 +204,23 @@ export class LanStreamManager {
       if (offset !== existing) { response.setHeader('Upload-Offset', existing.toString()); this.json(response, 409, { error: 'offset_mismatch' }); return; }
       const space = await statfs(file.saveDirectory ?? session.directory, { bigint: true });
       if (space.bavail * space.bsize < BigInt(file.size) - offset + 16n * 1024n * 1024n) { this.json(response, 507, { error: 'insufficient_storage' }); return; }
-      request.setTimeout(60_000, () => request.destroy(new Error('Upload idle timeout')));
       hash = createHash('sha256');
       if (offset) for await (const chunk of createReadStream(file.pathOnDisk, { highWaterMark: 256 * 1024, signal: session.controller.signal })) hash.update(chunk as Buffer);
+      watchdog = this.watch(session, () => request.destroy(new Error('LAN upload stalled')));
       const digestHash = hash; let size = offset; let lastProgress = 0;
       const digest = new Transform({ highWaterMark: 256 * 1024, transform: (chunk: Buffer, _encoding, callback) => {
         size += BigInt(chunk.length);
         if (size > BigInt(file.size)) { callback(new Error('Upload exceeds declared size')); return; }
+        watchdog?.progress(Number(size - offset));
         digestHash.update(chunk); session.expiresAt = Date.now() + STREAM_TTL_MS;
         if (Date.now() - lastProgress >= 250) { lastProgress = Date.now(); this.notify({ ...session, fileIndex: file.fileIndex, bytes: size.toString() }); }
         callback(null, chunk);
       } });
-      await pipeline(request, digest, createWriteStream(file.pathOnDisk, { flags: offset ? 'a' : 'w', mode: 0o600, highWaterMark: 256 * 1024 }), { signal: session.controller.signal });
+      const output = createWriteStream(file.pathOnDisk, { flags: offset ? 'a' : 'w', mode: 0o600, highWaterMark: 256 * 1024 });
+      const throttle = this.throttle(request);
+      if (throttle) await pipeline(request, throttle, digest, output, { signal: session.controller.signal });
+      else await pipeline(request, digest, output, { signal: session.controller.signal });
+      this.unwatch(session, watchdog); watchdog = undefined;
       if (size !== BigInt(file.size)) throw new Error('Upload size mismatch');
       const sha256 = hash.digest('hex');
       const expected = request.headers['x-lanshare-sha256'];
@@ -204,7 +233,7 @@ export class LanStreamManager {
     } catch {
       hash?.destroy(); session.expiresAt = Date.now() + STREAM_TTL_MS;
       if (!response.destroyed && !response.headersSent) this.json(response, 400, { error: 'upload_failed' });
-    } finally { file.uploading = false; }
+    } finally { if (watchdog) this.unwatch(session, watchdog); file.uploading = false; }
   }
   private async download(request: IncomingMessage, response: ServerResponse, session: StreamSession, file: FileState): Promise<void> {
     if (!file.sha256) { this.json(response, 409, { error: 'stream_not_ready' }); return; }
@@ -217,10 +246,20 @@ export class LanStreamManager {
     const offset = match ? Number(match[1]) : 0;
     if (range && (!match || !Number.isSafeInteger(offset) || offset >= Number(file.size))) { response.writeHead(416, { 'Content-Range': `bytes */${file.size}` }); response.end(); return; }
     response.writeHead(range ? 206 : 200, { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${offset}-${BigInt(file.size) - 1n}/${file.size}` } : {}), 'Content-Type': 'application/octet-stream', 'Content-Length': String(BigInt(file.size) - BigInt(offset)), 'Content-Disposition': `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`, 'X-LanShare-SHA256': file.sha256, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-    await pipeline(createReadStream(file.pathOnDisk, { start: offset, highWaterMark: 256 * 1024 }), response, { signal: session.controller.signal });
+    const source = createReadStream(file.pathOnDisk, { start: offset, highWaterMark: 256 * 1024 });
+    const watchdog = this.watch(session, () => response.destroy(new Error('LAN download stalled')));
+    let bytes = 0;
+    const advanced = (chunk: Buffer | string) => { bytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length; watchdog.progress(bytes); };
+    source.on('data', advanced);
+    try {
+      const throttle = this.throttle(request);
+      if (throttle) await pipeline(source, throttle, response, { signal: session.controller.signal });
+      else await pipeline(source, response, { signal: session.controller.signal });
+    } finally { source.off('data', advanced); this.unwatch(session, watchdog); }
     session.expiresAt = Date.now() + STREAM_TTL_MS;
   }
   setPaused(sessionId: string, paused: boolean): void {
+    for (const watchdog of this.watchdogs.get(sessionId) ?? []) watchdog.setPaused(paused);
     for (const session of this.sessions.values()) if (session.sessionId === sessionId) { session.paused = paused; session.expiresAt = Date.now() + STREAM_TTL_MS; }
   }
   cancel(sessionId: string, preserveCompleted = false): void {

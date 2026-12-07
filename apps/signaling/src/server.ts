@@ -17,8 +17,8 @@ import { LanStreamManager } from './lan-stream.js';
 import type { DuplicatePolicy } from './disk-storage.js';
 import { cleanupTempFiles } from './temp-cleanup.js';
 
-export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; groupLooseFiles?: () => boolean; healthVersion?: string } = {}) {
-  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory, options.duplicatePolicy, options.groupLooseFiles);
+export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; groupLooseFiles?: () => boolean; healthVersion?: string; startupSweepDelayMs?: number; bytesPerSecond?: () => number; stallMs?: number } = {}) {
+  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory, options.duplicatePolicy, options.groupLooseFiles, options);
   const hub = new SignalingHub(config, streams);
   const admission = new RateLimiter(30, 60000);
   const httpLimits = new RateLimiter(120, 60000);
@@ -112,6 +112,8 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
   const cleanTempFiles = () => cleanupTempFiles({ downloadsDirectories: options.downloadsDirectory ? [options.downloadsDirectory()] : [] });
   const cleanupFailed = (error: unknown): void => { if (config.logLevel !== 'silent') process.stderr.write(`${JSON.stringify({ event: 'temp_cleanup_failed', message: error instanceof Error ? error.message : String(error) })}
 `); };
+  let startupCleanup: ReturnType<typeof setTimeout> | undefined;
+  let startupSweep: Promise<unknown> = Promise.resolve();
   const cleanupTimer = setInterval(() => { void cleanTempFiles().catch(cleanupFailed); }, 60 * 60 * 1000);
   cleanupTimer.unref();
 
@@ -137,7 +139,8 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
         http.once('error', onError);
         http.listen(config.port, config.host, () => { http.off('error', onError); resolve(); });
       });
-      await cleanTempFiles().catch(cleanupFailed);
+      if (options.startupSweepDelayMs === undefined) await cleanTempFiles().catch(cleanupFailed);
+      else { startupCleanup = setTimeout(() => { startupSweep = cleanTempFiles().catch(() => undefined); }, options.startupSweepDelayMs); startupCleanup.unref(); }
       const address = http.address();
       if (address === null || typeof address === 'string') throw new Error('Expected a TCP listener');
       refreshNetwork();
@@ -145,7 +148,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     },
     close(): Promise<void> {
       if (closed !== undefined) return closed;
-      stopping = true; clearInterval(cleanupTimer); clearInterval(sweep); clearInterval(prune); hub.shutdown();
+      stopping = true; clearTimeout(startupCleanup); clearInterval(cleanupTimer); clearInterval(sweep); clearInterval(prune); hub.shutdown();
       const advertisement = bonjour; bonjour = undefined;
       if (advertisement) {
         const deadline = setTimeout(() => advertisement.destroy(), 1000); deadline.unref();
@@ -166,7 +169,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
           });
         });
       });
-      closed = Promise.all([closed, drops.close(), receives.close(), streams.close()]).then(() => undefined);
+      closed = Promise.all([closed, startupSweep, drops.close(), receives.close(), streams.close()]).then(() => undefined);
       return closed;
     },
   };

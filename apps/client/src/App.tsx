@@ -305,9 +305,13 @@ function PairRequestSheet({ request, runtime, t, now }: { request: NonNullable<C
 
 function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientSnapshot; runtime: ClientModel; t: Text; onClose: () => void; android: boolean }) {
   const [groupLooseFiles, setGroupLooseFiles] = useState(() => readPreference('groupLooseFiles') !== 'false');
+  const [speedLimit, setSpeedLimit] = useState(() => readPreference('transferSpeedLimit') ?? '0');
+  const [sizeLimit, setSizeLimit] = useState(() => readPreference('autoAcceptSizeLimit') ?? 'unlimited');
+  const [speedSaving, setSpeedSaving] = useState(false);
+  const [speedError, setSpeedError] = useState(false);
   const [groupSaving, setGroupSaving] = useState(false);
   const [groupError, setGroupError] = useState(false);
-  useEffect(() => { let mounted = true; void desktopBridge()?.getSettings().then((value) => { if (mounted) setGroupLooseFiles(value.groupLooseFiles !== false); }).catch(() => undefined); return () => { mounted = false; }; }, []);
+  useEffect(() => { let mounted = true; void desktopBridge()?.getSettings().then((value) => { if (mounted) { setGroupLooseFiles(value.groupLooseFiles !== false); if (value.transferSpeedLimit !== undefined) { setSpeedLimit(String(value.transferSpeedLimit)); savePreference('transferSpeedLimit', String(value.transferSpeedLimit)); } } }).catch(() => undefined); return () => { mounted = false; }; }, []);
   const [sound, setSound] = useState(() => soundEffectsEnabled(android));
   const language = t === words.ar ? 'ar' : 'en';
   const [serverUrl, setServerUrl] = useState(state.serverOverride ?? '');
@@ -316,6 +320,12 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
   return <Sheet title={t.settings} onClose={onClose}>
     <FriendlyNameSettings state={state} runtime={runtime} language={language} />
     <AndroidBackgroundSettings language={language} />
+    <label className='input-label' htmlFor='transfer-speed-limit'>{t.transferSpeedLimit}</label>
+    <select id='transfer-speed-limit' className='name-input' value={speedLimit} disabled={speedSaving || transferBusy} onChange={(event) => {
+      const value = event.target.value; setSpeedSaving(true); setSpeedError(false);
+      void (desktopBridge()?.setTransferSpeedLimit?.(Number(value)) ?? Promise.resolve()).then(() => { setSpeedLimit(value); savePreference('transferSpeedLimit', value); }).catch(() => setSpeedError(true)).finally(() => setSpeedSaving(false));
+    }}><option value='0'>{t.unlimited}</option><option value='10000000'>{t.speed10}</option><option value='25000000'>{t.speed25}</option></select>
+    {speedError && <p role='alert'>{t.speedLimitFailed}</p>}
     <label className='input-label' htmlFor='connection-mode'>{t.connectionMode}</label>
     <select id='connection-mode' className='name-input' value={state.connectionMode ?? 'lan'} disabled={transferBusy} onChange={(event) => runtime.setConnectionMode?.(event.target.value as 'auto' | 'lan' | 'cloud')}>
       <option value='auto'>{t.modeAuto}</option><option value='lan'>{t.modeLan}</option><option value='cloud'>{t.modeCloud}</option>
@@ -336,6 +346,8 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
       void (desktopBridge()?.setGroupLooseFiles?.(enabled) ?? Promise.resolve()).then(() => { setGroupLooseFiles(enabled); savePreference('groupLooseFiles', String(enabled)); }).catch(() => setGroupError(true)).finally(() => setGroupSaving(false));
     }} /></label>{groupError && <p role='alert'>{t.groupLooseFilesFailed}</p>}
     <h2 className='settings-subtitle'>{t.trustedDevices}</h2>
+    <label className='input-label' htmlFor='auto-accept-size-limit'>{t.autoAcceptSizeLimit}</label>
+    <select id='auto-accept-size-limit' className='name-input' value={sizeLimit} onChange={(event) => { const value = event.target.value; setSizeLimit(value); savePreference('autoAcceptSizeLimit', value); }}><option value='unlimited'>{t.alwaysNoLimit}</option><option value='100'>{t.upTo100}</option><option value='500'>{t.upTo500}</option></select>
     <TrustedDeviceSettings state={state} runtime={runtime} language={language} />
     {state.trustedPeers.length > 0 && <><h3 className='settings-subtitle'>{language === 'ar' ? 'أسرار الربط المحفوظة' : 'Saved pairings'}</h3><ul className='trusted-list'>{state.trustedPeers.map((item) => <li key={item.token}><span className='device-symbol'><DeviceIcon type={item.peer.type} size={20} /></span><span className='trusted-copy'><strong dir='auto'>{item.peer.name}</strong><small>{item.peer.os}</small></span><button className='quiet-button' onClick={() => runtime.forgetTrusted(item.token)}>{t.revoke}</button></li>)}</ul></>}
     <h2 className='settings-subtitle'>{language === 'ar' ? 'البيانات المنقولة محليًا' : 'Offline transfers'}</h2>

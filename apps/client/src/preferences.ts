@@ -6,6 +6,10 @@ export function readPreference(key: string): string | null {
 export function savePreference(key: string, value: string): void {
   try { localStorage.setItem('lantern.' + key, value); } catch { /* Storage may be disabled. */ }
 }
+export function transferSpeedLimit(): number {
+  const value = Number(readPreference('transferSpeedLimit'));
+  return value === 10_000_000 || value === 25_000_000 ? value : 0;
+}
 export function formatBytes(value: bigint | number): string {
   const bytes = Number(value);
   if (!bytes) return '0 B';
@@ -26,6 +30,7 @@ export function formatEta(seconds: number | null, language: Language = 'en'): st
 export const words = {
   en: {
     ...guestReceiveWords.en,
+    transferSpeedLimit: 'Transfer speed limit', unlimited: 'Unlimited', speed10: '10 MB/s', speed25: '25 MB/s', speedLimitFailed: 'Could not save the transfer speed limit. Try again.', autoAcceptSizeLimit: 'Auto-accept size limit', alwaysNoLimit: 'Always (No limit)', upTo100: 'Up to 100 MB', upTo500: 'Up to 500 MB',
     directFilesReady: 'Files ready for direct download for 20 minutes', identicalSkipped: 'Identical · verified and skipped',
     groupLooseFiles: 'Group loose multi-file receives into a dated folder', groupLooseFilesFailed: 'Could not save folder grouping. Finish active transfers and try again.', viewReceivedFiles: 'View received files ({count})', clipboardEmpty: 'Clipboard is empty', sendToDevice: 'Send to {name}',
     paused: 'Paused', pause: 'Pause', resume: 'Resume', batchSent: '{completed} of {total} sent • {failed} failed', batchReceived: '{completed} of {total} received • {failed} failed',
@@ -80,6 +85,7 @@ export const words = {
   },
   ar: {
     ...guestReceiveWords.ar,
+    transferSpeedLimit: 'الحد الأقصى لسرعة النقل', unlimited: 'بلا حد', speed10: '١٠ م.ب/ث', speed25: '٢٥ م.ب/ث', speedLimitFailed: 'تعذر حفظ الحد الأقصى لسرعة النقل. حاول مجددًا.', autoAcceptSizeLimit: 'الحد الأقصى للقبول التلقائي', alwaysNoLimit: 'دائمًا (بلا حد)', upTo100: 'حتى ١٠٠ م.ب', upTo500: 'حتى ٥٠٠ م.ب',
     directFilesReady: 'الملفات جاهزة للتنزيل المباشر لمدة 20 دقيقة', identicalSkipped: 'مطابق · تم التحقق والتخطي',
     groupLooseFiles: 'تجميع الملفات المتعددة في مجلد مؤرخ', groupLooseFilesFailed: 'تعذر حفظ تجميع المجلدات. أكمل النقل الجاري ثم حاول مجددًا.', viewReceivedFiles: 'عرض الملفات المستلمة ({count})', clipboardEmpty: 'الحافظة فارغة', sendToDevice: 'إرسال إلى {name}',
     paused: 'متوقف مؤقتاً', pause: 'إيقاف مؤقت', resume: 'استكمال', batchSent: 'تم إرسال {completed} من {total} • فشل {failed}', batchReceived: 'تم استلام {completed} من {total} • فشل {failed}',

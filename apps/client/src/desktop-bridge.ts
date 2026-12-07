@@ -1,6 +1,6 @@
 import type { TaskbarProgress } from './taskbar-progress.js';
 import type { SelfCheckInput } from './self-check.js';
-export interface DesktopSettings { downloadsFolder: string; duplicatePolicy?: 'auto-rename' | 'skip-identical'; groupLooseFiles?: boolean; hotkeyEnabled: boolean; hotkeyRegistered: boolean; sendToAvailable?: boolean; sendToEnabled?: boolean; }
+export interface DesktopSettings { downloadsFolder: string; duplicatePolicy?: 'auto-rename' | 'skip-identical'; groupLooseFiles?: boolean; transferSpeedLimit?: number; hotkeyEnabled: boolean; hotkeyRegistered: boolean; sendToAvailable?: boolean; sendToEnabled?: boolean; }
 export interface DesktopLaunchFile { id: string; name: string; size: string; mime: string; }
 export interface DesktopSourceMetadata { sessionId: string; peerId: string; receiverId: string; fileIndex: number; path: string; size: string; }
 export interface DesktopDiagnostics {
@@ -20,6 +20,7 @@ export interface DesktopBridge {
   pickDownloadsFolder(): Promise<DesktopSettings>;
   setHotkeyEnabled(enabled: boolean): Promise<DesktopSettings>;
   setSendToEnabled(enabled: boolean): Promise<DesktopSettings>;
+  setTransferSpeedLimit?(bytesPerSecond: number): Promise<DesktopSettings>;
   setGroupLooseFiles?(enabled: boolean): Promise<DesktopSettings>;
   readClipboard?(): Promise<{ text?: string; png?: string } | undefined>;
   openFolder?(path: string): Promise<void>;

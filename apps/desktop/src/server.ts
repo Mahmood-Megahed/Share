@@ -29,13 +29,13 @@ export async function startWithRecovery<T>(start: () => Promise<T>, recover: (po
     }
   }
 }
-export async function startDesktopServer(options: { port?: number; disableMdns?: boolean; downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; groupLooseFiles?: () => boolean } = {}) {
+export async function startDesktopServer(options: { port?: number; disableMdns?: boolean; downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; groupLooseFiles?: () => boolean; startupSweepDelayMs?: number; bytesPerSecond?: () => number } = {}) {
   const port = options.port ?? 8787;
   if (port && await reachable('127.0.0.1', port)) {
     const error: NodeJS.ErrnoException = new Error(`Port ${port} is already occupied`); error.code = 'EADDRINUSE'; throw error;
   }
   const config = loadConfig({ NODE_ENV: 'production', HOST: '0.0.0.0', PORT: String(port), PUBLIC_WS_URL: `ws://127.0.0.1:${port}/ws`, DISCOVERY_MODE: 'lan', ALLOWED_ORIGINS: `http://127.0.0.1:${port},http://localhost:${port},http://localhost,https://localhost`, DISABLE_MDNS: options.disableMdns ? 'true' : 'false' });
-  const server = createSignalingServer(config, { ...options, healthVersion: '1.8.3' });
+  const server = createSignalingServer(config, { ...options, startupSweepDelayMs: options.startupSweepDelayMs ?? 5000, healthVersion: '1.8.3' });
   try { await server.listen(); return server; }
   catch (error) { await server.close(); throw error; }
 }

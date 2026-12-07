@@ -1,3 +1,4 @@
+import { BytePacer, transferRate } from '../../signaling/src/stream-pacing.js';
 import { words, type Language } from '../../client/src/preferences.js';
 import { TransferQuitGuard, validateTaskbarProgress } from './transfer-ui.js';
 import { runDesktopSelfCheck } from './self-check.js';
@@ -39,6 +40,8 @@ let transferPaused = false;
 let downloads = '';
 let duplicatePolicy: DuplicatePolicy = 'auto-rename';
 let groupLooseFiles = true;
+let transferSpeedLimit = 0;
+let downloadPacer: BytePacer | undefined;
 let stopWake: (() => void) | undefined;
 let pendingClipboard: { text?: string; png?: string } | undefined;
 const operations = new Map<string, AbortController>();
@@ -60,9 +63,9 @@ async function enqueueLaunchFiles(argv: string[], cwd: string): Promise<void> {
 }
 async function saveSettings(): Promise<void> {
   await mkdir(app.getPath('userData'), { recursive: true });
-  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled, duplicatePolicy, groupLooseFiles, language }), { mode: 0o600 });
+  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled, duplicatePolicy, groupLooseFiles, transferSpeedLimit, language }), { mode: 0o600 });
 }
-async function currentSettings() { return { downloadsFolder: downloads, duplicatePolicy, groupLooseFiles, ...summon.status, sendToAvailable: process.platform === 'win32', sendToEnabled: await sendTo?.enabled() ?? false }; }
+async function currentSettings() { return { downloadsFolder: downloads, duplicatePolicy, groupLooseFiles, transferSpeedLimit, ...summon.status, sendToAvailable: process.platform === 'win32', sendToEnabled: await sendTo?.enabled() ?? false }; }
 function focus(): void { if (!window) return; if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
 function releasePower(): void { if (powerId !== undefined && powerSaveBlocker.isStarted(powerId)) powerSaveBlocker.stop(powerId); powerId = undefined; }
 function trusted(event: IpcMainInvokeEvent): void {
@@ -75,7 +78,7 @@ function string(value: unknown, limit = 4096): string { if (typeof value !== 'st
 function record(input: unknown): Record<string, unknown> { if (!input || typeof input !== 'object') throw new Error('Invalid desktop arguments'); return input as Record<string, unknown>; }
 async function settings(): Promise<void> {
   downloads = join(app.getPath('downloads'), 'LanShare');
-  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; groupLooseFiles = record(value)['groupLooseFiles'] != false; language = record(value)['language'] === 'ar' ? 'ar' : 'en'; hotkeyEnabled = record(value)['hotkeyEnabled'] === true; duplicatePolicy = record(value)['duplicatePolicy'] === 'skip-identical' ? 'skip-identical' : 'auto-rename'; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
+  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; transferSpeedLimit = transferRate(record(value)['transferSpeedLimit']); downloadPacer = transferSpeedLimit ? new BytePacer(transferSpeedLimit) : undefined; groupLooseFiles = record(value)['groupLooseFiles'] != false; language = record(value)['language'] === 'ar' ? 'ar' : 'en'; hotkeyEnabled = record(value)['hotkeyEnabled'] === true; duplicatePolicy = record(value)['duplicatePolicy'] === 'skip-identical' ? 'skip-identical' : 'auto-rename'; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
   await mkdir(downloads, { recursive: true }); downloads = await realpath(downloads);
 }
 function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostics, firewallCommand: string): void {
@@ -101,6 +104,12 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const previous = duplicatePolicy; duplicatePolicy = value;
     try { await saveSettings(); } catch (error) { duplicatePolicy = previous; throw error; }
     return currentSettings();
+  });
+  handle('desktop:transfer-speed-limit', async (value) => {
+    if (typeof value !== 'number' || ![0, 10_000_000, 25_000_000].includes(value) || operations.size || transferActive) throw new Error('Invalid transfer speed limit');
+    const previous = transferSpeedLimit; transferSpeedLimit = value;
+    try { await saveSettings(); } catch (error) { transferSpeedLimit = previous; throw error; }
+    downloadPacer = value ? new BytePacer(value) : undefined; return currentSettings();
   });
   handle('desktop:group-loose-files', async (enabled) => {
     if (typeof enabled !== 'boolean' || operations.size || transferActive) throw new Error('Wait for active transfers');
@@ -224,7 +233,7 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const controller = new AbortController(); operations.set(request.operationId, controller);
     const pause = new HttpPauseController(); pauses.set(request.operationId, pause);
     try {
-      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause, duplicatePolicy, (reconnecting) => window?.webContents.send('desktop:progress', { operationId: request.operationId, reconnecting }));
+      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause, duplicatePolicy, (reconnecting) => window?.webContents.send('desktop:progress', { operationId: request.operationId, reconnecting }), { bytesPerSecond: transferSpeedLimit, ...(downloadPacer ? { pacer: downloadPacer } : {}) });
       return { savedPath, folderPath: dirname(savedPath) };
     } finally { operations.delete(request.operationId); pauses.delete(request.operationId); }
   });
@@ -261,7 +270,7 @@ else {
     process.env['LANSHARE_CLIENT_DIR'] = app.isPackaged ? join(process.resourcesPath, 'client') : resolve(here, '../../client/dist');
     const modulePath = './server.mjs';
     const bundled = await import(modulePath) as typeof DesktopServer;
-    server = await bundled.startWithRecovery(() => bundled.startDesktopServer({ downloadsDirectory: () => downloads, duplicatePolicy: () => duplicatePolicy, groupLooseFiles: () => groupLooseFiles }), async (port) => {
+    server = await bundled.startWithRecovery(() => bundled.startDesktopServer({ downloadsDirectory: () => downloads, duplicatePolicy: () => duplicatePolicy, groupLooseFiles: () => groupLooseFiles, bytesPerSecond: () => transferSpeedLimit }), async (port) => {
       const t = words[language];
       const result = await dialog.showMessageBox({ type: 'warning', title: 'LanShare — ' + t.portConflict, message: t.portInUse.replace('{port}', String(port)), detail: t.portConflictHint.replace('{port}', String(port)), buttons: [t.retry, t.exitApp], defaultId: 0, cancelId: 1, noLink: true });
       return result.response === 0 ? 'retry' : 'exit';

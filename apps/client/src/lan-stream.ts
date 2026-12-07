@@ -1,6 +1,6 @@
 import { looseBatchFolder } from '@lantern/protocol';
-import { readPreference } from './preferences';
-import { runHttpFiles, HttpFileProgress, HttpPauseController, HttpNetworkError, reconnectHttp } from '@lantern/transfer-core';
+import { readPreference, transferSpeedLimit } from './preferences';
+import { runHttpFiles, HttpFileProgress, HttpPauseController, HttpNetworkError, reconnectHttp, StallWatchdog } from '@lantern/transfer-core';
 import { preflightNativeStorage } from './storage-preflight';
 import { desktopSourceId } from './desktop-sources';
 import { desktopBridge } from './desktop-bridge';
@@ -20,7 +20,7 @@ export class HttpBatchError extends Error {
   constructor(readonly result: HttpBatchResult, readonly cause: unknown) { super(cause instanceof Error ? cause.message : 'Direct LAN HTTP file failed'); }
 }
 class RemoteFileError extends Error {}
-interface StreamHooks { progress: (progress: ProgressSnapshot) => void; state: (state: 'awaiting-consent' | 'declined') => void; timing?: (timing: TransferTimingSummary) => void; reconnecting?: (value: boolean) => void; batch?: (result: HttpBatchResult) => void; }
+interface StreamHooks { stallMs?: number; progress: (progress: ProgressSnapshot) => void; state: (state: 'awaiting-consent' | 'declined') => void; timing?: (timing: TransferTimingSummary) => void; reconnecting?: (value: boolean) => void; batch?: (result: HttpBatchResult) => void; }
 function reconnectState(changed: (value: boolean) => void = () => {}) {
   const files = new Set<number>();
   return (index: number, value: boolean) => { if (value) files.add(index); else files.delete(index); changed(files.size > 0); };
@@ -94,7 +94,7 @@ export function attachmentUrl(base: string, sessionId: string, peerId: string, f
   url.searchParams.set('sessionId', sessionId); url.searchParams.set('peer', peerId); url.searchParams.set('fileIndex', String(fileIndex));
   return url.href;
 }
-async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry, url: string, sessionId: string, signal: AbortSignal, progress: (bytes: bigint) => void, pause: HttpPauseController, reconnecting: (value: boolean) => void): Promise<string> {
+async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry, url: string, sessionId: string, signal: AbortSignal, progress: (bytes: bigint) => void, pause: HttpPauseController, reconnecting: (value: boolean) => void, stallMs?: number): Promise<string> {
   const source = tree.sources[file.fileIndex];
   const peerId = client.currentDevice?.id;
   if (!source || !peerId) throw new Error('Direct LAN HTTP source is unavailable');
@@ -112,7 +112,7 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
     signal.addEventListener('abort', cancel, { once: true });
     try {
       signal.throwIfAborted();
-      const result = await LanternStorage.uploadHttp({ operationId, handle, url, peerId, sessionId, fileIndex: file.fileIndex });
+      const result = await LanternStorage.uploadHttp({ bytesPerSecond: transferSpeedLimit(), operationId, handle, url, peerId, sessionId, fileIndex: file.fileIndex });
       signal.throwIfAborted();
       if (result.size !== file.size || !/^[0-9a-f]{64}$/u.test(result.sha256)) throw new Error('Invalid native upload receipt');
       return result.sha256;
@@ -148,17 +148,21 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
     if (completedHash) { if (completedHash !== sha256) throw new Error('Upload SHA-256 mismatch'); return; }
     await new Promise<void>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      const cancel = () => { xhr.abort(); reject(new DOMException('Cancelled', 'AbortError')); };
-      const finish = (error?: Error) => { streamSignal.removeEventListener('abort', cancel); if (error) reject(error); else resolve(); };
+      let stalled = false;
+      let watchdog: StallWatchdog | undefined;
+      const cancel = () => { watchdog?.dispose(); xhr.abort(); reject(new DOMException('Cancelled', 'AbortError')); };
+      const finish = (error?: Error) => { watchdog?.dispose(); streamSignal.removeEventListener('abort', cancel); if (error) reject(error); else resolve(); };
       xhr.open('POST', url); xhr.timeout = 20 * 60_000;
       xhr.setRequestHeader('Upload-Offset', rawOffset);
+      const rate = transferSpeedLimit(); if (rate) xhr.setRequestHeader('X-LanShare-Speed-Limit', String(rate));
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.setRequestHeader('X-LanShare-Peer', peerId); xhr.setRequestHeader('X-LanShare-Session', sessionId);
       xhr.setRequestHeader('X-LanShare-File-Index', String(file.fileIndex)); xhr.setRequestHeader('X-LanShare-SHA256', sha256);
-      xhr.upload.onprogress = (event) => progress(BigInt(offset + event.loaded));
+      xhr.upload.onprogress = (event) => { watchdog?.progress(event.loaded); progress(BigInt(offset + event.loaded)); };
+      xhr.upload.onload = () => watchdog?.dispose();
       xhr.onerror = () => finish(new HttpNetworkError('LAN upload disconnected. Check Wi-Fi and firewall.'));
       xhr.ontimeout = () => finish(new HttpNetworkError('Direct LAN HTTP upload timed out'));
-      xhr.onabort = () => finish(new DOMException('Cancelled', 'AbortError'));
+      xhr.onabort = () => finish(stalled ? new HttpNetworkError('LAN upload stalled') : new DOMException('Cancelled', 'AbortError'));
       xhr.onload = () => {
         try {
           if ([408, 502, 503, 504].includes(xhr.status)) { finish(new HttpNetworkError('LAN host temporarily unavailable')); return; }
@@ -169,7 +173,11 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
         } catch { finish(new Error('Direct LAN HTTP upload verification failed')); }
       };
       streamSignal.addEventListener('abort', cancel, { once: true });
-      if (streamSignal.aborted) cancel(); else xhr.send(blob.slice(offset));
+      if (streamSignal.aborted) cancel();
+      else {
+        watchdog = new StallWatchdog(() => { stalled = true; xhr.abort(); }, stallMs);
+        try { xhr.send(blob.slice(offset)); } catch (error) { finish(error instanceof Error ? error : new Error('HTTP upload failed')); }
+      }
     });
   }, reconnecting);
   return sha256;
@@ -228,7 +236,7 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
           sha256 = drop.sha256;
           const sourceUrl = drop.urls[0];
           await box.send(() => client.publishLanStream(peerId, sessionId, transferId, file.fileIndex, sha256, sourceUrl), signal);
-        } else sha256 = await timing.measure(file.fileIndex, 'networkTransferMs', () => upload(client, tree, file, url, sessionId, signal, (bytes) => tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, bytes) ?? 0n, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 }), pause, (value) => reconnecting(file.fileIndex, value)));
+        } else sha256 = await timing.measure(file.fileIndex, 'networkTransferMs', () => upload(client, tree, file, url, sessionId, signal, (bytes) => tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, bytes) ?? 0n, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 }), pause, (value) => reconnecting(file.fileIndex, value), hooks.stallMs));
         const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => box.wait('lan-stream.received', file.fileIndex, signal));
         await pause.wait(signal);
         if (receipt.sha256 !== sha256) throw new Error('Receiver SHA-256 mismatch');
@@ -331,7 +339,7 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
         signal.addEventListener('abort', cancel, { once: true });
         try {
           signal.throwIfAborted();
-          const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => LanternStorage.downloadHttp({ batchId: offer.sessionId, batchTotalBytes, batchFiles: files.length, operationId, url, path: batchFolder ? `${batchFolder}/${file.path}` : file.path, size: file.size, mime: file.mime, sha256: complete.sha256 }));
+          const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => LanternStorage.downloadHttp({ bytesPerSecond: transferSpeedLimit(), batchId: offer.sessionId, batchTotalBytes, batchFiles: files.length, operationId, url, path: batchFolder ? `${batchFolder}/${file.path}` : file.path, size: file.size, mime: file.mime, sha256: complete.sha256 }));
           nativeTiming = receipt.timing ?? nativeTiming;
           signal.throwIfAborted();
           if (receipt.sha256 !== complete.sha256 || receipt.size !== file.size) throw new Error('Native download verification failed');

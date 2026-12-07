@@ -452,8 +452,8 @@ export class ClientRuntime implements ClientModel {
     const trustedDevices = devices.slice(0, 100);
     saveTrustedDevices(trustedDevices); this.patch({ trustedDevices });
   }
-  private autoAccepts(device: Device): boolean {
-    return this.snapshot.devices.some((peer) => peer.id === device.id) && shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, device.id, this.snapshot.trustedDevices ?? [], this.snapshot.connectionMode, this.snapshot.connectionRoute);
+  private autoAccepts(device: Device, totalBytes = 0n): boolean {
+    return this.snapshot.devices.some((peer) => peer.id === device.id) && shouldAutoAcceptTrusted(this.snapshot.autoAcceptTrusted, device.id, this.snapshot.trustedDevices ?? [], this.snapshot.connectionMode, this.snapshot.connectionRoute, totalBytes);
   }
   setAutoCopyTrustedText(value: boolean): void { savePreference('autoCopyTrustedText', String(value)); this.patch({ autoCopyTrustedText: value }); }
   setAutoAcceptTrusted(value: boolean): void { savePreference('autoAcceptTrusted', String(value)); this.patch({ autoAcceptTrusted: value }); }
@@ -549,10 +549,10 @@ export class ClientRuntime implements ClientModel {
       this.patch({ active: { ...this.summary(manifest), id: message.transferId, peer: device, direction: 'receive', state: 'awaiting-consent', transportKind: 'lan-http', progress: null, verified: false }, problem: null });
       const offer: IncomingTransfer = { transferId: message.transferId, manifest, peerIdentity: device.id, resume: false, signal: controller.signal };
       await receiveLanHttp(client, message, manifest, endpoint, controller.signal, async () => {
-        if (this.autoAccepts(device)) {
+        if (this.autoAccepts(device, manifest.totalBytes)) {
           await preflightNativeStorage(manifest);
           await this.beginNativeService();
-          if (!controller.signal.aborted && generation === this.generation && this.autoAccepts(device)) {
+          if (!controller.signal.aborted && generation === this.generation && this.autoAccepts(device, manifest.totalBytes)) {
             this.active({ autoAccepted: true });
             return manifest.entries.filter((entry) => entry.kind === 'file').map((file) => file.fileIndex);
           }
@@ -646,11 +646,11 @@ export class ClientRuntime implements ClientModel {
           if (!record || record.peerIdentity !== device.id || record.manifest.hash !== incoming.manifest.hash) return false;
           await storage.prepare(incoming, true, record.acceptedFileIndices); await this.beginNativeService(); return true;
         });
-        if (this.autoAccepts(device)) {
+        if (this.autoAccepts(device, incoming.manifest.totalBytes)) {
           try {
             await storage.prepare(incoming, true); await this.beginNativeService();
             if (incoming.signal.aborted || token !== this.generation) return false;
-            if (this.autoAccepts(device)) { this.active({ autoAccepted: true }); return true; }
+            if (this.autoAccepts(device, incoming.manifest.totalBytes)) { this.active({ autoAccepted: true }); return true; }
           } catch (error: unknown) {
             if (token === this.generation) { if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else this.patch({ problem: 'unsupported' }); }
             return false;

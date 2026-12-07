@@ -7,6 +7,24 @@ import { HttpPauseController } from '@lantern/transfer-core';
 import { expect, it, vi } from 'vitest';
 import { downloadToDisk } from '../src/downloads';
 
+it('recovers a silently wedged stream through Range resume with exact SHA-256', async () => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-stall-')));
+  const bytes = Buffer.alloc(128 * 1024, 91); const ranges: string[] = []; const states: boolean[] = [];
+  const server = createServer((request, response) => {
+    const range = request.headers.range ?? ''; ranges.push(range); const offset = range ? Number(range.slice(6, -1)) : 0;
+    response.writeHead(offset ? 206 : 200, { 'Content-Length': bytes.length - offset, ...(offset ? { 'Content-Range': `bytes ${offset}-${bytes.length - 1}/${bytes.length}` } : {}) });
+    if (ranges.length === 1) response.write(bytes.subarray(0, 32768)); else response.end(bytes.subarray(offset));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); if (!address || typeof address === 'string') throw new Error('No server');
+  const controller = new AbortController();
+  try {
+    const saved = await downloadToDisk({ operationId: 'stall', url: `http://127.0.0.1:${address.port}/drop/${'a'.repeat(32)}`, path: 'file.bin', size: String(bytes.length), sha256: createHash('sha256').update(bytes).digest('hex') }, directory, controller.signal, () => {}, undefined, new HttpPauseController(), 'auto-rename', (value) => states.push(value), { stallMs: 80 });
+    expect(states).toContain(true); expect(states.at(-1)).toBe(false); expect(ranges).toEqual(['', 'bytes=32768-']);
+    expect(await readFile(saved)).toEqual(bytes); expect(await readdir(directory)).toEqual(['file.bin']);
+  } finally { controller.abort(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); await rm(directory, { recursive: true, force: true }); }
+});
+
 it('announces reconnection after a TCP reset, resumes the retained offset and verifies the final bytes', async () => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-blip-')));
   const bytes = Buffer.alloc(1024 * 1024, 73); const ranges: string[] = []; const states: boolean[] = [];

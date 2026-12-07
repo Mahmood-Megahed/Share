@@ -174,12 +174,51 @@ class LanternStoragePlugin : Plugin() {
         super.handleOnDestroy()
     }
 
-    private class HttpTask(private val context: android.content.Context, val reconnecting: (Boolean) -> Unit) {
+    private class HttpPacer(private val rate: Long) {
+        private var availableAt = 0L
+        @Synchronized fun reserve(bytes: Int): Long {
+            val now = SystemClock.elapsedRealtimeNanos()
+            availableAt = maxOf(now, availableAt) + bytes.toLong() * 1_000_000_000L / rate
+            return availableAt
+        }
+    }
+    private val httpPacers = ConcurrentHashMap<Long, HttpPacer>()
+    private class HttpTask(private val context: android.content.Context, private val pacer: HttpPacer?, private val stallMs: Long, val reconnecting: (Boolean) -> Unit) {
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile var connection: java.net.HttpURLConnection? = null
         @Volatile var input: InputStream? = null
         @Volatile var output: OutputStream? = null
         var progress: LanternHttpProgress? = null
+        private val watchdog = java.util.concurrent.ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
+        private var stallTimer: java.util.concurrent.ScheduledFuture<*>? = null
+        private var watchdogRevision = 0
+        @Volatile private var progressedAt = 0L
+        @Synchronized fun watch() {
+            stopWatch(); val revision = watchdogRevision; progressedAt = SystemClock.elapsedRealtime()
+            fun schedule(delay: Long) {
+                stallTimer = watchdog.schedule({
+                    synchronized(this) {
+                        val remaining = stallMs - (SystemClock.elapsedRealtime() - progressedAt)
+                        if (revision == watchdogRevision && stallTimer != null && !paused && !cancelled.get()) {
+                            if (remaining > 0) schedule(remaining) else closeConnection()
+                        }
+                    }
+                }, delay, TimeUnit.MILLISECONDS)
+            }
+            if (!paused && !cancelled.get()) schedule(stallMs)
+        }
+        @Synchronized fun stopWatch() { watchdogRevision++; stallTimer?.cancel(false); stallTimer = null }
+        fun advanced() { progressedAt = SystemClock.elapsedRealtime() }
+        fun pace(bytes: Int) {
+            val limiter = pacer ?: return
+            val deadline = limiter.reserve(bytes)
+            while (true) {
+                check()
+                val remaining = deadline - SystemClock.elapsedRealtimeNanos()
+                if (remaining <= 0) return
+                retryWake.await(remaining, TimeUnit.NANOSECONDS)
+            }
+        }
         private var networkNanos = 0L
         private var storageNanos = 0L
         fun <T> network(operation: () -> T): T {
@@ -207,13 +246,14 @@ class LanternStoragePlugin : Plugin() {
         }
         @Synchronized fun releaseLocks() { locks?.close(); locks = null }
         fun closeConnection(reusable: Boolean = false) {
+            stopWatch()
             val current = connection; connection = null
             // Abort first to unblock an active read; consumed responses stay pooled.
             if (!reusable) runCatching { current?.disconnect() }
             runCatching { input?.close() }; input = null
         }
         fun cancel() {
-            cancelled.set(true); retryWake.countDown(); resumed.countDown(); closeConnection(); releaseLocks()
+            cancelled.set(true); stopWatch(); watchdog.shutdownNow(); retryWake.countDown(); resumed.countDown(); closeConnection(); releaseLocks()
             runCatching { output?.close() }; output = null
         }
         fun retry(attempt: Int) {
@@ -253,7 +293,10 @@ class LanternStoragePlugin : Plugin() {
 
     private fun runHttp(call: PluginCall, operation: (HttpTask) -> Unit) {
         val id = call.getString("operationId") ?: return call.reject("Missing HTTP operation")
-        val task = HttpTask(context) { value -> notifyListeners("httpProgress", JSObject().put("operationId", id).put("reconnecting", value)) }
+        val rate = call.getInt("bytesPerSecond")?.toLong()?.takeIf { it == 10_000_000L || it == 25_000_000L } ?: 0L
+        val pacer = if (rate > 0) httpPacers.computeIfAbsent(rate) { HttpPacer(it) } else null
+        val stallMs = call.getInt("stallMs")?.toLong()?.takeIf { it in 1L..60_000L } ?: 12_000L
+        val task = HttpTask(context, pacer, stallMs) { value -> notifyListeners("httpProgress", JSObject().put("operationId", id).put("reconnecting", value)) }
         synchronized(guestLock) {
             if (destroyed || httpTasks.size >= 4 || httpTasks.putIfAbsent(id, task) != null) { call.reject("HTTP operation unavailable"); return }
         }
@@ -349,18 +392,20 @@ class LanternStoragePlugin : Plugin() {
                             digest.update(buffer, 0, count); position += count
                         }
                         if (connection != null) {
+                            task.watch()
                             val output = connection.outputStream; task.output = output
                             output.use { sink ->
                                 while (position < source.size) {
                                     task.check()
                                     val count = try { stream.read(buffer, 0, minOf(buffer.size.toLong(), source.size - position).toInt()) } catch (error: java.io.IOException) { throw IllegalStateException("Source read failed", error) }
                                     if (count < 0) error("Source ended early"); if (count == 0) continue
-                                    digest.update(buffer, 0, count); sink.write(buffer, 0, count); position += count
+                                    task.pace(count)
+                                    digest.update(buffer, 0, count); sink.write(buffer, 0, count); position += count; task.advanced()
                                     task.progress?.update(position)
                                 }
                                 sink.flush()
                             }
-                            task.output = null
+                            task.stopWatch(); task.output = null
                         }
                         check(position == source.size) { "Invalid completed upload offset" }
                     }
@@ -382,7 +427,7 @@ class LanternStoragePlugin : Plugin() {
                     break
                 } catch (error: java.io.IOException) {
                     needsOffsetProbe = true
-                    task.check(); if (revision == task.pauseRevision) { if (failures >= 4) throw error; task.retry(failures++) }
+                    task.closeConnection(); task.check(); if (revision == task.pauseRevision) { if (failures >= 4) throw error; task.retry(failures++) }
                     task.closeConnection()
                 } finally {
                     task.closeConnection(); runCatching { task.output?.close() }; task.output = null
@@ -450,7 +495,7 @@ class LanternStoragePlugin : Plugin() {
                                 (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size")) { "HTTP ${connection.responseCode}: download rejected or invalid range" }
                             connection.inputStream
                         }
-                        task.input = input
+                        task.input = input; task.watch()
                         input.use { stream ->
                             val buffer = ByteArray(HTTP_BUFFER_BYTES)
                             while (received < size) {
@@ -458,6 +503,7 @@ class LanternStoragePlugin : Plugin() {
                                 val count = task.network { stream.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt()) }
                                 if (count < 0) throw java.io.EOFException("Download interrupted")
                                 if (count == 0) continue
+                                task.advanced(); task.pace(count)
                                 // Only a completed write advances the hash and resume offset.
                                 task.storage {
                                     try { target.output.write(buffer, 0, count) }
@@ -470,7 +516,7 @@ class LanternStoragePlugin : Plugin() {
                         task.closeConnection(reusable = true)
                         break
                     } catch (error: java.io.IOException) {
-                        task.check(); if (received == size && size > 0L) break
+                        task.closeConnection(); task.check(); if (received == size && size > 0L) break
                         if (revision == task.pauseRevision) { if (failures >= 4) throw error; task.retry(failures++) }
                         task.closeConnection()
                     } finally { task.closeConnection() }
@@ -504,7 +550,8 @@ class LanternStoragePlugin : Plugin() {
                 guestDrop?.close()
                 guestDrop = null
                 val name = source.name ?: metadata(source.uri).name
-                val server = LanternGuestDropServer(context, context.contentResolver, source.uri, name, source.size, call.getBoolean("oneTime") == true)
+                val rate = call.getInt("bytesPerSecond")?.toLong()?.takeIf { it == 10_000_000L || it == 25_000_000L } ?: 0L
+                val server = LanternGuestDropServer(context, context.contentResolver, source.uri, name, source.size, call.getBoolean("oneTime") == true, rate)
                 synchronized(guestLock) {
                     if (destroyed) { server.close(); throw IllegalStateException("Plugin destroyed") }
                     guestDrop = server

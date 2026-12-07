@@ -3,6 +3,7 @@ package com.lantern.app
 import android.content.Context
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Base64
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
@@ -30,6 +31,8 @@ class LanternGuestDropServer(
     name: String,
     private val size: Long,
     private val oneTime: Boolean,
+    private val bytesPerSecond: Long = 0L,
+    private val stallMs: Long = 12_000L,
 ) : Closeable {
     val token: String = ByteArray(24).also { SecureRandom().nextBytes(it) }.let {
         Base64.encodeToString(it, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
@@ -37,11 +40,12 @@ class LanternGuestDropServer(
     private val expiresAt = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)
     private val stopped = AtomicBoolean(false)
     private val downloading = AtomicBoolean(false)
+    private val pacingWake = java.util.concurrent.CountDownLatch(1)
     private val downloads = AtomicInteger(0)
     private val connections = ConcurrentHashMap.newKeySet<Socket>()
     private val streams = ConcurrentHashMap.newKeySet<InputStream>()
     private val worker = Executors.newSingleThreadExecutor()
-    private val expiry = Executors.newSingleThreadScheduledExecutor()
+    private val expiry = java.util.concurrent.ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     private val filename = name.filterNot { Character.isISOControl(it) }.replace('/', '_').replace('\\', '_').take(180).ifBlank { "download" }
     private val addresses = wifiAddresses()
     private val server = ServerSocket()
@@ -140,21 +144,34 @@ class LanternGuestDropServer(
                             check(count >= 0) { "Source ended early" }; if (count == 0) continue
                             digest.update(buffer, 0, count); skipped += count
                         }
-                        var remaining = if (size == 0L) 0L else end - offset + 1
-                        while (remaining > 0 && !stopped.get()) {
-                            val count = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
-                            if (count < 0) return
-                            if (count == 0) continue
-                            digest.update(buffer, 0, count)
-                            output.write(buffer, 0, count)
-                            remaining -= count
-                            progress?.update(end + 1 - remaining)
-                        }
-                        if (remaining == 0L && end == size - 1 && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
-                            output.flush()
-                            downloads.incrementAndGet()
-                            if (oneTime) close()
-                        }
+                        val progressedAt = java.util.concurrent.atomic.AtomicLong(SystemClock.elapsedRealtime())
+                        val watchdog = expiry.scheduleAtFixedRate({
+                            if (SystemClock.elapsedRealtime() - progressedAt.get() >= stallMs) runCatching { socket.close() }
+                        }, stallMs, minOf(stallMs, 250L), TimeUnit.MILLISECONDS)
+                        var availableAt = 0L
+                        try {
+                            var remaining = if (size == 0L) 0L else end - offset + 1
+                            while (remaining > 0 && !stopped.get()) {
+                                val count = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                                if (count < 0) return
+                                if (count == 0) continue
+                                digest.update(buffer, 0, count)
+                                if (bytesPerSecond > 0) {
+                                    val now = SystemClock.elapsedRealtimeNanos()
+                                    availableAt = maxOf(now, availableAt) + count.toLong() * 1_000_000_000L / bytesPerSecond
+                                    pacingWake.await(maxOf(0L, availableAt - now), TimeUnit.NANOSECONDS)
+                                    check(!stopped.get())
+                                }
+                                output.write(buffer, 0, count); progressedAt.set(SystemClock.elapsedRealtime())
+                                remaining -= count
+                                progress?.update(end + 1 - remaining)
+                            }
+                            if (remaining == 0L && end == size - 1 && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
+                                output.flush()
+                                downloads.incrementAndGet()
+                                if (oneTime) close()
+                            }
+                        } finally { watchdog.cancel(false) }
                     }
                 } finally { streams.remove(source) }
             } finally { try { progress?.close(); transferLocks?.close() } finally { downloading.set(false) } }
@@ -163,6 +180,7 @@ class LanternGuestDropServer(
 
     override fun close() {
         if (!stopped.compareAndSet(false, true)) return
+        pacingWake.countDown()
         runCatching { server.close() }
         connections.forEach { runCatching { it.close() } }
         streams.forEach { runCatching { it.close() } }

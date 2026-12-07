@@ -11,6 +11,7 @@ export function readTrustedDevices(): TrustedDevice[] {
   } catch { return []; }
 }
 export function saveTrustedDevices(devices: readonly TrustedDevice[]): void { savePreference('trustedDevices', JSON.stringify(devices)); }
-export function shouldAutoAcceptTrusted(enabled: boolean | undefined, deviceId: string, devices: readonly TrustedDevice[], mode: ConnectionMode | undefined, route: ConnectionRoute | null | undefined): boolean {
-  return enabled === true && mode !== 'cloud' && route === 'lan' && deviceIdPattern.test(deviceId) && devices.some((device) => device.deviceId === deviceId);
+export function shouldAutoAcceptTrusted(enabled: boolean | undefined, deviceId: string, devices: readonly TrustedDevice[], mode: ConnectionMode | undefined, route: ConnectionRoute | null | undefined, totalBytes = 0n, sizeLimit = readPreference('autoAcceptSizeLimit')): boolean {
+  const maximum = sizeLimit === '100' ? 100_000_000n : sizeLimit === '500' ? 500_000_000n : undefined;
+  return (maximum === undefined || totalBytes <= maximum) && enabled === true && mode !== 'cloud' && route === 'lan' && deviceIdPattern.test(deviceId) && devices.some((device) => device.deviceId === deviceId);
 }

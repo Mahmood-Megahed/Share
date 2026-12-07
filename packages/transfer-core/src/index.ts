@@ -1,3 +1,4 @@
+export * from './stall-watchdog.js';
 export * from './http-reconnect.js';
 export * from './http-pipeline.js';
 export * from './http-pause.js';

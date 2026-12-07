@@ -21,6 +21,7 @@ import { selectFiles } from '../src/sources';
 
 class HttpXhr {
   static slow = false;
+  static wedgeFirst = false;
   static uploads: Array<{ offset: number; size: number }> = [];
   static chunk: ((loaded: number) => void) | undefined;
   private url = ''; private method = ''; private headers: Record<string, string> = {};
@@ -39,6 +40,10 @@ class HttpXhr {
       response.on('end', () => this.onload()); response.on('error', () => this.onerror());
     });
     this.request.on('error', () => this.onerror());
+    if (HttpXhr.wedgeFirst && HttpXhr.uploads.length === 1) {
+      void blob.slice(0, 32768).arrayBuffer().then((bytes) => { this.request?.write(Buffer.from(bytes)); this.upload.onprogress({ loaded: bytes.byteLength }); });
+      return;
+    }
     const source = HttpXhr.slow ? Readable.from((async function* () {
       for (let offset = 0; offset < blob.size; offset += 65536) {
         await delay(2); yield Buffer.from(await blob.slice(offset, offset + 65536).arrayBuffer());
@@ -51,7 +56,7 @@ class HttpXhr {
 const directories: string[] = [];
 const clients: SignalingClient[] = [];
 const servers: ReturnType<typeof createSignalingServer>[] = [];
-afterEach(async () => { for (const client of clients.splice(0)) client.stop(); await Promise.all(servers.splice(0).map((server) => server.close())); await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true }))); HttpXhr.slow = false; HttpXhr.chunk = undefined; HttpXhr.uploads = []; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(async () => { for (const client of clients.splice(0)) client.stop(); await Promise.all(servers.splice(0).map((server) => server.close())); await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true }))); HttpXhr.slow = false; HttpXhr.wedgeFirst = false; HttpXhr.chunk = undefined; HttpXhr.uploads = []; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 async function register(endpoint: string, name: string, count: (binary: boolean) => void, os = 'Test') {
   const client = new SignalingClient({ endpoint, device: { name, type: 'desktop', os }, store: new MemoryTrustedPeerStore(), socketFactory: (url) => {
     const socket = new WebSocket(url, { origin: url.replace(/^ws/u, 'http').replace(/\/ws$/u, '') });
@@ -362,4 +367,28 @@ it('reports a user-canceled HTTP file as canceled, never failed or retryable, an
     await vi.waitFor(() => expect(server.streams.activeSessions).toBe(0)); await server.streams.settle();
     expect(HttpXhr.uploads).toHaveLength(1);
   } finally { await tree.close(); }
+});
+
+it('reconnects a silently wedged browser upload from its retained prefix with exact SHA-256', async () => {
+  vi.stubGlobal('XMLHttpRequest', HttpXhr); HttpXhr.wedgeFirst = true;
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-upload-stall-'))); directories.push(directory);
+  const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' }), { downloadsDirectory: () => directory }); servers.push(server);
+  const endpoint = (await server.listen()).url;
+  const sender = await register(endpoint, 'Sender', () => {}), receiver = await register(endpoint, 'Receiver', () => {});
+  const receiverId = receiver.currentDevice!.id;
+  await vi.waitFor(() => expect(sender.currentDevices.some((peer) => peer.id === receiverId)).toBe(true));
+  const bytes = Buffer.alloc(128 * 1024, 71); const tree = selectFiles([new File([bytes], 'file.bin')]);
+  const controller = new AbortController(); const states: boolean[] = [];
+  const received = new Promise<void>((resolve, reject) => { const off = receiver.onMessage((message) => {
+    if (message.type !== 'lan-stream.offer') return; off();
+    void receiveLanHttp(receiver, message, streamManifest(message), endpoint, controller.signal, async () => [0], () => {}, () => {}).then(resolve, reject);
+  }); });
+  void received.catch(() => undefined);
+  try {
+    await sendLanHttp(sender, tree, receiverId, randomUUID(), randomUUID(), endpoint, controller.signal, { progress: () => {}, state: () => {}, reconnecting: (value) => states.push(value), stallMs: 80 });
+    await received; expect(states).toContain(true); expect(states.at(-1)).toBe(false);
+    expect(HttpXhr.uploads).toEqual([{ offset: 0, size: bytes.length }, { offset: 32768, size: bytes.length - 32768 }]);
+    expect(createHash('sha256').update(await readFile(join(directory, 'file.bin'))).digest('hex')).toBe(createHash('sha256').update(bytes).digest('hex'));
+    expect(await readdir(directory)).toEqual(['file.bin']);
+  } finally { controller.abort(); await tree.close(); }
 });

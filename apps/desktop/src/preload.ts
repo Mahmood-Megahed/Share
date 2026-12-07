@@ -22,6 +22,7 @@ const bridge: DesktopBridge = {
   copyFirewallFixCommand: () => ipcRenderer.invoke('desktop:copy-firewall'),
   cleanTempFiles: () => ipcRenderer.invoke('desktop:clean-temp'),
   getSettings: () => ipcRenderer.invoke('desktop:settings'),
+  setTransferSpeedLimit: (value) => ipcRenderer.invoke('desktop:transfer-speed-limit', value),
   setGroupLooseFiles: (enabled) => ipcRenderer.invoke('desktop:group-loose-files', enabled),
   readClipboard: () => ipcRenderer.invoke('desktop:read-clipboard'),
   openFolder: (path) => ipcRenderer.invoke('desktop:open-folder', path),

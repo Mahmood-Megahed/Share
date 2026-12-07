@@ -1,8 +1,9 @@
+import { transferSpeedLimit } from './preferences';
 import { LanternStorage } from './android-plugins';
 import type { SourceTree } from '@lantern/transfer-core';
 import { sourcePreview } from './sources';
 export interface GuestDrop { ownerToken?: string; sha256?: string; token: string; urls: string[]; expiresAt: number; downloads?: number; running?: boolean; }
-const native = LanternStorage as unknown as { startGuestDrop(options: { handle: string; oneTime: boolean }): Promise<GuestDrop>; getGuestDropStatus(options: { token: string }): Promise<GuestDrop>; stopGuestDrop(options: { token: string }): Promise<void> };
+const native = LanternStorage as unknown as { startGuestDrop(options: { handle: string; oneTime: boolean; bytesPerSecond?: number }): Promise<GuestDrop>; getGuestDropStatus(options: { token: string }): Promise<GuestDrop>; stopGuestDrop(options: { token: string }): Promise<void> };
 export interface DropSession extends GuestDrop { status(): Promise<Partial<GuestDrop>>; stop(): Promise<void>; }
 export async function createGuestDrop(tree: SourceTree, android: boolean, oneTime: boolean): Promise<DropSession> {
   const entry = tree.manifest.entries.find((entry) => entry.kind === 'file');
@@ -12,7 +13,7 @@ export async function createGuestDrop(tree: SourceTree, android: boolean, oneTim
   if (android) {
     const handle = 'id' in source && typeof source.id === 'string' ? source.id : undefined;
     if (!handle) throw new Error('Native source unavailable');
-    drop = await native.startGuestDrop({ handle, oneTime });
+    drop = await native.startGuestDrop({ handle, oneTime, bytesPerSecond: transferSpeedLimit() });
   } else {
     const blob = sourcePreview(source);
     if (!blob || blob.size > 512 * 1024 * 1024) throw new Error('File exceeds 512 MiB');

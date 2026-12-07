@@ -12,6 +12,18 @@ const offer: LanStreamOffer = { version: 1, type: 'lan-stream.offer', from: peer
 const runtimes: ClientRuntime[] = [];
 beforeEach(() => { localStorage.clear(); vi.mocked(receiveLanHttp).mockReset(); });
 afterEach(() => { for (const runtime of runtimes.splice(0)) runtime.stop(); vi.restoreAllMocks(); });
+it.each([{ size: '100000000', limit: '100', automatic: true }, { size: '100000001', limit: '100', automatic: false }, { size: '500000000', limit: '500', automatic: true }, { size: '500000001', limit: '500', automatic: false }, { size: '9000000000', limit: 'unlimited', automatic: true }])('applies the trusted size cap at $size bytes with limit $limit', async ({ size, limit, automatic }) => {
+  localStorage.setItem('lantern.autoAcceptSizeLimit', limit);
+  const runtime = new ClientRuntime(); runtimes.push(runtime);
+  Object.assign(runtime, { client: { stop: () => {}, closeSession: () => {} }, endpoint: 'ws://127.0.0.1:8787/ws', snapshot: { ...runtime.getSnapshot(), devices: [peer], connectionMode: 'lan', connectionRoute: 'lan' } satisfies ClientSnapshot });
+  runtime.setAutoAcceptTrusted(true); runtime.setDeviceTrusted(peer.id, true);
+  const large = buildManifest([{ kind: 'file', fileIndex: 0, path: 'large.bin', size, mime: 'application/octet-stream' }]);
+  let answer: false | number[] | undefined;
+  vi.mocked(receiveLanHttp).mockImplementation(async (_client, _offer, _manifest, _endpoint, _signal, consent) => { answer = await consent(); });
+  const receiving = (runtime as unknown as { receiveHttp(offer: LanStreamOffer): Promise<void> }).receiveHttp({ ...offer, entries: [...large.entries], manifestHash: large.hash });
+  if (automatic) { await receiving; expect(answer).toEqual([0]); expect(runtime.getSnapshot().active?.autoAccepted).toBe(true); }
+  else { await vi.waitFor(() => expect(runtime.getSnapshot().incoming?.peer.id).toBe(peer.id)); runtime.decline(); await receiving; expect(answer).toBe(false); }
+});
 describe('HTTP auto-accept uses the saved LAN identity policy', () => {
   it.each(['saved', 'unknown', 'cloud-mode', 'cloud-route', 'revoked', 'revoked-during-prepare'] as const)('handles %s without bypassing consent', async (scenario) => {
     const runtime = new ClientRuntime(); runtimes.push(runtime);
