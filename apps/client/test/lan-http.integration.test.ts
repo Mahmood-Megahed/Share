@@ -192,7 +192,8 @@ it('preserves a nested folder through sender and receiver pauses, exact offsets,
     Object.defineProperty(file, 'webkitRelativePath', { value: path }); return file;
   }));
   const sessionId = randomUUID(); const transferId = randomUUID(); const signal = new AbortController().signal;
-  const sending = new HttpPauseController(); const receiving = new HttpPauseController(); const diskPause = new HttpPauseController();
+  const sending = new HttpPauseController(); const receiving = new HttpPauseController();
+  const diskPauses = new Map<string, HttpPauseController>();
   receiver.onMessage((message) => { if (message.type === 'lan-stream.control' && message.sessionId === sessionId) receiving.setPaused(message.paused); });
   sender.onMessage((message) => { if (message.type === 'lan-stream.control' && message.sessionId === sessionId) sending.setPaused(message.paused); });
   const diskProgress = new Set<(event: { operationId: string; bytes: number }) => void>();
@@ -201,22 +202,34 @@ it('preserves a nested folder through sender and receiver pauses, exact offsets,
   const downloadPaused = new Promise<void>((resolve) => { releaseDownloadPause = resolve; });
   const desktop = {
     hasDiskPath: () => false, getFreeSpaceBytes: async () => ({ bytes: '1000000000' }),
-    setHttpPaused: async (_id: string, paused: boolean) => { diskPause.setPaused(paused); },
+    setHttpPaused: async (id: string, paused: boolean) => { diskPauses.get(id)?.setPaused(paused); },
     cancel: async () => {},
     onProgress: (listener: (event: { operationId: string; bytes: number }) => void) => { diskProgress.add(listener); return () => { diskProgress.delete(listener); }; },
-    download: async (input: Parameters<DesktopBridge['download']>[0]) => ({ savedPath: await downloadToDisk(input, downloaded, signal, (bytes) => {
-      for (const listener of diskProgress) listener({ operationId: input.operationId, bytes });
-      if (!receiverPaused && bytes >= 524288 && bytes < Number(input.size)) {
-        receiverPaused = true; receiving.setPaused(true); diskPause.setPaused(true);
-        receiver.controlLanStream(senderId, sessionId, transferId, true); releaseDownloadPause();
-      }
-    }, layout, diskPause) }),
+    download: async (input: Parameters<DesktopBridge['download']>[0]) => {
+      const diskPause = new HttpPauseController(); diskPauses.set(input.operationId, diskPause);
+      const finishDuringUploadPause = !senderPaused;
+      try {
+        const savedPath = await downloadToDisk(input, downloaded, signal, (bytes) => {
+          for (const listener of diskProgress) listener({ operationId: input.operationId, bytes });
+          if (!receiverPaused && bytes >= 524288 && bytes < Number(input.size)) {
+            receiverPaused = true; receiving.setPaused(true);
+            receiver.controlLanStream(senderId, sessionId, transferId, true); releaseDownloadPause();
+          }
+        }, layout, diskPause);
+        // A completed small file can return while the rest of the batch is paused.
+        if (finishDuringUploadPause) {
+          await uploadPaused;
+          await vi.waitFor(() => expect(receiving.paused).toBe(true));
+        }
+        return { savedPath };
+      } finally { diskPauses.delete(input.operationId); }
+    },
   } satisfies Pick<DesktopBridge, 'hasDiskPath' | 'getFreeSpaceBytes' | 'setHttpPaused' | 'cancel' | 'onProgress' | 'download'>;
   vi.stubGlobal('window', { lanternDesktop: desktop });
   let senderPaused = false; let releaseUploadPause: () => void = () => {};
   const uploadPaused = new Promise<void>((resolve) => { releaseUploadPause = resolve; });
   HttpXhr.chunk = (loaded) => {
-    if (!senderPaused && loaded >= 524288) {
+    if (!senderPaused && loaded >= 3 * 1024 * 1024) {
       senderPaused = true; sending.setPaused(true);
       sender.controlLanStream(receiverId, sessionId, transferId, true); releaseUploadPause();
     }
@@ -240,6 +253,7 @@ it('preserves a nested folder through sender and receiver pauses, exact offsets,
   });
   expect((await readdir(uploaded)).some((path) => path.endsWith('.part'))).toBe(true);
   expect(uploadOffset).toBeLessThan(Number(first.size));
+  await vi.waitFor(() => expect(diskProgress.size).toBe(0));
   sender.controlLanStream(receiverId, sessionId, transferId, false); sending.setPaused(false);
   await downloadPaused;
   await vi.waitFor(() => expect(sending.paused).toBe(true));
@@ -249,7 +263,7 @@ it('preserves a nested folder through sender and receiver pauses, exact offsets,
     receiverOffset = Math.max(...await Promise.all(parts.map(async (path) => (await stat(join(downloaded, path))).size)));
     expect(receiverOffset).toBeGreaterThan(0);
   });
-  receiver.controlLanStream(senderId, sessionId, transferId, false); receiving.setPaused(false); diskPause.setPaused(false);
+  receiver.controlLanStream(senderId, sessionId, transferId, false); receiving.setPaused(false);
   await Promise.all([sent, received]);
   expect(HttpXhr.uploads.some((upload) => upload.offset === uploadOffset)).toBe(true);
   expect(ranges).toContain(`bytes=${receiverOffset}-`);
