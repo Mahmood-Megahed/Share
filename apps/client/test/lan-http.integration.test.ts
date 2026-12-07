@@ -342,3 +342,24 @@ it('pipelines four registered desktop streams through the real sender and receiv
   for (const file of links) expect(createHash('sha256').update(await readFile(file.savedPath!)).digest('hex')).toBe(createHash('sha256').update(new Uint8Array(await payloads[file.fileIndex]!.arrayBuffer())).digest('hex'));
   expect((await readdir(downloaded)).filter((path) => path.endsWith('.part'))).toEqual([]); expect(binaryFrames).toBe(0); await tree.close();
 }, 15_000);
+
+it('reports a user-canceled HTTP file as canceled, never failed or retryable, and removes its retained part', async () => {
+  vi.stubGlobal('XMLHttpRequest', HttpXhr); HttpXhr.slow = true;
+  const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' })); servers.push(server);
+  const endpoint = (await server.listen()).url;
+  const sender = await register(endpoint, 'Sender', () => {}), receiver = await register(endpoint, 'Receiver', () => {});
+  const receiverId = receiver.currentDevice!.id;
+  await vi.waitFor(() => expect(sender.currentDevices.some((peer) => peer.id === receiverId)).toBe(true));
+  receiver.onMessage((message) => { if (message.type === 'lan-stream.offer') receiver.respondLanStream(message.from, message.sessionId, message.transferId, true, [0]); });
+  const controller = new AbortController(); const sessionId = randomUUID();
+  const tree = selectFiles([new File([new Uint8Array(1048576)], 'cancel.bin')]);
+  let outcome: { completed: number[]; failed: number[]; canceled: number[] } | undefined;
+  HttpXhr.chunk = () => controller.abort(new DOMException('User canceled', 'AbortError'));
+  try {
+    await expect(sendLanHttp(sender, tree, receiverId, randomUUID(), sessionId, endpoint, controller.signal, { progress: () => {}, state: () => {}, batch: (value) => { outcome = value; } })).rejects.toThrow('User canceled');
+    expect(outcome).toEqual({ completed: [], failed: [], canceled: [0] });
+    sender.closeSession(receiverId, sessionId);
+    await vi.waitFor(() => expect(server.streams.activeSessions).toBe(0)); await server.streams.settle();
+    expect(HttpXhr.uploads).toHaveLength(1);
+  } finally { await tree.close(); }
+});

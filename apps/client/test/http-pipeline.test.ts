@@ -42,6 +42,15 @@ describe('HTTP file pipeline', () => {
     pause.setPaused(false); await run; expect(started).toEqual([0, 1]);
   });
 
+  it('finishes healthy files after a failed file and reports only failed indices for retry', async () => {
+    const completed: number[] = []; const failed: number[] = [];
+    await runHttpFiles(files([1, 1, 1, 1, 1, 1]), new AbortController().signal, new HttpPauseController(), async (file) => {
+      if (file.fileIndex === 1 || file.fileIndex === 4) throw new Error('Source unavailable');
+      completed.push(file.fileIndex);
+    }, 4, (file) => { failed.push(file.fileIndex); });
+    expect(completed.sort()).toEqual([0, 2, 3, 5]); expect(failed.sort()).toEqual([1, 4]);
+  });
+
   it('aborts sibling streams on failure and waits for their cleanup before rejecting', async () => {
     const gate = deferred(); const cleaned: number[] = [];
     const run = runHttpFiles(files([1, 1, 1, 1, 1]), new AbortController().signal, new HttpPauseController(), async (file, signal) => {

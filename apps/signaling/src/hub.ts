@@ -22,7 +22,7 @@ interface Peer {
 }
 interface Ticket { ownerId: string; code: string; token: string; expiresAt: number; }
 interface PendingPair { id: string; ticket: Ticket; joinerId: string; expiresAt: number; }
-interface Session { id: string; initiator: string; receiver: string; answered: boolean; updatedAt: number; relayPeers?: Set<string>; streamTransferId?: string; paused?: boolean; }
+interface Session { id: string; initiator: string; receiver: string; answered: boolean; updatedAt: number; relayPeers?: Set<string>; streamTransferId?: string; disconnectedAt?: number; paused?: boolean; }
 
 const tokenHash = (token: string): string => createHash('sha256').update(token).digest('hex');
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -146,6 +146,7 @@ export class SignalingHub {
       case 'lan-stream.create': void this.createStream(peer, message); break;
       case 'lan-stream.respond': this.respondStream(peer, message); break;
       case 'lan-stream.publish': this.publishStream(peer, message); break;
+      case 'lan-stream.failed': this.failedStream(peer, message); break;
       case 'lan-stream.control': this.controlStream(peer, message); break;
       case 'lan-stream.received': this.receivedStream(peer, message); break;
       case 'relay.open': this.openRelay(peer, message.to, message.sessionId); break;
@@ -189,6 +190,8 @@ export class SignalingHub {
     const devices = this.visible(peer).flatMap((entry) => entry.device === undefined ? [] : [entry.device]);
     this.sendPresence(peer, devices);
     this.broadcastDevice(peer);
+    for (const session of this.sessions.values()) if (session.streamTransferId && [session.initiator, session.receiver].includes(peer.id) && this.peers.has(session.initiator) && this.peers.has(session.receiver)) delete session.disconnectedAt;
+    for (const message of this.streams?.replay(peer.id) ?? []) if (this.sessions.has('sessionId' in message ? message.sessionId : '')) this.send(peer, message);
   }
 
   private sendPresence(peer: Peer, devices: Device[]): void {
@@ -450,10 +453,17 @@ export class SignalingHub {
     const registeredDisk = this.streams?.diskSource(message.sourceUrl, peer.id, message.to, message.fileIndex, message.sha256) === true;
     const diskSource = registeredDisk || /^\/api\/lan-stream\/[A-Za-z0-9_-]{32}$/u.test(url.pathname) && host === peer.address && url.searchParams.get('peer') === message.to && url.searchParams.get('fileIndex') === String(message.fileIndex) && /^[0-9a-f-]{36}$/u.test(url.searchParams.get('sessionId') ?? '');
     const validSource = url.protocol === 'http:' && !url.username && !url.password && !url.hash && !['127.0.0.1', 'localhost', '[::1]'].includes(host) && isLocalAddress(host) && (nativeDrop || diskSource);
-    if (!session || session.initiator !== peer.id || session.receiver !== message.to || !receiver || !this.canReach(peer, receiver) || !validSource || !this.streams?.publish(session.id, peer.id, message.transferId, message.fileIndex, message.sha256)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid native direct pull'); return; }
+    if (!session || session.initiator !== peer.id || session.receiver !== message.to || !receiver || !this.canReach(peer, receiver) || !validSource || !this.streams?.publish(session.id, peer.id, message.transferId, message.fileIndex, message.sha256, url.href)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid native direct pull'); return; }
     session.updatedAt = Date.now();
     if (registeredDisk && receiver.localAddress && !['127.0.0.1', '::1'].includes(receiver.localAddress)) url.hostname = receiver.localAddress;
     this.send(receiver, { version: 1, type: 'lan-stream.complete', from: peer.id, sessionId: session.id, transferId: message.transferId, fileIndex: message.fileIndex, sha256: message.sha256, sourceUrl: url.href });
+  }
+
+  private failedStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.failed' }>): void {
+    const session = this.sessions.get(message.sessionId); const other = this.peers.get(message.to);
+    if (!session?.answered || session.streamTransferId !== message.transferId || !other || !this.canReach(peer, other) || !((session.initiator === peer.id && session.receiver === other.id) || (session.receiver === peer.id && session.initiator === other.id)) || !this.streams?.fail(session.id, peer.id, message.transferId, message.fileIndex)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid HTTP file failure'); return; }
+    session.updatedAt = Date.now();
+    this.send(other, { version: 1, type: 'lan-stream.failed', from: peer.id, sessionId: session.id, transferId: message.transferId, fileIndex: message.fileIndex });
   }
 
   private controlStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.control' }>): void {
@@ -587,7 +597,7 @@ export class SignalingHub {
       if (now >= ticket.expiresAt || pending !== undefined && now >= pending.expiresAt) this.cancelPeerPairs(ticket.ownerId, 'pair.expired');
     }
     for (const session of this.sessions.values()) {
-      if (!session.paused && !session.relayPeers?.size && now - session.updatedAt > (session.streamTransferId ? 20 * 60_000 : 90000)) {
+      if (session.disconnectedAt !== undefined && now - session.disconnectedAt >= 25_000 || !session.paused && !session.relayPeers?.size && now - session.updatedAt > (session.streamTransferId ? 20 * 60_000 : 90000)) {
         this.sessions.delete(session.id);
         this.streams?.cancel(session.id, true);
         for (const [targetId, from] of [[session.initiator, session.receiver], [session.receiver, session.initiator]] as const) {
@@ -626,6 +636,7 @@ export class SignalingHub {
     }
     for (const session of this.sessions.values()) {
       if (session.initiator === peer.id || session.receiver === peer.id) {
+        if (!this.stopping && session.streamTransferId && session.answered) { session.disconnectedAt ??= Date.now(); continue; }
         this.rememberClosedRelay(session);
         this.sessions.delete(session.id);
         this.streams?.cancel(session.id, true);

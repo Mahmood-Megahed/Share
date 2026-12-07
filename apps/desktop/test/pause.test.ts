@@ -1,11 +1,35 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HttpPauseController } from '@lantern/transfer-core';
 import { expect, it, vi } from 'vitest';
 import { downloadToDisk } from '../src/downloads';
+
+it('announces reconnection after a TCP reset, resumes the retained offset and verifies the final bytes', async () => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-blip-')));
+  const bytes = Buffer.alloc(1024 * 1024, 73); const ranges: string[] = []; const states: boolean[] = [];
+  const server = createServer((request, response) => {
+    const range = request.headers.range ?? ''; ranges.push(range);
+    const offset = range ? Number(range.slice(6, -1)) : 0;
+    response.writeHead(offset ? 206 : 200, { 'Content-Length': bytes.length - offset, ...(offset ? { 'Content-Range': `bytes ${offset}-${bytes.length - 1}/${bytes.length}` } : {}) });
+    if (ranges.length === 1) response.write(bytes.subarray(0, 65536)); else response.end(bytes.subarray(offset));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); if (!address || typeof address === 'string') throw new Error('No server');
+  const controller = new AbortController();
+  try {
+    const saved = await downloadToDisk({ operationId: 'blip', url: `http://127.0.0.1:${address.port}/drop/${'a'.repeat(32)}`, path: 'file.bin', size: String(bytes.length), sha256: createHash('sha256').update(bytes).digest('hex') }, directory, controller.signal, (received) => { if (ranges.length === 1 && received === 65536) server.closeAllConnections(); }, undefined, new HttpPauseController(), 'auto-rename', (value) => states.push(value));
+    expect(states).toContain(true); expect(states.at(-1)).toBe(false);
+    expect(ranges).toEqual(['', 'bytes=65536-']);
+    expect(await readFile(saved)).toEqual(bytes);
+    expect((await readdir(directory)).filter((path) => path.endsWith('.part'))).toEqual([]);
+  } finally {
+    controller.abort(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 it('resumes an existing empty part when paused before the first response byte and cleans it on completion', async () => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-empty-pause-')));

@@ -187,6 +187,9 @@ export class SignalingClient implements SignalingPort {
   publishLanStream(to: string, sessionId: string, transferId: string, fileIndex: number, sha256: string, sourceUrl: string): void {
     this.send({ version: 1, type: 'lan-stream.publish', to, sessionId, transferId, fileIndex, sha256, sourceUrl });
   }
+  failLanStream(to: string, sessionId: string, transferId: string, fileIndex: number): void {
+    this.send({ version: 1, type: 'lan-stream.failed', to, sessionId, transferId, fileIndex });
+  }
   controlLanStream(to: string, sessionId: string, transferId: string, paused: boolean): void {
     this.send({ version: 1, type: 'lan-stream.control', to, sessionId, transferId, paused });
   }

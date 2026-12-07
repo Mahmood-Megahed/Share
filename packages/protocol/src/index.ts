@@ -92,6 +92,7 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.respond"), transferId: UuidSchema, accept: z.boolean(), acceptedFileIndices: z.array(uint32).min(1).max(4096).optional() }),
   z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.publish"), transferId: UuidSchema, fileIndex: uint32, sha256: z.string().regex(/^[0-9a-f]{64}$/u), sourceUrl: z.string().url().max(512) }),
   z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.received"), transferId: UuidSchema, fileIndex: uint32, sha256: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.failed"), transferId: UuidSchema, fileIndex: uint32 }),
   z.strictObject({ ...envelope, ...outboundSession, type: z.literal("lan-stream.control"), transferId: UuidSchema, paused: z.boolean() }),
   z.strictObject({ ...envelope, type: z.literal("rename"), name: DeviceNameSchema }),
   z.strictObject({ ...envelope, type: z.literal("pair.create") }),
@@ -139,6 +140,7 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 export const ServerMessageSchema = z.discriminatedUnion("type", [
+  z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.failed"), transferId: UuidSchema, fileIndex: uint32 }),
   z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.control"), transferId: UuidSchema, paused: z.boolean() }),
   z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.offer"), transferId: UuidSchema, token: z.string().length(32).regex(/^[A-Za-z0-9_-]{32}$/u), urls: z.array(z.string().url()).min(1).max(16), entries: z.array(entrySchema).min(1).max(4096), manifestHash: z.string().length(64).regex(/^[0-9a-f]{64}$/u) }),
   z.strictObject({ ...envelope, ...inboundSession, type: z.literal("lan-stream.response"), transferId: UuidSchema, accept: z.boolean(), acceptedFileIndices: z.array(uint32).min(1).max(4096).optional() }),

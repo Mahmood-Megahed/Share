@@ -2,7 +2,7 @@ import type { HttpPauseController } from './http-pause.js';
 
 const LARGE_FILE_BYTES = 16n * 1024n * 1024n;
 
-export async function runHttpFiles<T extends { size: string }>(files: readonly T[], signal: AbortSignal, pause: HttpPauseController, operation: (file: T, signal: AbortSignal) => Promise<void>, concurrency: 1 | 4 = 4): Promise<void> {
+export async function runHttpFiles<T extends { size: string }>(files: readonly T[], signal: AbortSignal, pause: HttpPauseController, operation: (file: T, signal: AbortSignal) => Promise<void>, concurrency: 1 | 4 = 4, onFailure?: (file: T, error: unknown) => void): Promise<void> {
   const failed = new AbortController();
   const combined = AbortSignal.any([signal, failed.signal]);
   let cursor = 0;
@@ -18,7 +18,10 @@ export async function runHttpFiles<T extends { size: string }>(files: readonly T
         if (cursor >= end) return;
         const file = files[cursor++]!;
         try { await operation(file, combined); }
-        catch (error) { failed.abort(error); throw error; }
+        catch (error) {
+          if (onFailure && !combined.aborted) onFailure(file, error);
+          else { failed.abort(error); throw error; }
+        }
       }
     };
     // Drain every sibling before disposing listeners, sources or destinations.

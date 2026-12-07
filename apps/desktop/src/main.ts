@@ -209,7 +209,7 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const controller = new AbortController(); operations.set(request.operationId, controller);
     const pause = new HttpPauseController(); pauses.set(request.operationId, pause);
     try {
-      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause, duplicatePolicy);
+      const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause, duplicatePolicy, (reconnecting) => window?.webContents.send('desktop:progress', { operationId: request.operationId, reconnecting }));
       return { savedPath };
     } finally { operations.delete(request.operationId); pauses.delete(request.operationId); }
   });

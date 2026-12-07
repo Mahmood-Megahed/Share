@@ -1,4 +1,4 @@
-import { safeRelativePath } from '@lantern/protocol';
+import { safeRelativePath, type ServerMessage } from '@lantern/protocol';
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rm, stat, statfs } from 'node:fs/promises';
@@ -14,7 +14,7 @@ import type { Config } from './config.js';
 const STREAM_TTL_MS = 20 * 60 * 1000;
 const MAX_FILE_BYTES = 1n << 40n;
 export interface LanStreamFile { fileIndex: number; path: string; size: string; mime: string; }
-interface FileState extends LanStreamFile { pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; skipped?: boolean; savePath?: string; }
+interface FileState extends LanStreamFile { failed?: boolean; sourceUrl?: string; pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; skipped?: boolean; savePath?: string; }
 interface StreamSession { diskOnly: boolean; paused?: boolean; layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
 export interface StreamEvent { sessionId: string; transferId: string; senderId: string; receiverId: string; fileIndex: number; bytes?: string; sha256?: string; }
 const privateIpv4 = (value: string): boolean => {
@@ -90,17 +90,38 @@ export class LanStreamManager {
     session.accepted = new Set(selected); session.expiresAt = Date.now() + STREAM_TTL_MS;
     return [...selected];
   }
-  publish(sessionId: string, senderId: string, transferId: string, index: number, sha256: string): boolean {
+  publish(sessionId: string, senderId: string, transferId: string, index: number, sha256: string, sourceUrl?: string): boolean {
     const session = [...this.sessions.values()].find((entry) => entry.sessionId === sessionId && entry.senderId === senderId && entry.transferId === transferId);
     const file = session?.files.get(index);
     if (!session?.accepted?.has(index) || !file || file.uploading || file.sha256) return false;
+    if (sourceUrl) file.sourceUrl = sourceUrl;
     file.sha256 = sha256; file.uploading = true; session.expiresAt = Date.now() + STREAM_TTL_MS; return true;
+  }
+  fail(sessionId: string, peerId: string, transferId: string, fileIndex: number): boolean {
+    const session = [...this.sessions.values()].find((entry) => entry.sessionId === sessionId && entry.transferId === transferId);
+    const file = session?.files.get(fileIndex);
+    if (!session || !file || ![session.senderId, session.receiverId].includes(peerId) || !session.accepted?.has(fileIndex) || file.received) return false;
+    file.failed = true; return true;
   }
   received(sessionId: string, receiverId: string, transferId: string, fileIndex: number, sha256: string): boolean {
     const session = [...this.sessions.values()].find((entry) => entry.sessionId === sessionId && entry.receiverId === receiverId && entry.transferId === transferId);
     const file = session?.files.get(fileIndex);
     if (!session?.accepted?.has(fileIndex) || !file || !file.sha256 || file.sha256 !== sha256 || file.received) return false;
     file.received = true; return true;
+  }
+  replay(peerId: string): ServerMessage[] {
+    const messages: ServerMessage[] = [];
+    for (const session of this.sessions.values()) {
+      if (![session.senderId, session.receiverId].includes(peerId)) continue;
+      const from = peerId === session.senderId ? session.receiverId : session.senderId;
+      for (const file of session.files.values()) {
+        const base = { version: 1 as const, from, sessionId: session.sessionId, transferId: session.transferId, fileIndex: file.fileIndex };
+        if (file.failed) messages.push({ ...base, type: 'lan-stream.failed' });
+        else if (file.sha256 && peerId === session.receiverId && !file.received) messages.push({ ...base, type: 'lan-stream.complete', sha256: file.sha256, ...(file.sourceUrl ? { sourceUrl: file.sourceUrl } : {}) });
+        else if (file.sha256 && peerId === session.senderId && file.received) messages.push({ ...base, type: 'lan-stream.received', sha256: file.sha256 });
+      }
+    }
+    return messages;
   }
   handle(request: IncomingMessage, response: ServerResponse): boolean {
     if (!request.url?.split('?')[0]?.startsWith('/api/lan-stream/')) return false;

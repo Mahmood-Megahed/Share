@@ -5,7 +5,7 @@ import { autoCopyReceivedText } from './text-ux';
 import { preflightNativeStorage } from './storage-preflight';
 import { readTrustedDevices, saveTrustedDevices, shouldAutoAcceptTrusted, type TrustedDevice } from './trusted-devices';
 export { shouldAutoAcceptTrusted } from './trusted-devices';
-import { sendLanHttp, receiveLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from './lan-stream';
+import { HttpBatchError, sendLanHttp, receiveLanHttp, streamManifest, type HttpBatchResult, type HttpDownload, type LanStreamOffer } from './lan-stream';
 import type { ReceivedFile } from './storage';
 import { PeerPresence } from './peer-presence';
 import { leaseSourceTree, TransferQueue, type QueuedTransfer, type QueueOutcome, type QueueResult } from './transfer-queue';
@@ -14,7 +14,7 @@ import { ClientResumeJournal } from './resume-journal';
 import { InsufficientStorageError, updateTransferTitle } from './transfer-presentation';
 import { LanternStorage } from './android-plugins';
 import { SignalingClient, validateEndpoint, type ConnectionStatus, type Device, type DeviceProfile, type ServerMessage } from '@lantern/client-sdk';
-import { connectTransferPeer, sanitizeTransportError, randomTransferId, createTextTree, isTextManifest, TextDestination, TEXT_DROP_MIME, type WritableDestination, type IncomingTransfer, type Manifest, type ProgressSnapshot, type SourceTree, type TransferState } from '@lantern/transfer-core';
+import { createSourceTree, connectTransferPeer, sanitizeTransportError, randomTransferId, createTextTree, isTextManifest, TextDestination, TEXT_DROP_MIME, type WritableDestination, type IncomingTransfer, type Manifest, type ProgressSnapshot, type SourceTree, type SourceTreeEntry, type TransferState } from '@lantern/transfer-core';
 import { createStorageAdapter } from './platform';
 import { createTransferService, type AndroidTransferServiceAdapter } from './android-transfer-service';
 import { cloudServerUrl, connectionRoute, defaultServerUrl, nativeAndroid, readConnectionMode, readServerOverride, saveServerUrl, type ConnectionMode, type ConnectionRoute } from './server-url';
@@ -30,7 +30,7 @@ export const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostSta
 export type ProblemKey = keyof typeof words.en;
 export type HistoryStatus = 'complete' | 'cancelled' | 'declined' | 'interrupted' | 'partial-failure' | 'failed';
 export interface TransferSummary { files?: { path: string; size: string }[]; kind?: 'text'; text?: string; fileCount: number; folderCount: number; primaryName: string; totalBytes: string; }
-export interface TransferView extends TransferSummary { startedAt?: number; finishedAt?: number; retryable?: boolean; autoAccepted?: boolean; savedPaths?: string[]; skippedPaths?: string[]; acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; paused?: boolean; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
+export interface TransferView extends TransferSummary { batch?: HttpBatchResult; startedAt?: number; finishedAt?: number; retryable?: boolean; autoAccepted?: boolean; savedPaths?: string[]; skippedPaths?: string[]; acceptedFileIndices?: readonly number[]; receivedFiles?: readonly ReceivedFile[]; httpDownloads?: HttpDownload[]; transportKind?: 'p2p' | 'lan-tcp' | 'lan-http' | undefined; id: string; peer: Device; direction: 'send' | 'receive'; state: TransferState | 'connecting'; paused?: boolean; reconnecting?: boolean; resumable?: boolean; detail?: string; progress: ProgressSnapshot | null; verified: boolean; downloadUrl?: string; publishedUri?: string; mimeType?: string; }
 export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt: number; }
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
 export interface TransferHistoryEntry extends TransferSummary { transport?: 'LAN HTTP' | 'P2P' | 'LAN TCP'; averageSpeed?: number; savedPaths?: string[]; skippedPaths?: string[]; id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
@@ -376,7 +376,11 @@ export class ClientRuntime implements ClientModel {
     this.patch({ profile: { ...this.snapshot.profile, name } });
     try { if (this.client?.connectionStatus === 'online') this.client.rename(name); } catch { this.patch({ problem: 'failed' }); }
   }
-  dismiss(): void { this.patch({ problem: null }); }
+  dismiss(): void {
+    const id = this.snapshot.active?.id;
+    if (id) { const payload = this.retryPayloads.get(id); this.retryPayloads.delete(id); void payload?.tree.close(); this.queue.markRetried(id); this.active({ retryable: false }); }
+    this.patch({ problem: null });
+  }
   decline(): void { this.consent?.(false); }
   async accept(acceptedFileIndices?: number[]): Promise<void> {
     const incoming = this.snapshot.incoming;
@@ -481,7 +485,7 @@ export class ClientRuntime implements ClientModel {
       if (this.httpSession?.sessionId !== message.sessionId) void this.receiveHttp(message);
       return;
     }
-    if (message.type === 'session.closed' && message.sessionId === this.httpSession?.sessionId && this.busy()) { this.fail(); return; }
+    if (message.type === 'session.closed' && message.sessionId === this.httpSession?.sessionId) return;
     if (message.type === 'pair.created') this.patch({ pairTicket: { code: message.code, expiresAt: message.expiresAt, qrPayload: message.qrPayload }, pairMessage: null });
     else if (message.type === 'pair.request') this.patch({ pairRequest: { requestId: message.requestId, from: message.from, expiresAt: message.expiresAt } });
     else if (message.type === 'pair.pending') this.patch({ pairPending: { requestId: message.requestId, expiresAt: message.expiresAt }, pairMessage: 'pairPending' });
@@ -562,10 +566,10 @@ export class ClientRuntime implements ClientModel {
       }, (progress) => {
         if (generation === this.generation && !this.httpPause?.paused) { this.active({ progress, state: progress.state, ...this.summary(manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
       }, (downloads, published) => {
-        if (generation === this.generation) this.active({ state: 'complete', verified: true, httpDownloads: downloads, ...(published ? { publishedUri: published.uri, mimeType: published.mime } : {}) });
-      }, pause, (lastTransferTiming) => { this.patch({ lastTransferTiming }); });
+        if (generation === this.generation) this.active({ state: this.snapshot.active?.batch?.failed.length ? 'partial-failure' : 'complete', verified: !this.snapshot.active?.batch?.failed.length, httpDownloads: downloads, ...(published ? { publishedUri: published.uri, mimeType: published.mime } : {}) });
+      }, pause, (lastTransferTiming) => { this.patch({ lastTransferTiming }); }, (reconnecting) => { if (generation === this.generation) this.active({ reconnecting }); }, (batch) => { if (generation === this.generation) this.active({ batch }); });
       void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
-    } catch (error) { if (generation === this.generation && !controller.signal.aborted) { this.active({ detail: error instanceof Error ? error.message.slice(0, 240) : 'LAN host unreachable. Check Wi-Fi and firewall access to port 8787.' }); this.patch({ lastTransportError: sanitizeTransportError(error) }); this.fail(); } }
+    } catch (error) { if (generation === this.generation && !controller.signal.aborted) { this.active({ state: error instanceof HttpBatchError && error.result.completed.length ? 'partial-failure' : 'failed', verified: false, reconnecting: false, detail: error instanceof Error ? error.message.slice(0, 240) : 'Direct LAN HTTP failed' }); this.patch({ lastTransportError: sanitizeTransportError(error), problem: 'connectionFailed' }); } }
     finally { if (generation === this.generation) this.release(); }
   }
   private summary(manifest: Manifest | undefined, acceptedFileIndices?: readonly number[]): TransferSummary {
@@ -752,6 +756,7 @@ export class ClientRuntime implements ClientModel {
     this.sourceTree = tree;
     const token = this.generation;
     let result: QueueResult = { status: 'cancelled' };
+    let failedIndices: number[] | undefined;
     const abort = () => { if (this.snapshot.active?.id === id) this.cancel(); };
     signal.addEventListener('abort', abort, { once: true });
     try {
@@ -768,6 +773,8 @@ export class ClientRuntime implements ClientModel {
         await sendLanHttp(client, tree, device.id, id, sessionId, this.endpoint, controller.signal, {
           timing: (lastTransferTiming) => { this.patch({ lastTransferTiming }); },
           state: (state) => this.active({ state }),
+          reconnecting: (reconnecting) => { if (token === this.generation) this.active({ reconnecting }); },
+          batch: (batch) => { if (token === this.generation) this.active({ batch }); },
           progress: (progress) => {
             if (token === this.generation && !this.httpPause?.paused) { this.active({ progress, state: progress.state, ...this.summary(tree.manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
           },
@@ -779,13 +786,24 @@ export class ClientRuntime implements ClientModel {
       }
       if (token === this.generation) this.active({ state: 'complete', verified: true });
       void this.transferService?.stop().catch(() => undefined);
-    } catch (error) { if (token === this.generation && !this.snapshot.active?.resumable) { this.active({ detail: error instanceof Error ? error.message.slice(0, 240) : 'LAN host unreachable. Check Wi-Fi and firewall access to port 8787.' }); this.patch({ lastTransportError: sanitizeTransportError(error) }); this.fail(); } }
+    } catch (error) {
+      if (token === this.generation && !this.snapshot.active?.resumable) {
+        if (error instanceof HttpBatchError) failedIndices = error.result.failed;
+        this.active({ state: error instanceof HttpBatchError && error.result.completed.length ? 'partial-failure' : 'failed', reconnecting: false, detail: error instanceof Error ? error.message.slice(0, 240) : 'Direct LAN HTTP failed' });
+        this.patch({ lastTransportError: sanitizeTransportError(error), problem: 'connectionFailed' });
+      }
+    }
     finally {
       if (this.snapshot.active?.id === id && this.snapshot.active.resumable) {
         await new Promise<void>((resolve) => { const unsubscribe = this.subscribe(() => { if (!this.snapshot.active?.resumable) { unsubscribe(); resolve(); } }); });
       }
       if (this.snapshot.active?.id === id && ['failed', 'interrupted', 'partial-failure'].includes(this.snapshot.active.state)) {
-        this.retryPayloads.set(id, { tree: leaseSourceTree(tree), peer: device });
+        const failedFiles = tree.manifest.entries.filter((entry) => entry.kind === 'file' && failedIndices?.includes(entry.fileIndex));
+        const retryTree = failedIndices ? createSourceTree(tree.manifest.entries.flatMap<SourceTreeEntry>((entry) => {
+          if (entry.kind === 'directory') return failedFiles.some((file) => file.path.startsWith(entry.path + '/')) ? [{ kind: 'directory' as const, path: entry.path }] : [];
+          return failedIndices?.includes(entry.fileIndex) ? [{ kind: 'file' as const, path: entry.path, mime: entry.mime, source: tree.sources[entry.fileIndex]! }] : [];
+        })) : tree;
+        this.retryPayloads.set(id, { tree: leaseSourceTree(retryTree), peer: device });
         while (this.retryPayloads.size > 8) {
           const oldest = this.retryPayloads.keys().next().value;
           if (!oldest) break;

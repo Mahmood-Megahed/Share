@@ -40,7 +40,7 @@ export interface DesktopBridge {
   setHttpPaused(operationId: string, paused: boolean): Promise<void>;
   setTransferPaused(paused: boolean): Promise<void>;
   cancel(operationId: string): Promise<void>;
-  onProgress(callback: (progress: { operationId: string; bytes: number }) => void): () => void;
+  onProgress(callback: (progress: { operationId: string; bytes: number; reconnecting?: boolean }) => void): () => void;
 }
 declare global { interface Window { lanternDesktop?: DesktopBridge; } }
 export function desktopBridge(): DesktopBridge | undefined { return typeof window === 'undefined' ? undefined : window.lanternDesktop; }
