@@ -226,6 +226,7 @@ describe('receive file selection and downloads', () => {
     const active = { id: 'multiple', peer: device, direction: 'receive', state: 'complete', primaryName: 'a.txt', fileCount: 2, folderCount: 0, totalBytes: '2', verified: true, progress: null, downloadUrl: '/zip', receivedFiles: ['a.txt', 'b.txt'].map((name, fileIndex) => ({ fileIndex, path: name, name, size: 1, mime: 'text/plain', file: new File(['x'], name, { type: 'text/plain' }) })) } as TransferView;
     const view = render(<App runtime={model({ active })} />);
     expect(screen.getByRole('link', { name: downloadAll }).getAttribute('href')).toBe('/zip');
+    fireEvent.click(screen.getByRole('button', { name: language === 'en' ? 'View received files (2)' : 'عرض الملفات المستلمة (2)' }));
     expect((await screen.findByRole('link', { name: downloadFile })).getAttribute('download')).toBe('b.txt');
     view.unmount(); expect(revoke).toHaveBeenCalledTimes(2);
   });

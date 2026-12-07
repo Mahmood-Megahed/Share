@@ -1,3 +1,6 @@
+import { looseBatchFolder } from '@lantern/protocol';
+import { readPreference } from './preferences';
+import type { HttpDownload } from './lan-stream';
 import { checkAvailableStorage } from './transfer-presentation';
 import { normalizeRelativePath, type CommitReceipt, type FileResumeRecord, type FileEntry, type IncomingTransfer, type ReadableSource, type SinkCapabilities, type SinkOpenContext, type WritableDestination, type WritableSink, createSourceTree, type SourceTree, type SourceTreeEntry } from '@lantern/transfer-core';
 import { LanternStorage, type AndroidStoragePlugin, type NativeSourceEntry } from './android-plugins';
@@ -95,7 +98,7 @@ class AndroidWritableSink implements WritableSink {
   private operation: Promise<CommitReceipt> | undefined;
   private closing: Promise<void> | undefined;
 
-  constructor(target: NativeDestination, private readonly size: bigint, private readonly mime: string, private readonly plugin: AndroidStoragePlugin, private readonly receiptPath: string, private readonly onPublished: (file: { uri: string; mime: string }) => void, startOffset = 0n) {
+  constructor(target: NativeDestination, private readonly size: bigint, private readonly mime: string, private readonly plugin: AndroidStoragePlugin, private readonly receiptPath: string, private readonly onPublished: (file: { uri: string; mime: string; path: string }) => void, startOffset = 0n) {
     this.id = target.handle;
     this.accepted = startOffset;
   }
@@ -182,7 +185,7 @@ class AndroidWritableSink implements WritableSink {
         throwIfAborted(signal);
         if (!receipt.path || receipt.size !== expected.size.toString() || receipt.sha256 !== expected.sha256) throw new Error('Native destination returned an invalid commit receipt');
         this.state = 'committed';
-        if (receipt.uri) this.onPublished({ uri: receipt.uri, mime: this.mime });
+        if (receipt.uri) this.onPublished({ uri: receipt.uri, mime: this.mime, path: receipt.path });
         return { path: this.receiptPath, size: expected.size, sha256: expected.sha256 };
       } catch (error) {
         await this.plugin.abortDestination({ handle: this.id }).catch(() => undefined);
@@ -232,6 +235,8 @@ export class AndroidStorageAdapter implements WritableDestination {
   });
   get destination(): WritableDestination { return this; }
   historyFile: { uri: string; mime: string } | undefined;
+  readonly savedFiles: HttpDownload[] = [];
+  private batchFolder: string | undefined;
   private acceptedFileIndices: ReadonlySet<number> | undefined;
 
   constructor(private readonly plugin: AndroidStoragePlugin = LanternStorage) {}
@@ -244,6 +249,10 @@ export class AndroidStorageAdapter implements WritableDestination {
     const required = selected ? files.reduce((total, file) => total + (selected.has(file.fileIndex) ? BigInt(file.size) : 0n), 0n) : offer.manifest.totalBytes;
     const { bytes } = await this.plugin.getAvailableStorageBytes();
     checkAvailableStorage(required * 2n, BigInt(bytes));
+    throwIfAborted(offer.signal);
+    const paths = files.filter((file) => !selected || selected.has(file.fileIndex)).map((file) => file.path);
+    const requested = looseBatchFolder(paths, readPreference('groupLooseFiles') !== 'false');
+    this.batchFolder = requested ? (await this.plugin.reserveReceiveFolder?.({ name: requested }))?.folder ?? requested : undefined;
     throwIfAborted(offer.signal);
     this.acceptedFileIndices = selected;
   }
@@ -261,9 +270,9 @@ export class AndroidStorageAdapter implements WritableDestination {
     throwIfAborted(signal);
     if (this.acceptedFileIndices && !this.acceptedFileIndices.has(entry.fileIndex)) throw new Error('Native file was not selected');
     const path = normalizeRelativePath(entry.path);
-    const target = context.resume ? await this.plugin.reopenDestination({ handle: context.resume.sinkId, offset: context.startOffset.toString() }) : await this.plugin.createDestination({ path, size: entry.size, mime: entry.mime });
+    const target = context.resume ? await this.plugin.reopenDestination({ handle: context.resume.sinkId, offset: context.startOffset.toString() }) : await this.plugin.createDestination({ path: this.batchFolder ? `${this.batchFolder}/${path}` : path, size: entry.size, mime: entry.mime });
     if (!target.handle || !target.path) throw new Error('Native destination handle is missing');
-    const sink = new AndroidWritableSink(target, BigInt(entry.size), entry.mime, this.plugin, path, (file) => { this.historyFile ??= file; }, context.startOffset);
+    const sink = new AndroidWritableSink(target, BigInt(entry.size), entry.mime, this.plugin, path, (file) => { this.historyFile ??= { uri: file.uri, mime: file.mime }; this.savedFiles.push({ fileIndex: entry.fileIndex, name: entry.path, size: entry.size, mime: entry.mime, savedPath: file.uri, folderPath: file.path.slice(0, file.path.lastIndexOf('/')), url: '', sha256: '' }); }, context.startOffset);
     if (signal?.aborted) {
       await sink.abort({ preserveCheckpoint: false });
       throwIfAborted(signal);

@@ -391,6 +391,36 @@ class LanternStoragePlugin : Plugin() {
         }
     }
 
+    private val batchFolders = ConcurrentHashMap.newKeySet<String>()
+
+    @PluginMethod
+    fun reserveReceiveFolder(call: PluginCall) {
+        val name = call.getString("name") ?: return call.reject("Missing batch folder")
+        if (!name.matches(Regex("LanShare-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}"))) return call.reject("Invalid batch folder")
+        io.execute {
+            try {
+                synchronized(STORAGE_LOCK) {
+                    check(batchFolders.size < MAX_ENTRIES) { "Too many batch folders" }
+                    for (suffix in 0 until MAX_COLLISIONS) {
+                        val candidate = name + if (suffix == 0) "" else " ($suffix)"
+                        if (batchFolders.contains(candidate)) continue
+                        val exists = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val relative = "${Environment.DIRECTORY_DOWNLOADS}/LanShare/$candidate/"
+                            context.contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID),
+                                "${MediaStore.MediaColumns.RELATIVE_PATH}=?", arrayOf(relative), null)?.use(Cursor::moveToFirst) == true ||
+                                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "LanShare/$candidate").exists()
+                        } else !File(downloadsRoot(), candidate).mkdir()
+                        if (exists) continue
+                        batchFolders.add(candidate)
+                        call.resolve(JSObject().put("folder", candidate))
+                        return@execute
+                    }
+                    throw IllegalStateException("Too many folder collisions")
+                }
+            } catch (error: Exception) { call.reject("Could not reserve batch folder", error) }
+        }
+    }
+
     @PluginMethod
     fun downloadHttp(call: PluginCall) {
         val url = call.getString("url") ?: return call.reject("Missing download URL")
@@ -711,17 +741,16 @@ class LanternStoragePlugin : Plugin() {
                 require(file.isFile && roots.any { file.path.startsWith(it.canonicalPath + File.separator) }) { "Invalid saved file path" }
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             }
-        } catch (error: Exception) { call.reject("File unavailable / الملف غير متاح", error); return }
+        } catch (error: Exception) { call.reject("File unavailable", error); return }
         val detected = try { context.contentResolver.getType(uri) }
-            catch (error: Exception) { call.reject("File unavailable / الملف غير متاح", error); return }
+            catch (error: Exception) { call.reject("File unavailable", error); return }
         val mime = detected?.takeIf { it != "application/octet-stream" } ?: call.getString("mimeType") ?: "application/octet-stream"
         if (!(mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/") || mime == "application/pdf" || mime in setOf("text/plain", "text/csv"))) {
-            call.reject("No safe viewer for this file / لا يوجد عارض آمن لهذا الملف"); return
+            call.reject("No safe viewer for this file"); return
         }
         activity.runOnUiThread {
             if (openFileViewer(uri, mime)) call.resolve(JSObject().put("opened", true))
             else {
-                Toast.makeText(context, "No app can open this file / لا يوجد تطبيق لفتح هذا الملف", Toast.LENGTH_SHORT).show()
                 call.resolve(JSObject().put("opened", false))
             }
         }
@@ -744,7 +773,7 @@ class LanternStoragePlugin : Plugin() {
         try {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra(
                 DocumentsContract.EXTRA_INITIAL_URI,
-                DocumentsContract.buildTreeDocumentUri("com.android.externalstorage.documents", "primary:Download/LanShare"),
+                DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:" + downloadsFolderPath(call.getString("folderPath"))),
             )
             startActivityForResult(call, intent, "downloadsPicker")
         } catch (_: Exception) {
@@ -755,6 +784,14 @@ class LanternStoragePlugin : Plugin() {
                 call.resolve(JSObject().put("opened", false))
             }
         }
+    }
+
+    private fun downloadsFolderPath(value: String?): String {
+        if (value == null) return "Download/LanShare"
+        val path = value.removePrefix("Downloads/").removePrefix("Download/")
+        require(path == "LanShare" || path.startsWith("LanShare/")) { "Invalid downloads folder" }
+        require(safeRelativePath(path)) { "Invalid downloads folder" }
+        return "Download/$path"
     }
 
     @ActivityCallback

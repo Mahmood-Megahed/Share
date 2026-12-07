@@ -616,6 +616,7 @@ export class ClientRuntime implements ClientModel {
       get text() { return text.text; },
       get downloadUrl() { return 'downloadUrl' in files ? files.downloadUrl : undefined; },
       get historyFile() { return 'historyFile' in files ? files.historyFile : undefined; },
+      get savedFiles() { return 'savedFiles' in files ? files.savedFiles : undefined; },
     };
     this.storage = storage;
     const peer = await connectTransferPeer({ signaling: client, peerId: device.id, initiator, sessionId, ...(offer ? { offer } : {}), signal: controller.signal, timeoutMs: 25_000,
@@ -687,7 +688,7 @@ export class ClientRuntime implements ClientModel {
         void this.sourceTree?.close(); this.sourceTree = undefined;
         const downloadUrl = 'downloadUrl' in storage ? storage.downloadUrl : undefined;
         const historyFile = 'historyFile' in storage ? storage.historyFile : undefined;
-        this.active({ state: 'complete', verified: true, resumable: false, reconnecting: false, ...(textMode && storage.text !== undefined ? { kind: 'text', text: storage.text } : {}), ...(downloadUrl ? { downloadUrl } : {}), ...(historyFile ? { publishedUri: historyFile.uri, mimeType: historyFile.mime } : {}) });
+        this.active({ state: 'complete', verified: true, resumable: false, reconnecting: false, ...(textMode && storage.text !== undefined ? { kind: 'text', text: storage.text } : {}), ...(downloadUrl ? { downloadUrl } : {}), ...(historyFile ? { publishedUri: historyFile.uri, mimeType: historyFile.mime } : {}), ...(storage.savedFiles?.length ? { httpDownloads: [...storage.savedFiles] } : {}) });
         if (textMode && storage.text !== undefined && this.snapshot.active?.direction === 'receive' && this.snapshot.devices.some((peer) => peer.id === device.id)) {
           void autoCopyReceivedText(storage.text, this.snapshot.autoCopyTrustedText, device.id, this.snapshot.trustedDevices ?? [], this.snapshot.connectionMode, this.snapshot.connectionRoute).then((copied) => {
             if (copied && token === this.generation) this.patch({ clipboardNotice: event.result.transferId });

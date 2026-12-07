@@ -1,3 +1,4 @@
+import { readHomeClipboard, preferredClipboardPeer } from './home-clipboard';
 import { AndroidBackgroundSettings, FriendlyNameSettings, QuickSelfCheck } from './native-polish';
 import { copyText, safeHttpLink, openReceivedLink } from './text-ux';
 export { safeHttpLink } from './text-ux';
@@ -118,6 +119,36 @@ function IncomingConsent({ incoming, runtime, t, now }: { incoming: IncomingView
     <div className='consent-actions'><button autoFocus className='secondary-button' onClick={() => runtime.decline()}>{t.decline}</button><button className='primary-button' disabled={accepting || checkingSpace || !!spaceWarning || selectedFiles.length === 0 || now >= incoming.expiresAt} onClick={() => { setAccepting(true); void runtime.accept(selectedFiles.map((file) => file.fileIndex)).finally(() => setAccepting(false)); }}>{accepting ? t.storage : <>{`${t.accept} ${selectedFiles.length} ${t.of} ${files.length} ${t.files} (`}<bdi dir='ltr' className='bidi-isolate'>{formatBytes(selectedBytes)}</bdi>)</>}</button></div>
   </Sheet>;
 }
+function CompletedFiles({ transfer, language, t }: { transfer: TransferView; language: Language; t: Text }) {
+  const [expanded, setExpanded] = useState(false);
+  const [folderError, setFolderError] = useState(false);
+  const listId = useId();
+  const files = transfer.httpDownloads;
+  const label = t.viewReceivedFiles.replace('{count}', String(transfer.fileCount));
+  const first = files?.find((file) => file.savedPath);
+  const folder = first?.folderPath;
+  return <>
+    {transfer.fileCount === 1 && transfer.publishedUri && !files && <DesktopSavedFile path={transfer.publishedUri} mimeType={transfer.mimeType} language={language} />}
+    <p className='muted text-sm'>{files?.some((file) => !file.savedPath) ? t.directFilesReady : transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>
+    {transfer.fileCount > 1 && <div className='completed-file-actions'>
+      {first?.savedPath && <button className='quiet-button' onClick={() => {
+        setFolderError(false); const desktop = desktopBridge();
+        void (desktop ? folder && desktop.openFolder ? desktop.openFolder(folder) : desktop.showInFolder(first.savedPath!) : LanternStorage.showInDownloads({ uri: first.savedPath!, ...(folder ? { folderPath: folder } : {}) })).catch(() => setFolderError(true));
+      }}>{t.openFolder}</button>}
+      <button className='secondary-button' aria-expanded={expanded} aria-controls={listId} onClick={() => setExpanded((value) => !value)}>{label}</button>
+    </div>}
+    {folderError && <p role='alert'>{t.fileUnavailable}</p>}
+    {(transfer.fileCount === 1 || expanded) && <>
+      {files && <ul id={listId} className='received-files completed-file-list' aria-label={label}>{files.map((file) => <li className='received-file' key={file.fileIndex}>
+        <span className='received-file-name'><bdi className='bidi-isolate' dir='ltr'>{file.name}</bdi><small className='bidi-isolate' dir='ltr'>{formatBytes(BigInt(file.size ?? transfer.files?.find((entry) => entry.path === file.name)?.size ?? '0'))}</small></span>
+        {file.skipped && <span className='muted' role='status'>{t.identicalSkipped}</span>}
+        {file.savedPath ? <DesktopSavedFile compact={transfer.fileCount > 1} path={file.savedPath} mimeType={file.mime} language={language} /> : <a className='quiet-button compact-download' href={file.url} download={file.name.split('/').at(-1)}>{t.downloadFile}</a>}
+      </li>)}</ul>}
+      {!!transfer.receivedFiles?.length && <ul id={files ? undefined : listId} className='received-files completed-file-list' aria-label={label}>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.fileCount === 1} t={t} />)}</ul>}
+    </>}
+    {transfer.downloadUrl && transfer.fileCount > 1 && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}
+  </>;
+}
 function Transfer({ transfer, t, language, cancel, pause, resume, discard, retry }: { transfer: TransferView; t: Text; language: Language; cancel: () => void; pause?: (() => void) | undefined; resume?: (() => void) | undefined; discard?: (() => void) | undefined; retry?: (() => void) | undefined }) {
   const p = transfer.progress;
   const done = transfer.state === 'complete';
@@ -126,19 +157,19 @@ function Transfer({ transfer, t, language, cancel, pause, resume, discard, retry
   const remaining = 100 - completed;
   const status = transfer.paused ? t.paused : transfer.reconnecting ? t.reconnecting : done ? t.complete : transfer.state === 'connecting' ? t.preparing : transfer.state === 'awaiting-consent' ? t.waiting : failed ? transfer.state === 'cancelled' ? t.cancelled : transfer.state === 'declined' ? t.declined : t.failed : transfer.direction === 'send' ? t.sending : t.receiving;
   return <motion.section className={`transfer-panel ${failed ? 'transfer-error' : ''}`} initial={{ y: 15, opacity: 0 }} animate={{ y: 0, opacity: 1 }} aria-label={status}>
-    <div className='flex items-center gap-3'><span className='transfer-icon'>{done ? <Check size={24} /> : <DeviceIcon type={transfer.peer.type} />}</span><div><p className='eyebrow'>{status}</p><h3 dir='auto'>{transfer.peer.name}</h3>{transfer.transportKind && <small className='muted bidi-isolate' dir='ltr' aria-label={t.activeTransport}>{transfer.transportKind === 'lan-http' ? 'Direct LAN HTTP' : transfer.transportKind === 'p2p' ? 'P2P' : 'LAN TCP'}</small>}</div>{!done && !failed && <button className='quiet-button ms-auto' onClick={cancel}>{t.cancel}</button>}</div>
+    <div className='flex items-center gap-3'><span className='transfer-icon'>{done ? <Check size={24} /> : <DeviceIcon type={transfer.peer.type} />}</span><div><p className='eyebrow'>{status}</p><h3 dir='auto'>{transfer.peer.name}</h3>{transfer.transportKind && <small className='muted bidi-isolate' dir='ltr' aria-label={t.activeTransport}>{transfer.transportKind === 'lan-http' ? 'Direct LAN HTTP' : transfer.transportKind === 'p2p' ? 'P2P' : 'LAN TCP'}</small>}</div></div>
     <div className='progress-heading'><strong dir='ltr' className='bidi-isolate'>{formatBytes(done ? p?.totalBytes ?? 0n : p?.bytesTransferred ?? 0n)} <span>/ {formatBytes(p?.totalBytes ?? 0n)}</span></strong><span>{completed}%</span></div>
     <div className='progress-track' role='progressbar' aria-valuemin={0} aria-valuemax={100} aria-valuenow={completed} aria-label={t.completed}><motion.div animate={{ width: `${completed}%` }} transition={{ duration: 0.25, ease: 'linear' }} /></div>
     <p className='percentages'>{language === 'ar' ? `${t.completed} ${completed}% · ${t.remaining} ${remaining}%` : `${completed}% ${t.completed} · ${remaining}% ${t.remaining}`}</p>
     <div className='transfer-metrics'><div><span>{t.speed}</span><strong dir='ltr' className='bidi-isolate'>{formatSpeed(transfer.paused ? 0 : p?.speedBytesPerSec ?? 0, language)}</strong></div><div><span>{t.eta}</span><strong dir='ltr' className='bidi-isolate'>{formatEta(done ? 0 : transfer.paused ? null : p?.etaSeconds ?? null, language)}</strong></div></div>
-    {transfer.kind === 'text' && <p className='muted'>{t.textDrop}</p>}{p && transfer.kind !== 'text' && <div className='current-file'><FileIcon size={15} /><span dir='ltr' className='bidi-isolate'>{p.currentFileName}</span><small>{t.file} {Math.min(transfer.acceptedFileIndices ? transfer.acceptedFileIndices.indexOf(p.currentFileIndex) + 1 : p.currentFileIndex + 1, p.totalFiles)} {t.of} {p.totalFiles}</small></div>}
+    {transfer.kind === 'text' && <p className='muted'>{t.textDrop}</p>}{p && transfer.kind !== 'text' && <div className='current-file'><FileIcon size={15} /><span dir='ltr' className='bidi-isolate'>{p.currentFileName}</span><small className='file-counter'>{t.file} {Math.max(1, Math.min(transfer.acceptedFileIndices ? transfer.acceptedFileIndices.indexOf(p.currentFileIndex) + 1 : p.currentFileIndex + 1, p.totalFiles))} {t.of} {p.totalFiles}</small></div>}
     {transfer.batch && transfer.batch.failed.length > 0 && <p role='status'>{(transfer.direction === 'send' ? t.batchSent : t.batchReceived).replace('{completed}', String(transfer.batch.completed.length)).replace('{total}', String(transfer.fileCount)).replace('{failed}', String(transfer.batch.failed.length))}</p>}
     {transfer.detail && <p role='alert'>{transfer.detail.startsWith('Not enough storage:') ? t.insufficientStorage : language === 'ar' ? t.connectionFailed : transfer.detail}</p>}
-    {transfer.transportKind === 'lan-http' && (transfer.paused || transfer.state === 'transferring') && <button className='secondary-button' onClick={transfer.paused ? resume : pause}>{transfer.paused ? t.resume : t.pause}</button>}
+    {!done && !failed && <div className='transfer-actions'>{transfer.transportKind === 'lan-http' && (transfer.paused || transfer.state === 'transferring') && <button className='secondary-button' onClick={transfer.paused ? resume : pause}>{transfer.paused ? t.resume : t.pause}</button>}<button className='quiet-button' onClick={cancel}>{t.cancel}</button></div>}
     {transfer.resumable && <div><p role='status'>{transfer.reconnecting ? (language === 'ar' ? `توقف عند ${completed}% — جاري محاولة الاستكمال...` : `Interrupted at ${completed}% — Reconnecting to resume...`) : ''}</p><button className='primary-button' onClick={resume} disabled={transfer.reconnecting}>{language === 'ar' ? `استكمال من ${completed}%` : `Resume from ${completed}%`}</button><button className='secondary-button' onClick={discard}>{language === 'ar' ? 'إلغاء وحذف' : 'Discard'}</button></div>}
     {failed && transfer.direction === 'send' && transfer.retryable && !transfer.resumable && <button className='primary-button' onClick={retry}>{t.retry}</button>}
     {done && <div className='verified'><ShieldCheck size={17} />{t.verified}</div>}
-    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <>{transfer.fileCount === 1 && transfer.publishedUri && !transfer.httpDownloads && <DesktopSavedFile path={transfer.publishedUri} mimeType={transfer.mimeType} language={language} />}<p className='muted text-sm'>{transfer.httpDownloads?.some((file) => !file.savedPath) ? (language === 'ar' ? 'الملفات جاهزة للتنزيل المباشر لمدة 20 دقيقة' : 'Files ready for direct download for 20 minutes') : transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.httpDownloads && <ul className='received-files'>{transfer.httpDownloads.map((file) => <li className='received-file' key={file.fileIndex}><span className='received-file-name bidi-isolate' dir='ltr'>{file.name}</span>{file.skipped && <span role='status'>{language === 'ar' ? 'مطابق · تم التحقق والتخطي' : 'Identical · verified and skipped'}</span>}{file.savedPath ? <DesktopSavedFile path={file.savedPath} mimeType={file.mime} language={language} /> : <a className='primary-button' href={file.url} download={file.name.split('/').at(-1)}>{t.downloadFile}</a>}</li>)}</ul>}{transfer.receivedFiles && <ul className='received-files'>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.receivedFiles?.length === 1} t={t} />)}</ul>}{transfer.downloadUrl && transfer.fileCount > 1 && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}</>}
+    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <CompletedFiles key={transfer.id} transfer={transfer} language={language} t={t} />}
   </motion.section>;
 }
 function QrDisplay({ payload, label }: { payload: string; label: string }) {
@@ -271,6 +302,10 @@ function PairRequestSheet({ request, runtime, t, now }: { request: NonNullable<C
 }
 
 function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientSnapshot; runtime: ClientModel; t: Text; onClose: () => void; android: boolean }) {
+  const [groupLooseFiles, setGroupLooseFiles] = useState(() => readPreference('groupLooseFiles') !== 'false');
+  const [groupSaving, setGroupSaving] = useState(false);
+  const [groupError, setGroupError] = useState(false);
+  useEffect(() => { let mounted = true; void desktopBridge()?.getSettings().then((value) => { if (mounted) setGroupLooseFiles(value.groupLooseFiles !== false); }).catch(() => undefined); return () => { mounted = false; }; }, []);
   const [sound, setSound] = useState(() => soundEffectsEnabled(android));
   const language = t === words.ar ? 'ar' : 'en';
   const [serverUrl, setServerUrl] = useState(state.serverOverride ?? '');
@@ -294,6 +329,10 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
     <h2 className='settings-subtitle'>{t.autoAcceptTrusted}</h2>
     <label className='visibility-toggle'><span><strong>{t.autoAcceptTrusted}</strong><small>{t.autoAcceptHint}</small></span><input type='checkbox' role='switch' aria-label={t.autoAcceptTrusted} checked={state.autoAcceptTrusted ?? false} onChange={(event) => runtime.setAutoAcceptTrusted?.(event.target.checked)} /></label>
     <label className='visibility-toggle'><span><strong>{t.soundEffects}</strong><small>{t.soundHint}</small></span><input type='checkbox' role='switch' aria-label={t.soundEffects} checked={sound} onChange={(event) => { setSound(event.target.checked); saveSoundEffects(event.target.checked); }} /></label>
+    <label className='visibility-toggle'><span><strong>{t.groupLooseFiles}</strong></span><input type='checkbox' role='switch' aria-label={t.groupLooseFiles} checked={groupLooseFiles} disabled={groupSaving || transferBusy} onChange={(event) => {
+      const enabled = event.target.checked; setGroupSaving(true); setGroupError(false);
+      void (desktopBridge()?.setGroupLooseFiles?.(enabled) ?? Promise.resolve()).then(() => { setGroupLooseFiles(enabled); savePreference('groupLooseFiles', String(enabled)); }).catch(() => setGroupError(true)).finally(() => setGroupSaving(false));
+    }} /></label>{groupError && <p role='alert'>{t.groupLooseFilesFailed}</p>}
     <h2 className='settings-subtitle'>{t.trustedDevices}</h2>
     <TrustedDeviceSettings state={state} runtime={runtime} language={language} />
     {state.trustedPeers.length > 0 && <><h3 className='settings-subtitle'>{language === 'ar' ? 'أسرار الربط المحفوظة' : 'Saved pairings'}</h3><ul className='trusted-list'>{state.trustedPeers.map((item) => <li key={item.token}><span className='device-symbol'><DeviceIcon type={item.peer.type} size={20} /></span><span className='trusted-copy'><strong dir='auto'>{item.peer.name}</strong><small>{item.peer.os}</small></span><button className='quiet-button' onClick={() => runtime.forgetTrusted(item.token)}>{t.revoke}</button></li>)}</ul></>}
@@ -383,6 +422,9 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   const [now, setNow] = useState(Date.now());
   const [pairing, setPairing] = useState(false);
   const [settings, setSettings] = useState(false);
+  const [clipboardReading, setClipboardReading] = useState(false);
+  const [clipboardMessage, setClipboardMessage] = useState<'clipboardEmpty' | 'clipboardUnavailable'>();
+  const [clipboardStaged, setClipboardStaged] = useState(false);
   const [textComposer, setTextComposer] = useState(false);
   const [textDraft, setTextDraft] = useState('');
   const [phoneJoin, setPhoneJoin] = useState(false);
@@ -523,6 +565,27 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     try { const next = appendStaged(selectionRef.current, tree); selectionRef.current = next; setSelection(next); setLocalError(false); }
     catch { void tree.close().catch(() => undefined); setLocalError(true); }
   }
+  useEffect(() => { if (!clipboardMessage) return; const timer = setTimeout(() => setClipboardMessage(undefined), 4000); return () => clearTimeout(timer); }, [clipboardMessage]);
+  async function sendClipboard() {
+    if (clipboardReading) return;
+    setClipboardReading(true); setClipboardMessage(undefined);
+    try {
+      const payload = await readHomeClipboard();
+      if (!mounted.current) return;
+      if (!payload?.png && !payload?.text?.trim()) { setClipboardMessage('clipboardEmpty'); return; }
+      const preferred = preferredClipboardPeer(runtime.getSnapshot());
+      setSelectedPeer(preferred?.id ?? ''); setClipboardStaged(true); setMulti(false);
+      if (payload.png) {
+        const bytes = Uint8Array.from(atob(payload.png), (character) => character.charCodeAt(0));
+        if (bytes.length > 32 * 1024 * 1024) throw new Error('Clipboard image too large');
+        closeSelection(); stage(selectFiles([new File([bytes], `clipboard-${new Date().toISOString().replace(/[:.]/gu, '-')}.png`, { type: 'image/png' })])); setTextComposer(false);
+      } else if (payload.text) {
+        if (new TextEncoder().encode(payload.text).byteLength > MAX_TEXT_BYTES) throw new Error('Clipboard text too large');
+        closeSelection(); setTextDraft(payload.text); setTextComposer(true); setTextError(false);
+      }
+    } catch { if (mounted.current) setClipboardMessage('clipboardUnavailable'); }
+    finally { if (mounted.current) setClipboardReading(false); }
+  }
   function pick(list: FileList | null) {
     if (!list?.length) return;
     try { stage(selectFiles(list)); } catch { setLocalError(true); }
@@ -580,15 +643,18 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     if (textComposer) { const text = textDraft; setTextComposer(false); setTextDraft(''); void runtime.sendText?.(text, device); }
     else target(device);
   }} />;
+  const clipboardPeer = clipboardStaged ? state.devices.find((peer) => peer.id === selectedPeer) : undefined;
+  const clipboardSendBar = clipboardPeer && <div className='clipboard-send-bar'><button className='primary-button' disabled={state.status !== 'online' || busy} onClick={() => { setClipboardStaged(false); if (textComposer) { const text = textDraft; setTextComposer(false); setTextDraft(''); void runtime.sendText?.(text, clipboardPeer); } else target(clipboardPeer); }}>{t.sendToDevice.replace('{name}', clipboardPeer.name)}</button></div>;
   const incoming = state.incoming;
   return <SheetStack.Provider value={backStack.current}><DesktopLifecycle state={state} language={language} /><AutoAcceptedNotice state={state} language={language} /><ClipboardNotice state={state} language={language} /><MotionConfig reducedMotion='user'><div className='app-shell'>
     <header className='site-header'><a tabIndex={-1} className='wordmark' href='/' aria-label='LanShare'><span className='logo-mark'><Radio size={23} /></span>LanShare<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
     <main>
       <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
+      {clipboardMessage && <div className='completion-toast' role='status'>{t[clipboardMessage]}</div>}
       {guestDrop && <button className='network-pill active-share-pill' onClick={() => setGuestOpen(true)}><span className='live-dot' />{language === 'ar' ? 'رابط مباشر نشط' : 'Active Share Link'}</button>}
       <section className='hero'><span className='network-pill'><span className={state.status === 'online' ? 'live-dot' : 'status-dot'} />{state.discovering ? t.scanningLan : state.status === 'online' && state.connectionRoute ? state.hostingOffline ? t.hostingOffline : state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling : t[state.status]}</span>{(state.status !== 'online' || state.hostingOffline) && <button className='quiet-button' disabled={state.discovering || busy} onClick={() => runtime.rescanLan?.()}>{state.discovering ? t.scanningLan : t.rescanLan}</button>}<h1>{t.nearby}</h1><p className='hero-intro'>{t.intro}</p><p className='hero-description'>{t.description}</p>
         <div className='radar' aria-hidden='true'><i /><i /><i /><div className='radar-orbit orbit-one'><Smartphone size={19} /></div><div className='radar-orbit orbit-two'><Laptop size={21} /></div><div className='radar-center'><Radio size={43} strokeWidth={1.2} /></div><span className='radar-spark' /></div>
-        <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'><button className='secondary-button' onClick={() => setTextComposer(true)}>{t.sendText}</button>{lanUrls.length > 0 && <button className='secondary-button' onClick={() => setPhoneJoin(true)}><Smartphone size={17} />{t.openPhone}</button>}<button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
+        <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'><button className='secondary-button' disabled={clipboardReading} onClick={() => { void sendClipboard(); }}>{clipboardReading && <LoaderCircle className='spin' size={15} />}{t.sendClipboard}</button><button className='secondary-button' onClick={() => setTextComposer(true)}>{t.sendText}</button>{lanUrls.length > 0 && <button className='secondary-button' onClick={() => setPhoneJoin(true)}><Smartphone size={17} />{t.openPhone}</button>}<button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
         {isNativeAndroid() && state.status !== 'online' && <button className='secondary-button' disabled={busy || state.hostingOffline} onClick={() => runtime.hostOfflineRoom?.()}><Wifi size={17} />{t.hostOfflineRoom}</button>}
         <input ref={files} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.browse} data-testid='files-input' onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} /><input ref={folders} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.folders} onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} />
       </section>
@@ -602,10 +668,10 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       <HistorySection history={state.history} runtime={runtime} t={t} language={language} adapter={platformAdapter} android={nativeAndroid} busy={busy} onForward={forward} />
       <div className='trust-row'><span><ShieldCheck size={15} />{t.private}</span><span><Wifi size={15} />{t.direct}</span><span><Check size={15} />{t.encrypted}</span></div>
     </main><footer><span className='footer-mark'>LanShare.</span><span>{t.footer}</span><span className='footer-hint'>{t.hint}</span></footer>
-    {textComposer && !incoming && <Sheet title={t.sendText} onClose={() => setTextComposer(false)}><label className='input-label' htmlFor='text-drop'>{t.textHint}</label><textarea autoFocus id='text-drop' className='payload-input text-composer' dir='auto' value={textDraft} maxLength={MAX_TEXT_BYTES} onChange={(event) => setTextDraft(event.target.value)} aria-describedby='text-budget' /><p id='text-budget' className='muted text-budget bidi-isolate' dir='ltr' role='status'>{textBytes > MAX_TEXT_BYTES ? t.textLimit : `${textBytes.toLocaleString()} / 65,536 B`}</p><h2 className='settings-subtitle'>{t.choose}</h2>{multiControls}{peerTargets}{!state.devices.length && <p className='muted settings-empty'>{t.emptyHint}</p>}</Sheet>}
+    {textComposer && !incoming && <Sheet title={t.sendText} onClose={() => setTextComposer(false)}><label className='input-label' htmlFor='text-drop'>{t.textHint}</label><textarea autoFocus id='text-drop' className='payload-input text-composer' dir='auto' value={textDraft} maxLength={MAX_TEXT_BYTES} onChange={(event) => setTextDraft(event.target.value)} aria-describedby='text-budget' /><p id='text-budget' className='muted text-budget bidi-isolate' dir='ltr' role='status'>{textBytes > MAX_TEXT_BYTES ? t.textLimit : `${textBytes.toLocaleString()} / 65,536 B`}</p><h2 className='settings-subtitle'>{t.choose}</h2>{clipboardSendBar}{multiControls}{peerTargets}{!state.devices.length && <p className='muted settings-empty'>{t.emptyHint}</p>}</Sheet>}
     {guestDrop && guestOpen && <GuestDropSheet session={guestDrop} language={language} t={t} onClose={(clear) => { setGuestOpen(false); if (clear) { guestRef.current = null; setGuestDrop(null); } }} />}
     {phoneJoin && lanUrls.length > 0 && <PhoneJoinSheet urls={lanUrls} t={t} onClose={() => setPhoneJoin(false)} />}
-    {selection && !guestOpen && !textComposer && !incoming && <Sheet staging title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p><StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><label><input type='checkbox' checked={oneTime} onChange={(event) => setOneTime(event.target.checked)} />{language === 'ar' ? 'تنزيل لمرة واحدة' : 'One-time download'}</label><button className='secondary-button' disabled={creatingDrop || !!guestDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid, oneTime).then(async (session) => { if (!mounted.current) { await session.stop(); return; } const sharedTree = selection; const sharing: DropSession = { ...session, stop: async () => { await session.stop(); await sharedTree.close(); } }; guestRef.current = sharing; setGuestDrop(sharing); setGuestOpen(true); setMulti(false); setSelectedPeers([]); if (selectionRef.current === sharedTree) { selectionRef.current = null; setSelection(null); } }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{peerTargets}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</Sheet>}
+    {selection && !guestOpen && !textComposer && !incoming && <Sheet staging title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p>{clipboardSendBar}<StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><label><input type='checkbox' checked={oneTime} onChange={(event) => setOneTime(event.target.checked)} />{language === 'ar' ? 'تنزيل لمرة واحدة' : 'One-time download'}</label><button className='secondary-button' disabled={creatingDrop || !!guestDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid, oneTime).then(async (session) => { if (!mounted.current) { await session.stop(); return; } const sharedTree = selection; const sharing: DropSession = { ...session, stop: async () => { await session.stop(); await sharedTree.close(); } }; guestRef.current = sharing; setGuestDrop(sharing); setGuestOpen(true); setMulti(false); setSelectedPeers([]); if (selectionRef.current === sharedTree) { selectionRef.current = null; setSelection(null); } }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{peerTargets}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</Sheet>}
     {pairing && !state.pairRequest && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}
     {state.pairRequest && <PairRequestSheet request={state.pairRequest} runtime={runtime} t={t} now={now} />}
     {settings && <SettingsSheet android={nativeAndroid} state={state} runtime={runtime} t={t} onClose={() => setSettings(false)} />}

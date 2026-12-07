@@ -35,7 +35,7 @@ export class LanStreamManager {
   private readonly cleanup = new Set<Promise<unknown>>();
   private readonly timer: ReturnType<typeof setInterval>;
   private stopped = false;
-  constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string, private readonly duplicatePolicy: () => DuplicatePolicy = () => 'auto-rename') {
+  constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string, private readonly duplicatePolicy: () => DuplicatePolicy = () => 'auto-rename', private readonly groupLooseFiles: () => boolean = () => true) {
     this.timer = setInterval(() => { void this.sweep().catch(() => undefined); }, 1000); this.timer.unref();
   }
   async prepare(senderId: string, receiverId: string, sessionId: string, transferId: string, files: readonly LanStreamFile[], diskOnly = false): Promise<{ token: string; urls: string[] }> {
@@ -172,7 +172,7 @@ export class LanStreamManager {
     try {
       if (!file.saveDirectory && this.downloadsDirectory && offset === 0n) {
         file.saveDirectory = this.downloadsDirectory();
-        session.layout ??= new DownloadLayout(file.saveDirectory, this.duplicatePolicy());
+        session.layout ??= new DownloadLayout(file.saveDirectory, this.duplicatePolicy(), { paths: [...session.files.values()].filter((entry) => session.accepted?.has(entry.fileIndex)).map((entry) => entry.path), enabled: this.groupLooseFiles() });
         file.savePath = await session.layout.path(file.path);
         file.pathOnDisk = await createDownloadPart(file.saveDirectory, file.path);
       }

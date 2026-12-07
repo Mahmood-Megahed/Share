@@ -1,4 +1,4 @@
-import { safeRelativePath } from '@lantern/protocol';
+import { looseBatchFolder, safeRelativePath } from '@lantern/protocol';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
@@ -69,17 +69,26 @@ async function safeSubdirectory(root: string, relativePath: string): Promise<str
 }
 export class DownloadLayout {
   private readonly roots = new Map<string, Promise<string>>();
-  constructor(private readonly directory: string, private readonly policy: DuplicatePolicy = 'auto-rename') {}
+  private readonly batchName: string | undefined;
+  private batchRoot: Promise<string> | undefined;
+  constructor(private readonly directory: string, private readonly policy: DuplicatePolicy = 'auto-rename', batch?: { paths: readonly string[]; enabled: boolean; now?: Date }) {
+    this.batchName = batch ? looseBatchFolder(batch.paths.map(safeRelativePath), batch.enabled, batch.now) : undefined;
+  }
   async path(value: string): Promise<string> {
-    const path = safeRelativePath(value); const parts = path.split('/'); const name = parts[0]!;
+    const path = safeRelativePath(value);
+    if (this.batchName && !path.includes('/')) {
+      this.batchRoot ??= this.reserve(this.batchName, true);
+      return `${await this.batchRoot}/${path}`;
+    }
+    const parts = path.split('/'); const name = parts[0]!;
     if (parts.length === 1) return path;
     let reservation = this.roots.get(name);
     if (!reservation) { reservation = this.reserve(name); this.roots.set(name, reservation); }
     return [await reservation, ...parts.slice(1)].join('/');
   }
-  private async reserve(name: string): Promise<string> {
+  private async reserve(name: string, fresh = false): Promise<string> {
     const root = await realpath(this.directory);
-    if (this.policy === 'skip-identical') {
+    if (!fresh && this.policy === 'skip-identical') {
       try { await safeSubdirectory(root, name); return name; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     }

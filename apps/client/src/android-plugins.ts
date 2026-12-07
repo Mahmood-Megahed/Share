@@ -11,6 +11,7 @@ export interface NativeSourceEntry {
 
 export interface AndroidStoragePlugin {
   addListener?(eventName: 'httpProgress', listener: (event: { operationId: string; bytes: string; reconnecting?: boolean; timing?: NativeFileTiming }) => void): Promise<PluginListenerHandle>;
+  reserveReceiveFolder?(options: { name: string }): Promise<{ folder: string }>;
   uploadHttp(options: { operationId: string; handle: string; url: string; peerId: string; sessionId: string; fileIndex: number }): Promise<{ size: string; sha256: string }>;
   downloadHttp(options: { batchId?: string; batchTotalBytes?: string; batchFiles?: number; operationId: string; url: string; path: string; size: string; mime: string; sha256: string }): Promise<{ uri: string; path: string; size: string; sha256: string; timing?: NativeFileTiming }>;
   setHttpPaused(options: { operationId: string; paused: boolean }): Promise<void>;
@@ -35,7 +36,7 @@ export interface AndroidStoragePlugin {
   abortDestination(options: { handle: string }): Promise<void>;
   openSavedFile?(options: { uriOrPath: string; mimeType: string }): Promise<{ opened?: boolean }>;
   openFile(options: { uri: string; mime: string }): Promise<void>;
-  showInDownloads(options: { uri: string }): Promise<void>;
+  showInDownloads(options: { uri: string; folderPath?: string }): Promise<void>;
 }
 
 export interface AndroidTransferServicePlugin {

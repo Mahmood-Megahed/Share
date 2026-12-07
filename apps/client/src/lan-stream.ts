@@ -1,3 +1,5 @@
+import { looseBatchFolder } from '@lantern/protocol';
+import { readPreference } from './preferences';
 import { runHttpFiles, HttpFileProgress, HttpPauseController, HttpNetworkError, reconnectHttp } from '@lantern/transfer-core';
 import { preflightNativeStorage } from './storage-preflight';
 import { desktopSourceId } from './desktop-sources';
@@ -12,7 +14,7 @@ import { nativeAndroid } from './server-url';
 import { TransferTiming, type NativeFileTiming, type TransferTimingSummary } from './transfer-timing';
 
 export type LanStreamOffer = Extract<ServerMessage, { type: 'lan-stream.offer' }>;
-export interface HttpDownload { fileIndex: number; name: string; url: string; sha256: string; savedPath?: string; mime?: string; skipped?: boolean; }
+export interface HttpDownload { fileIndex: number; name: string; url: string; sha256: string; savedPath?: string; mime?: string; skipped?: boolean; size?: string; folderPath?: string; }
 export interface HttpBatchResult { completed: number[]; failed: number[]; canceled: number[]; }
 export class HttpBatchError extends Error {
   constructor(readonly result: HttpBatchResult, readonly cause: unknown) { super(cause instanceof Error ? cause.message : 'Direct LAN HTTP file failed'); }
@@ -175,6 +177,7 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
 export async function sendLanHttp(client: SignalingClient, tree: SourceTree, peerId: string, transferId: string, sessionId: string, endpoint: string, signal: AbortSignal, hooks: StreamHooks, pause = new HttpPauseController()): Promise<void> {
   const timing = new TransferTiming(undefined, tree.manifest.fileCount);
   const result: HttpBatchResult = { completed: [], failed: [], canceled: [] };
+  let selectedFiles: FileEntry[] = [];
   let failure: unknown;
   const reconnecting = reconnectState(hooks.reconnecting);
   let outcome: TransferTimingSummary['status'] | undefined;
@@ -194,6 +197,7 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
     if (!response.accept) { hooks.state('declined'); return; }
     const indices = response.acceptedFileIndices;
     const files = tree.manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file' && (!indices || indices.includes(entry.fileIndex)));
+    selectedFiles = files;
     if (!files.length || indices && (new Set(indices).size !== indices.length || files.length !== indices.length)) throw new Error('Invalid HTTP selection');
     tracker = new ProgressTracker({ transferId, totalBytes: files.reduce((sum, file) => sum + BigInt(file.size), 0n), totalFiles: files.length, acceptedFileIndices: files.map((file) => file.fileIndex), onProgress: hooks.progress });
     timing.handshakeComplete(files.length);
@@ -240,7 +244,13 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
     hooks.batch?.(result);
     if (result.failed.length) throw new HttpBatchError(result, failure);
     outcome = 'complete';
-  } catch (error) { if (!signal.aborted) outcome = 'failed'; throw error; }
+  } catch (error) {
+    if (signal.aborted && selectedFiles.length) {
+      result.canceled = selectedFiles.filter((file) => !result.completed.includes(file.fileIndex) && !result.failed.includes(file.fileIndex)).map((file) => file.fileIndex);
+      hooks.batch?.(result);
+    } else if (!signal.aborted) outcome = 'failed';
+    throw error;
+  }
   finally { stopPause(); box.close(); tracker?.dispose(); if (outcome) hooks.timing?.(timing.finish(outcome, aggregate?.transferredBytes ?? 0n)); }
 }
 export function streamManifest(offer: LanStreamOffer): Manifest {
@@ -251,6 +261,7 @@ export function streamManifest(offer: LanStreamOffer): Manifest {
 export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOffer, manifest: Manifest, endpoint: string, signal: AbortSignal, consent: () => Promise<false | number[]>, progress: (progress: ProgressSnapshot) => void, ready: (files: HttpDownload[], published?: { uri: string; mime: string }) => void, pause = new HttpPauseController(), onTiming?: (timing: TransferTimingSummary) => void, onReconnecting?: (value: boolean) => void, onBatch?: (result: HttpBatchResult) => void): Promise<void> {
   const timing = new TransferTiming(undefined, manifest.fileCount);
   const result: HttpBatchResult = { completed: [], failed: [], canceled: [] };
+  let selectedFiles: FileEntry[] = [];
   let failure: unknown;
   const reconnecting = reconnectState(onReconnecting);
   let outcome: TransferTimingSummary['status'] | undefined;
@@ -269,7 +280,11 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
     client.respondLanStream(offer.from, offer.sessionId, offer.transferId, indices !== false, indices || undefined);
     if (!indices) return;
     const files = manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file' && indices.includes(entry.fileIndex));
+    selectedFiles = files;
     tracker = new ProgressTracker({ transferId: offer.transferId, totalBytes: files.reduce((sum, file) => sum + BigInt(file.size), 0n), totalFiles: files.length, acceptedFileIndices: indices, onProgress: progress });
+    const requestedFolder = nativeAndroid() ? looseBatchFolder(files.map((file) => file.path), readPreference('groupLooseFiles') !== 'false') : undefined;
+    const batchFolder = requestedFolder ? (await LanternStorage.reserveReceiveFolder?.({ name: requestedFolder }))?.folder ?? requestedFolder : undefined;
+    signal.throwIfAborted();
     const batchTotalBytes = files.reduce((sum, entry) => sum + BigInt(entry.size), 0n).toString();
     const downloads: HttpDownload[] = []; let published: { uri: string; mime: string } | undefined;
     timing.handshakeComplete(files.length);
@@ -297,9 +312,9 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
         signal.addEventListener('abort', cancel, { once: true });
         try {
           signal.throwIfAborted();
-          const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => desktop.download({ operationId, url, path: file.path, size: file.size, sha256: complete.sha256 }));
+          const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => desktop.download({ operationId, url, path: file.path, size: file.size, sha256: complete.sha256, batchPaths: files.map((entry) => entry.path) }));
           signal.throwIfAborted();
-          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.savedPath, mime: file.mime, ...(receipt.skipped ? { skipped: true } : {}) });
+          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.savedPath, mime: file.mime, size: file.size, ...(receipt.folderPath ? { folderPath: receipt.folderPath } : {}), ...(receipt.skipped ? { skipped: true } : {}) });
         } finally { reconnecting(file.fileIndex, false); unpause(); stopProgress(); signal.removeEventListener('abort', cancel); }
       } else if (nativeAndroid()) {
         const operationId = `${offer.sessionId}:${file.fileIndex}:download`;
@@ -316,18 +331,18 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
         signal.addEventListener('abort', cancel, { once: true });
         try {
           signal.throwIfAborted();
-          const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => LanternStorage.downloadHttp({ batchId: offer.sessionId, batchTotalBytes, batchFiles: files.length, operationId, url, path: file.path, size: file.size, mime: file.mime, sha256: complete.sha256 }));
+          const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => LanternStorage.downloadHttp({ batchId: offer.sessionId, batchTotalBytes, batchFiles: files.length, operationId, url, path: batchFolder ? `${batchFolder}/${file.path}` : file.path, size: file.size, mime: file.mime, sha256: complete.sha256 }));
           nativeTiming = receipt.timing ?? nativeTiming;
           signal.throwIfAborted();
           if (receipt.sha256 !== complete.sha256 || receipt.size !== file.size) throw new Error('Native download verification failed');
           published = { uri: receipt.uri, mime: file.mime };
-          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.uri, mime: file.mime });
+          downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.uri, mime: file.mime, size: file.size, folderPath: receipt.path.slice(0, receipt.path.lastIndexOf('/')) });
         } finally {
           reconnecting(file.fileIndex, false);
           if (nativeTiming) timing.native(file.fileIndex, nativeTiming);
           unpause(); signal.removeEventListener('abort', cancel); await listener?.remove().catch(() => undefined);
         }
-      } else downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256 });
+      } else downloads.push({ fileIndex: file.fileIndex, name: file.path, url, size: file.size, sha256: complete.sha256 });
       await pause.wait(signal);
       await box.send(() => client.confirmLanStream(offer.from, offer.sessionId, offer.transferId, file.fileIndex, complete.sha256), signal);
       result.completed.push(file.fileIndex);
@@ -343,6 +358,12 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
     ready(downloads, published);
     if (result.failed.length) throw new HttpBatchError(result, failure);
     outcome = 'complete';
-  } catch (error) { if (!signal.aborted) outcome = 'failed'; throw error; }
+  } catch (error) {
+    if (signal.aborted && selectedFiles.length) {
+      result.canceled = selectedFiles.filter((file) => !result.completed.includes(file.fileIndex) && !result.failed.includes(file.fileIndex)).map((file) => file.fileIndex);
+      onBatch?.(result);
+    } else if (!signal.aborted) outcome = 'failed';
+    throw error;
+  }
   finally { stopPause(); box.close(); tracker?.dispose(); if (outcome) onTiming?.(timing.finish(outcome, aggregate?.transferredBytes ?? 0n)); }
 }

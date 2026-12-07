@@ -57,7 +57,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); BlipXhr.failures 
 it('Golden Path Lock: 48 HTTP files survive a TCP blip, retry only the two failures, and release every source and part', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lanshare-golden-')));
   const uploaded = join(root, 'host'), downloaded = join(root, 'receiver'); await mkdir(uploaded); await mkdir(downloaded);
-  const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' }), { downloadsDirectory: () => uploaded });
+  const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' }), { downloadsDirectory: () => uploaded, groupLooseFiles: () => false });
   const endpoint = (await server.listen()).url; let binaryFrames = 0;
   const clients: SignalingClient[] = []; const runtimes: ClientRuntime[] = [];
   const preferences = new Map<string, string>();

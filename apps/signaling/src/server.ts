@@ -16,8 +16,8 @@ import { LanStreamManager } from './lan-stream.js';
 import type { DuplicatePolicy } from './disk-storage.js';
 import { cleanupTempFiles } from './temp-cleanup.js';
 
-export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; healthVersion?: string } = {}) {
-  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory, options.duplicatePolicy);
+export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; groupLooseFiles?: () => boolean; healthVersion?: string } = {}) {
+  const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory, options.duplicatePolicy, options.groupLooseFiles);
   const hub = new SignalingHub(config, streams);
   const admission = new RateLimiter(30, 60000);
   const httpLimits = new RateLimiter(120, 60000);

@@ -71,12 +71,12 @@ export function DesktopDiagnostics({ language = 'en' }: { language?: Language })
     }}>{t.copyFirewallCommand}</button></div><p role='status'>{status && t[status]}</p>
   </details>;
 }
-export function DesktopSavedFile({ path, mimeType = 'application/octet-stream', language = 'en' }: { path: string; mimeType?: string | undefined; language?: Language }) {
+export function DesktopSavedFile({ path, mimeType = 'application/octet-stream', language = 'en', compact = false }: { path: string; mimeType?: string | undefined; language?: Language; compact?: boolean }) {
   const [error, setError] = useState(false);
   const desktop = desktopBridge();
   const t = words[language];
   if (!desktop && !path.startsWith('content://')) return null;
-  return <><span className='received-file-name bidi-isolate' dir='ltr'>{path}</span><button className='primary-button' onClick={() => { setError(false); void (desktop ? desktop.openSavedFile(path) : LanternStorage.openSavedFile?.({ uriOrPath: path, mimeType }) ?? Promise.reject(new Error('Viewer unavailable'))).catch(() => setError(true)); }}>{t.openSavedFile}</button><button className='quiet-button' onClick={() => { setError(false); void (desktop ? desktop.showInFolder(path) : LanternStorage.showInDownloads({ uri: path })).catch(() => setError(true)); }}>{t.openFolder}</button>{error && <p role='alert'>{t.fileUnavailable}</p>}</>;
+  return <>{!compact && <span className='received-file-name bidi-isolate' dir='ltr'>{path}</span>}<button className='primary-button' onClick={() => { setError(false); void (desktop ? desktop.openSavedFile(path) : LanternStorage.openSavedFile?.({ uriOrPath: path, mimeType }).then((result) => { if (result.opened === false) throw new Error('Viewer unavailable'); }) ?? Promise.reject(new Error('Viewer unavailable'))).catch(() => setError(true)); }}>{t.openSavedFile}</button>{!compact && <button className='quiet-button' onClick={() => { setError(false); void (desktop ? desktop.showInFolder(path) : LanternStorage.showInDownloads({ uri: path })).catch(() => setError(true)); }}>{t.openFolder}</button>}{error && <p role='alert'>{t.fileUnavailable}</p>}</>;
 }
 export function AutoAcceptedNotice({ state, language }: { state: ClientSnapshot; language: Language }) {
   const shown = useRef(new Set<string>());
