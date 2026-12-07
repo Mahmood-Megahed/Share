@@ -16,6 +16,7 @@ import { MemoryTrustedPeerStore, SignalingClient, type SocketLike, type ServerMe
 import { createSignalingServer } from '../../signaling/src/server';
 import { loadConfig } from '../../signaling/src/config';
 import { attachmentUrl, lanStreamUrl, receiveLanHttp, sendLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from '../src/lan-stream';
+import type { TransferTimingSummary } from '../src/transfer-timing';
 import { selectFiles } from '../src/sources';
 
 class HttpXhr {
@@ -258,6 +259,25 @@ it('preserves a nested folder through sender and receiver pauses, exact offsets,
   expect(binaryFrames).toBe(0); sender.closeSession(receiverId, sessionId); await tree.close();
 }, 20000);
 
+it('records a failed real LAN handshake and disk-source publication without leaking the filename', async () => {
+  const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' })); servers.push(server);
+  const endpoint = (await server.listen()).url;
+  const sender = await register(endpoint, 'Desktop', () => {}), receiver = await register(endpoint, 'Phone', () => {});
+  const receiverId = receiver.currentDevice!.id;
+  await vi.waitFor(() => expect(sender.currentDevices.some((peer) => peer.id === receiverId)).toBe(true));
+  receiver.onMessage((message) => { if (message.type === 'lan-stream.offer') receiver.respondLanStream(message.from, message.sessionId, message.transferId, true, [0]); });
+  vi.stubGlobal('window', { lanternDesktop: { hasDiskPath: () => true, registerSource: async () => { throw new Error('Source unavailable'); } } });
+  const tree = selectFiles([new File(['abc'], 'private-filename.png')]);
+  const timings: TransferTimingSummary[] = [];
+  try {
+    await expect(sendLanHttp(sender, tree, receiverId, randomUUID(), randomUUID(), endpoint, new AbortController().signal, { progress: () => {}, state: () => {}, timing: (value) => timings.push(value) })).rejects.toThrow('Source unavailable');
+    expect(timings).toHaveLength(1);
+    expect(timings[0]).toMatchObject({ status: 'failed', fileCount: 1, effectiveMBps: 0 });
+    expect(timings[0]!.hashAndPublishMs).toBeGreaterThan(0);
+    expect(JSON.stringify(timings)).not.toContain('private-filename');
+  } finally { await tree.close(); }
+});
+
 it('pipelines four registered desktop streams through the real sender and receiver with exact aggregate progress', async () => {
   const { writeFile } = await import('node:fs/promises');
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'desktop-batch-pipeline-'))); directories.push(directory);
@@ -300,14 +320,22 @@ it('pipelines four registered desktop streams through the real sender and receiv
   } satisfies Pick<DesktopBridge, 'hasDiskPath' | 'getFreeSpaceBytes' | 'registerSource' | 'onProgress' | 'setHttpPaused' | 'cancel' | 'download'>;
   vi.stubGlobal('window', { lanternDesktop: desktop });
   const snapshots: ProgressSnapshot[] = []; let links: HttpDownload[] = [];
+  const timings: TransferTimingSummary[] = [];
   const received = new Promise<void>((resolve, reject) => {
     const off = receiver.onMessage((message) => {
       if (message.type !== 'lan-stream.offer') return; off();
-      void receiveLanHttp(receiver, message, streamManifest(message), endpoint, controller.signal, async () => [0, 1, 2, 3, 4, 5, 6, 7], (snapshot) => snapshots.push(snapshot), (files) => { links = files; }).then(resolve, reject);
+      void receiveLanHttp(receiver, message, streamManifest(message), endpoint, controller.signal, async () => [0, 1, 2, 3, 4, 5, 6, 7], (snapshot) => snapshots.push(snapshot), (files) => { links = files; }, new HttpPauseController(), (timing) => timings.push(timing)).then(resolve, reject);
     });
   });
-  const sent = sendLanHttp(sender, tree, receiverId, transferId, sessionId, endpoint, controller.signal, { progress: () => {}, state: () => {} });
+  const sent = sendLanHttp(sender, tree, receiverId, transferId, sessionId, endpoint, controller.signal, { progress: () => {}, state: () => {}, timing: (timing) => timings.push(timing) });
   try { await Promise.all([sent, received]); } finally { clearTimeout(timeout); controller.abort(); }
+  expect(timings).toHaveLength(2);
+  for (const timing of timings) {
+    expect(timing).toMatchObject({ fileCount: 8, status: 'complete', transport: 'Direct LAN HTTP' });
+    expect(timing.effectiveMBps).toBeGreaterThan(0);
+    expect([timing.handshakeMs, timing.networkTransferMs, timing.hashAndPublishMs].every((ms) => Number.isFinite(ms) && ms >= 0)).toBe(true);
+  }
+  expect(timings.some((timing) => timing.hashAndPublishMs > 0)).toBe(true);
   expect(peak).toBe(4); expect(active.size).toBe(0); expect(listeners.size).toBe(0); expect(links).toHaveLength(8);
   expect(snapshots.at(-1)).toMatchObject({ bytesTransferred: 1048576n, totalBytes: 1048576n, verifiedFiles: 8, completedPercent: 100 });
   expect(snapshots.every((snapshot, index) => snapshot.bytesTransferred <= 1048576n && (!index || snapshot.bytesTransferred >= snapshots[index - 1]!.bytesTransferred))).toBe(true);

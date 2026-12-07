@@ -21,6 +21,7 @@ import { cloudServerUrl, connectionRoute, defaultServerUrl, nativeAndroid, readC
 import { discoverLan } from './discovery';
 import { registerPlugin } from '@capacitor/core';
 import { readPreference, savePreference, type words } from './preferences';
+import type { TransferTimingSummary } from './transfer-timing';
 import { LanternNativeUi } from './android-native-plugins';
 
 interface LocalHostStatus { running: boolean; url?: string; lanUrl?: string; port?: number; addresses?: string[]; }
@@ -34,6 +35,7 @@ export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
 export interface TransferHistoryEntry extends TransferSummary { transport?: 'LAN HTTP' | 'P2P' | 'LAN TCP'; averageSpeed?: number; savedPaths?: string[]; skippedPaths?: string[]; id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
 export interface ClientSnapshot {
+  lastTransferTiming?: TransferTimingSummary;
   preferLocalTcp?: boolean; lanRelayAvailable?: boolean; lastTransportError?: string | null;
   queue?: readonly QueuedTransfer[];
   queueOutcomes?: readonly QueueOutcome[];
@@ -561,7 +563,7 @@ export class ClientRuntime implements ClientModel {
         if (generation === this.generation && !this.httpPause?.paused) { this.active({ progress, state: progress.state, ...this.summary(manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }
       }, (downloads, published) => {
         if (generation === this.generation) this.active({ state: 'complete', verified: true, httpDownloads: downloads, ...(published ? { publishedUri: published.uri, mimeType: published.mime } : {}) });
-      }, pause);
+      }, pause, (lastTransferTiming) => { this.patch({ lastTransferTiming }); });
       void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
     } catch (error) { if (generation === this.generation && !controller.signal.aborted) { this.active({ detail: error instanceof Error ? error.message.slice(0, 240) : 'LAN host unreachable. Check Wi-Fi and firewall access to port 8787.' }); this.patch({ lastTransportError: sanitizeTransportError(error) }); this.fail(); } }
     finally { if (generation === this.generation) this.release(); }
@@ -764,6 +766,7 @@ export class ClientRuntime implements ClientModel {
         const pause = new HttpPauseController(); this.httpPause = pause;
         this.active({ transportKind: 'lan-http' });
         await sendLanHttp(client, tree, device.id, id, sessionId, this.endpoint, controller.signal, {
+          timing: (lastTransferTiming) => { this.patch({ lastTransferTiming }); },
           state: (state) => this.active({ state }),
           progress: (progress) => {
             if (token === this.generation && !this.httpPause?.paused) { this.active({ progress, state: progress.state, ...this.summary(tree.manifest, progress.acceptedFileIndices), ...(progress.acceptedFileIndices ? { acceptedFileIndices: progress.acceptedFileIndices } : {}) }); void this.transferService?.progress(progress).catch(() => undefined); }

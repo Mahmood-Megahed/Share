@@ -13,6 +13,7 @@ export function diagnosticSummary(state: ClientSnapshot, urls: readonly string[]
     version: 'LanShare v1.8.3', status: state.status,
     preferLocalTcp: state.preferLocalTcp === true, lanRelayAvailable: state.lanRelayAvailable === true,
     transport: state.active?.transportKind === 'lan-http' ? 'Direct LAN HTTP' : state.active?.transportKind === 'lan-tcp' ? 'LAN TCP' : state.active?.transportKind === 'p2p' ? 'P2P' : '—',
+    lastTransferTiming: state.lastTransferTiming ?? null,
     lastTransportError: state.lastTransportError ?? null,
     route: state.hostingOffline ? 'Hosting Offline' : state.connectionRoute === 'lan' ? 'LAN Local' : state.connectionRoute === 'cloud' ? 'Cloud Signaling' : '—',
     websocket: safeDiagnosticUrl(state.serverUrl),

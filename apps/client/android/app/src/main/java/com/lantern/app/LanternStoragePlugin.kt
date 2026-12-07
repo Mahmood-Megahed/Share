@@ -9,6 +9,7 @@ import android.database.Cursor
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.os.PowerManager
 import android.provider.Settings
 import android.os.StatFs
@@ -179,6 +180,17 @@ class LanternStoragePlugin : Plugin() {
         @Volatile var input: InputStream? = null
         @Volatile var output: OutputStream? = null
         var progress: LanternHttpProgress? = null
+        private var networkNanos = 0L
+        private var storageNanos = 0L
+        fun <T> network(operation: () -> T): T {
+            val started = SystemClock.elapsedRealtimeNanos()
+            try { return operation() } finally { networkNanos += SystemClock.elapsedRealtimeNanos() - started }
+        }
+        fun <T> storage(operation: () -> T): T {
+            val started = SystemClock.elapsedRealtimeNanos()
+            try { return operation() } finally { storageNanos += SystemClock.elapsedRealtimeNanos() - started }
+        }
+        fun timing(): JSObject = JSObject().put("networkTransferMs", networkNanos / 1_000_000.0).put("hashAndPublishMs", storageNanos / 1_000_000.0)
         private val stopped = java.util.concurrent.CountDownLatch(1)
         @Volatile var pauseRevision = 0
         @Volatile private var paused = false
@@ -387,32 +399,37 @@ class LanternStoragePlugin : Plugin() {
         runHttp(call) { task ->
             task.progress = httpProgress(call, task, path, size)
             var pending: DestinationHandle? = null
+            var received = 0L
             try {
-                val target = createPending(path, size, mime); pending = target; task.output = target.output
-                val digest = MessageDigest.getInstance("SHA-256"); var received = 0L
+                val target = task.storage { createPending(path, size, mime) }; pending = target; task.output = target.output
+                val digest = MessageDigest.getInstance("SHA-256")
                 var failures = 0
                 while (true) {
                     task.check(); val revision = task.pauseRevision
                     try {
                         val connection = httpConnection(url); task.connection = connection; task.check()
                         connection.requestMethod = "GET"
-                        connection.setRequestProperty("Accept-Encoding", "identity")
                         if (received > 0) connection.setRequestProperty("Range", "bytes=$received-")
-                        if (!(connection.responseCode == (if (received > 0) 206 else 200) &&
-                            connection.getHeaderField("Content-Length")?.toLongOrNull() == size - received &&
-                            (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size"))) throw java.io.IOException("HTTP ${connection.responseCode}: download rejected or invalid range")
-                        val input = connection.inputStream; task.input = input
+                        val input = task.network {
+                            if (!(connection.responseCode == (if (received > 0) 206 else 200) &&
+                                connection.getHeaderField("Content-Length")?.toLongOrNull() == size - received &&
+                                (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size"))) throw java.io.IOException("HTTP ${connection.responseCode}: download rejected or invalid range")
+                            connection.inputStream
+                        }
+                        task.input = input
                         input.use { stream ->
                             val buffer = ByteArray(HTTP_BUFFER_BYTES)
                             while (received < size) {
                                 task.check()
-                                val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt())
+                                val count = task.network { stream.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt()) }
                                 if (count < 0) throw java.io.EOFException("Download interrupted")
                                 if (count == 0) continue
                                 // Only a completed write advances the hash and resume offset.
-                                try { target.output.write(buffer, 0, count) }
-                                catch (error: java.io.IOException) { throw IllegalStateException("Destination write failed", error) }
-                                digest.update(buffer, 0, count); received += count
+                                task.storage {
+                                    try { target.output.write(buffer, 0, count) }
+                                    catch (error: java.io.IOException) { throw IllegalStateException("Destination write failed", error) }
+                                    digest.update(buffer, 0, count); received += count
+                                }
                                 task.progress?.update(received)
                             }
                         }
@@ -425,15 +442,22 @@ class LanternStoragePlugin : Plugin() {
                     } finally { task.closeConnection() }
                 }
                 task.check()
-                val actual = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-                check(received == size && actual == sha256) { "Download SHA-256 mismatch" }
-                target.output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
-                target.output.close(); target.closed = true; task.check()
-                publishDestination(target, mime)
+                val actual = task.storage {
+                    val hash = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+                    check(received == size && hash == sha256) { "Download SHA-256 mismatch" }
+                    target.output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
+                    target.output.close(); target.closed = true; task.check()
+                    publishDestination(target, mime)
+                    hash
+                }
                 task.progress?.complete()
                 val uri = target.uri ?: target.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) } ?: error("Download URI missing")
-                call.resolve(JSObject().put("uri", uri.toString()).put("path", target.path).put("size", size.toString()).put("sha256", actual))
-            } catch (error: Exception) { pending?.let { runCatching { deleteDestination(it) } }; throw error }
+                call.resolve(JSObject().put("uri", uri.toString()).put("path", target.path).put("size", size.toString()).put("sha256", actual).put("timing", task.timing()))
+            } catch (error: Exception) {
+                pending?.let { runCatching { task.storage { deleteDestination(it) } } }
+                notifyListeners("httpProgress", JSObject().put("operationId", call.getString("operationId")).put("bytes", received.toString()).put("timing", task.timing()))
+                throw error
+            }
         }
     }
 
@@ -1059,25 +1083,20 @@ class LanternStoragePlugin : Plugin() {
     }
 
     private fun publishDestination(target: DestinationHandle, mime: String) {
-        val filesystem = if (target.uri != null) {
+        val scanTarget = if (target.uri != null) {
             val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             check(context.contentResolver.update(target.uri, values, null, null) == 1) { "Could not publish download" }
-            @Suppress("DEPRECATION")
-            runCatching {
-                context.contentResolver.query(target.uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst() && !cursor.isNull(0)) File(cursor.getString(0)) else null
-                }
-            }.getOrNull()
+            target.uri.toString()
         } else {
             val temporary = target.temporaryFile ?: error("Pending file missing")
             val file = target.file ?: error("Final file missing")
             check(temporary.renameTo(file)) { "Could not publish download" }
             reservedPaths.remove(file.absolutePath)
-            file
+            file.absolutePath
         }
         target.committed = true
-        if (filesystem != null && listOf("image/", "video/", "audio/").any { mime.startsWith(it) }) {
-            scans[filesystem.absolutePath] = mime
+        if (listOf("image/", "video/", "audio/").any { mime.startsWith(it) }) {
+            scans[scanTarget] = mime
             scheduleMediaScan()
         }
     }
@@ -1089,8 +1108,18 @@ class LanternStoragePlugin : Plugin() {
                 scanScheduled.set(false)
                 if (destroyed) return@Runnable
                 if (httpTasks.isNotEmpty()) { scheduleMediaScan(); return@Runnable }
-                val batch = scans.entries.map { it.key to it.value }
-                batch.forEach { (path, mime) -> scans.remove(path, mime) }
+                val pending = scans.entries.map { it.key to it.value }
+                pending.forEach { (path, mime) -> scans.remove(path, mime) }
+                // MediaStore path lookup can block on indexing too; keep it off HTTP workers.
+                val batch = pending.mapNotNull { (target, mime) ->
+                    if (!target.startsWith("content://")) target to mime
+                    else runCatching {
+                        @Suppress("DEPRECATION")
+                        context.contentResolver.query(Uri.parse(target), arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) to mime else null
+                        }
+                    }.getOrNull()
+                }
                 if (batch.isNotEmpty()) runCatching {
                     MediaScannerConnection.scanFile(context, batch.map { it.first }.toTypedArray(), batch.map { it.second }.toTypedArray(), null)
                 }

@@ -127,7 +127,7 @@ export class SignalingClient implements SignalingPort {
     this.profile = { ...options.device };
   }
   get connectionStatus(): ConnectionStatus { return this.status; }
-  get currentDevices(): readonly Device[] { return [...this.devices.values()]; }
+  get currentDevices(): readonly Device[] { return [...this.devices.values()].filter((device) => device.id !== this.self?.id && device.id !== this.options.deviceId); }
   get currentDevice(): Device | undefined { return this.self; }
 
   onStatus(listener: Callback<ConnectionStatus>): () => void { return this.add(this.statusSubscribers, listener); }
@@ -274,6 +274,10 @@ export class SignalingClient implements SignalingPort {
         catch (error) { this.report(error); this.disconnect(socket, 4002, 'Heartbeat send failed'); }
       }, message.heartbeatIntervalMs);
       this.setStatus('online');
+      if (!this.current(socket)) return;
+      this.devices.delete(message.self.id);
+      if (this.options.deviceId) this.devices.delete(this.options.deviceId);
+      this.publishDevices();
     } else if (message.type === 'presence') {
       this.devices.clear(); for (const device of message.devices) if (device.id !== this.self?.id) this.devices.set(device.id, device); this.publishDevices();
     } else if (message.type === 'device.upsert') {

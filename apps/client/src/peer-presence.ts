@@ -3,8 +3,10 @@ import type { Device } from '@lantern/client-sdk';
 export class PeerPresence {
   private readonly devices = new Map<string, Device>();
   private readonly removals = new Map<string, ReturnType<typeof setTimeout>>();
+  private localDeviceId: string | undefined;
   constructor(private readonly publish: (devices: readonly Device[]) => void, private readonly graceMs = 2500) {}
-  update(devices: readonly Device[], localDeviceId?: string): void {
+  update(devices: readonly Device[], localDeviceId = this.localDeviceId): void {
+    this.localDeviceId = localDeviceId;
     if (localDeviceId) {
       clearTimeout(this.removals.get(localDeviceId)); this.removals.delete(localDeviceId); this.devices.delete(localDeviceId);
       devices = devices.filter((device) => device.id !== localDeviceId);

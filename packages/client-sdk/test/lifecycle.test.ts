@@ -27,7 +27,7 @@ class TestSocket extends EventTarget implements SocketLike {
   welcome(): void { this.message({ version: 1, type: 'welcome', self, heartbeatIntervalMs: 1000, presenceTimeoutMs: 1800 }); }
   get listenerCount(): number { return [...this.handlers.values()].reduce((sum, entries) => sum + entries.size, 0); }
 }
-function setup(options: { store?: TrustedPeerStore; random?: () => number } = {}) {
+function setup(options: { store?: TrustedPeerStore; random?: () => number; deviceId?: string } = {}) {
   const sockets: TestSocket[] = [];
   const client = new SignalingClient({ endpoint, device: { name: self.name, type: self.type, os: self.os }, socketFactory: () => { const socket = new TestSocket(); sockets.push(socket); return socket; }, random: () => 0.5, ...options });
   clients.push(client);
@@ -88,6 +88,16 @@ describe('signaling SDK deadlines and lifecycle', () => {
       await vi.advanceTimersByTimeAsync(1); expect(sockets).toHaveLength(before + 1);
     }
     client.stop(); expect(sockets.every((entry) => entry.listenerCount === 0)).toBe(true);
+  });
+  it('excludes the stable local ID before welcome and purges a cached server self on welcome', async () => {
+    const { client, sockets } = setup({ deviceId: self.id });
+    await client.start(); const socket = sockets[0]!; socket.open();
+    socket.message({ version: 1, type: 'presence', devices: [self, peer] });
+    expect(client.currentDevices).toEqual([peer]);
+    socket.message({ version: 1, type: 'welcome', self: peer, heartbeatIntervalMs: 1000, presenceTimeoutMs: 1800 });
+    expect(client.currentDevices).toEqual([]);
+    socket.message({ version: 1, type: 'presence', devices: [self, peer] });
+    expect(client.currentDevices).toEqual([]);
   });
   it('updates self on rename, excludes self from discovery, and re-registers with the renamed profile', async () => {
     const { client, sockets, online } = setup(); const socket = await online(); client.rename('Renamed');

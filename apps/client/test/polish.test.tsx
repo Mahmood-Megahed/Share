@@ -3,10 +3,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { selectFiles } from '../src/sources';
 import { appendStaged, removeStaged, ThumbnailUrls } from '../src/staging';
-import { StagingPreview } from '../src/composer-polish';
+import { DiagnosticsCard, StagingPreview } from '../src/composer-polish';
 import { diagnosticSummary, diagnosticsPayload, safeDiagnosticUrl } from '../src/diagnostics';
 import { playChime, saveSoundEffects, soundEffectsEnabled } from '../src/sounds';
-import type { ClientSnapshot } from '../src/runtime';
+import type { ClientModel, ClientSnapshot } from '../src/runtime';
 
 beforeEach(() => { localStorage.clear(); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -46,6 +46,14 @@ describe('batch staging', () => {
   });
 });
 describe('diagnostics privacy', () => {
+  it.each(['en', 'ar'] as const)('shows the last stage breakdown and failure status in %s', (language) => {
+    const state = { status: 'online', serverUrl: '', devices: [], active: null, lastTransferTiming: { handshakeMs: 12, networkTransferMs: 234, hashAndPublishMs: 56, fileCount: 48, effectiveMBps: 7.89, transport: 'Direct LAN HTTP', status: 'failed' } } as unknown as ClientSnapshot;
+    render(<DiagnosticsCard state={state} runtime={{} as ClientModel} language={language} copy={async () => {}} />);
+    fireEvent.click(screen.getByText(language === 'en' ? 'Connection Diagnostics' : 'فحص الاتصال', { selector: 'summary' }));
+    const region = screen.getByRole('region', { name: language === 'en' ? 'Last LAN transfer timing' : 'توقيت آخر نقل محلي' });
+    for (const text of ['12.0 ms', '234.0 ms', '56.0 ms', '7.89 MB/s', language === 'en' ? 'Transfer failed' : 'فشل النقل']) expect(region.textContent).toContain(text);
+    expect(region.textContent).not.toContain(' / ');
+  });
   it('copies only allowlisted health fields and sanitized endpoints', () => {
     const state = { status: 'online', hostingOffline: true, serverUrl: 'wss://user:password@host.example/private-token?token=secret#pair', devices: [{ id: 'private-peer-id' }], pairTicket: { code: '0427', qrPayload: 'private-qr' }, trustedPeers: [{ token: 'trust-secret' }] } as unknown as ClientSnapshot;
     const summary = diagnosticSummary(state, ['http://192.168.1.2:8787/?key=private', 'http://192.168.1.2:8787/'], true);

@@ -18,6 +18,15 @@ describe('peer disconnect grace', () => {
     expect(publish).toHaveBeenLastCalledWith([]); presence.clear();
   });
 
+  it('retains self-exclusion through snapshots without a local ID and clear/reconnect', () => {
+    const publish = vi.fn(); const presence = new PeerPresence(publish);
+    presence.update([device], device.id);
+    presence.update([device]);
+    presence.clear(); presence.update([device]);
+    expect(publish.mock.calls.every(([devices]) => devices.length === 0)).toBe(true);
+    presence.clear();
+  });
+
   it('retains a peer through a brief loss and cancels removal on same-ID upsert', () => {
     vi.useFakeTimers();
     const publish = vi.fn(); const presence = new PeerPresence(publish);

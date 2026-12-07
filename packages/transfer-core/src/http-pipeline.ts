@@ -34,8 +34,9 @@ export class HttpFileProgress {
   update(fileIndex: number, value: bigint): bigint {
     const file = this.files.find((entry) => entry.fileIndex === fileIndex);
     if (file && value >= 0n && value <= BigInt(file.size)) this.bytes.set(fileIndex, value > (this.bytes.get(fileIndex) ?? 0n) ? value : this.bytes.get(fileIndex) ?? 0n);
-    return [...this.bytes.values()].reduce((sum, bytes) => sum + bytes, 0n);
+    return this.transferredBytes;
   }
+  get transferredBytes(): bigint { return [...this.bytes.values()].reduce((sum, bytes) => sum + bytes, 0n); }
   complete(fileIndex: number): bigint {
     this.verified.add(fileIndex);
     return this.update(fileIndex, BigInt(this.files.find((file) => file.fileIndex === fileIndex)?.size ?? '0'));

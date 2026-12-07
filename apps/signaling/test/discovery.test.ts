@@ -37,6 +37,11 @@ describe('discovery and presence over real WebSockets', () => {
     expect(await observer.client.wait('device.left')).toMatchObject({ deviceId });
     expect(await observer.client.wait('device.upsert')).toMatchObject({ device: { id: deviceId, name: 'Browser' } });
     expect(server.hub.size).toBe(2);
+    expect((await replacement.wait('presence')).devices.map((device) => device.id)).toEqual([observer.id]);
+    // The old close callback must not evict the new owner of the same ID.
+    replacement.send({ version: 1, type: 'rename', name: 'Fresh desktop' });
+    expect(await observer.client.wait('device.upsert', (message) => message.device.name === 'Fresh desktop')).toMatchObject({ device: { id: deviceId } });
+    await replacement.barrier(); expect(server.hub.size).toBe(2);
   });
 
   it('removes a trusted-only device from subnet visibility in both directions', async () => {
