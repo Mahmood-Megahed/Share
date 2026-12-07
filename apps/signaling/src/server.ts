@@ -11,6 +11,7 @@ import { clientAddress } from './network.js';
 import { RateLimiter } from './rate-limit.js';
 import { hasClient, serveClient } from './static.js';
 import { GuestDrops } from './drops.js';
+import { GuestReceives } from './guest-receive.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import { LanStreamManager } from './lan-stream.js';
 import type { DuplicatePolicy } from './disk-storage.js';
@@ -26,13 +27,14 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
   const staticAvailable = hasClient();
   let closed: Promise<void> | undefined;
   const drops: GuestDrops = new GuestDrops(config, () => http.address());
+  const receives = new GuestReceives(config, () => http.address(), options);
   const http = createServer({ maxHeaderSize: 8192, requestTimeout: 0, headersTimeout: 15_000 }, (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('X-Frame-Options', 'DENY');
     response.setHeader('Referrer-Policy', 'no-referrer');
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
-    if (streams.handle(request, response) || drops.handle(request, response)) return;
+    if (receives.handle(request, response) || streams.handle(request, response) || drops.handle(request, response)) return;
     const staticRequest = (request.headers.accept ?? '').includes('text/html') || extname(request.url?.split('?')[0] ?? '') !== '';
     if (staticAvailable && staticRequest && request.url !== '/healthz' && request.url !== '/readyz' && request.url !== '/ws' && request.url?.split('?')[0] !== '/api/lan-info' && ['GET', 'HEAD'].includes(request.method ?? '')) {
       void serveClient(request, response); return;
@@ -61,7 +63,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     const origin = request.headers.origin;
     if (origin && (config.allowedOrigins.has(origin) || ['http://localhost', 'https://localhost', 'capacitor://localhost'].includes(origin))) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); }
     response.writeHead(stopping ? 503 : 200);
-    response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ status: stopping ? 'stopping' : 'ok', version: options.healthVersion ?? 1 }));
+    response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ status: stopping ? 'stopping' : 'ok', version: options.healthVersion ?? 1, guestReceive: receives.enabled }));
   });
   http.keepAliveTimeout = 10_000;
   http.maxRequestsPerSocket = 100;
@@ -164,7 +166,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
           });
         });
       });
-      closed = Promise.all([closed, drops.close(), streams.close()]).then(() => undefined);
+      closed = Promise.all([closed, drops.close(), receives.close(), streams.close()]).then(() => undefined);
       return closed;
     },
   };

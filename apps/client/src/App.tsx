@@ -9,6 +9,7 @@ import { watchDesktopLaunchFiles } from './desktop-sources';
 import { DesktopLifecycle, DesktopSavedFile, DesktopSettings, DesktopDiagnostics, AutoAcceptedNotice, ClipboardNotice } from './desktop-ui';
 import { TrustedDeviceSettings } from './trusted-device-settings';
 import { APP_VERSION, UpdateSettings } from './updates';
+import { useGuestReceive } from './guest-receive';
 import { createGuestDrop, type DropSession } from './guest-drop';
 import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -197,7 +198,7 @@ function PhoneJoinSheet({ urls, t, onClose }: { urls: readonly string[]; t: Text
   const [selected, setSelected] = useState(urls[0] ?? '');
   return <Sheet title={t.openPhone} onClose={onClose}><div className='pair-display'><p className='muted'>{t.phoneHint}</p>{selected && <QrDisplay payload={selected} label={t.openPhone} />}<label className='input-label' htmlFor='lan-address'>{t.lanAddress}</label><select id='lan-address' className='name-input bidi-isolate' dir='ltr' value={selected} onChange={(event) => setSelected(event.target.value)}>{urls.map((url) => <option key={url} value={url}>{url}</option>)}</select><CopyButton value={selected} t={t} />{selected.startsWith('http:') && <p className='muted settings-empty'>{t.lanSecureHint}</p>}</div></Sheet>;
 }
-function GuestDropSheet({ session, language, t, onClose }: { session: DropSession; language: Language; t: Text; onClose: (clear: boolean) => void }) {
+function GuestDropSheet({ session, language, t, onClose, embedded = false }: { session: DropSession; language: Language; t: Text; onClose: (clear: boolean) => void; embedded?: boolean }) {
   const [status, setStatus] = useState({ running: true, downloads: 0 });
   const [now, setNow] = useState(Date.now());
   const [error, setError] = useState(false);
@@ -213,14 +214,15 @@ function GuestDropSheet({ session, language, t, onClose }: { session: DropSessio
   }, [session]);
   const seconds = Math.max(0, Math.ceil((session.expiresAt - now) / 1000));
   const stop = (clear = false) => { void session.stop().then(() => onClose(clear)).catch(() => setError(true)); };
-  return <Sheet title={ar ? 'مشاركة برابط مباشر' : 'Share via Direct Link'} onClose={() => onClose(false)}><div className='pair-display'>
+  const content = <div className='pair-display'>
     {status.running && seconds > 0 && <QrDisplay payload={url} label={t.qrCode} />}
     <select className='name-input bidi-isolate' aria-label={t.lanAddress} dir='ltr' value={url} onChange={(event) => setUrl(event.target.value)}>{session.urls.map((value) => <option key={value}>{value}</option>)}</select><CopyButton value={url} t={t} label={ar ? 'نسخ الرابط' : 'Copy Link'} />
     <p role='status'>{seconds}s · {!status.running || !seconds ? (ar ? 'انتهت المشاركة' : 'Sharing ended') : (ar ? 'جاهز للتنزيل' : 'Ready to download')} · {status.downloads} {ar ? 'تنزيلات مكتملة' : 'completed downloads'}</p>
     <p className='muted'>{ar ? 'افتح الرابط على نفس شبكة Wi-Fi. الرابط متاح لمن يملكه لمدة 10 دقائق.' : 'Open on the same Wi-Fi network. Anyone with this link can download for 10 minutes.'}</p>
     {error && <p role='alert'>{ar ? 'تعذر تحديث الرابط أو إيقافه.' : 'Could not update or stop the link. Try again.'}</p>}
     <button className='secondary-button' onClick={() => stop(true)}>{ar ? 'إيقاف المشاركة' : 'Stop Sharing'}</button>
-  </div></Sheet>;
+  </div>;
+  return embedded ? content : <Sheet title={ar ? 'مشاركة برابط مباشر' : 'Share via Direct Link'} onClose={() => onClose(false)}>{content}</Sheet>;
 }
 function cameraAvailable(): boolean {
   return typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia &&
@@ -398,6 +400,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
   const [guestDrop, setGuestDrop] = useState<DropSession | null>(null);
   const [guestOpen, setGuestOpen] = useState(false);
+  const [qrTab, setQrTab] = useState<'send' | 'receive'>('send');
   const guestRef = useRef<DropSession | null>(null);
   const [creatingDrop, setCreatingDrop] = useState(false);
   const [dropError, setDropError] = useState(false);
@@ -437,6 +440,8 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   const verifiedHaptics = useRef(new Set<string>());
   const failedHaptics = useRef(new Set<string>());
   const t = words[language];
+  const receive = useGuestReceive(state, runtime, language, t.guestBrowser);
+  const guestOffer = receive.offers.find((offer) => offer.state === 'pending');
   const textBytes = new TextEncoder().encode(textDraft).byteLength;
   const nativeAndroid = currentPlatform() === 'android' || !!androidBridge;
   const dark = theme === 'dark' || theme === 'system' && systemDark;
@@ -651,10 +656,16 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     <main>
       <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
       {clipboardMessage && <div className='completion-toast' role='status'>{t[clipboardMessage]}</div>}
-      {guestDrop && <button className='network-pill active-share-pill' onClick={() => setGuestOpen(true)}><span className='live-dot' />{language === 'ar' ? 'رابط مباشر نشط' : 'Active Share Link'}</button>}
+      {receive.session && <button className='network-pill active-share-pill' onClick={() => { setQrTab('receive'); setGuestOpen(true); }}><span className='live-dot' />{t.activeReceive}</button>}
+      {receive.offers.filter((offer) => ['approved', 'uploading', 'completed', 'failed'].includes(offer.state)).map((offer) => {
+        const percent = offer.state === 'completed' ? 100 : offer.totalBytes ? Math.floor(offer.receivedBytes / offer.totalBytes * 100) : 0;
+        const label = offer.state === 'completed' ? t.receiveCompleted : offer.state === 'failed' ? t.failed : t.receiveUploading;
+        return <section key={offer.offerId} className='transfer-panel' aria-label={label}><h3 dir='auto'>{offer.senderLabel || t.guestBrowser}</h3><p role='status'>{label} · {t.receiveFileCount.replace('{count}', String(offer.files.length))} · {formatBytes(offer.receivedBytes)}</p><div className='progress-track' role='progressbar' aria-label={t.receiveUploading} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}><div style={{ width: `${percent}%` }} /></div></section>;
+      })}
+      {guestDrop && <button className='network-pill active-share-pill' onClick={() => { setQrTab('send'); setGuestOpen(true); }}><span className='live-dot' />{language === 'ar' ? 'رابط مباشر نشط' : 'Active Share Link'}</button>}
       <section className='hero'><span className='network-pill'><span className={state.status === 'online' ? 'live-dot' : 'status-dot'} />{state.discovering ? t.scanningLan : state.status === 'online' && state.connectionRoute ? state.hostingOffline ? t.hostingOffline : state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling : t[state.status]}</span>{(state.status !== 'online' || state.hostingOffline) && <button className='quiet-button' disabled={state.discovering || busy} onClick={() => runtime.rescanLan?.()}>{state.discovering ? t.scanningLan : t.rescanLan}</button>}<h1>{t.nearby}</h1><p className='hero-intro'>{t.intro}</p><p className='hero-description'>{t.description}</p>
         <div className='radar' aria-hidden='true'><i /><i /><i /><div className='radar-orbit orbit-one'><Smartphone size={19} /></div><div className='radar-orbit orbit-two'><Laptop size={21} /></div><div className='radar-center'><Radio size={43} strokeWidth={1.2} /></div><span className='radar-spark' /></div>
-        <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'><button className='secondary-button' disabled={clipboardReading} onClick={() => { void sendClipboard(); }}>{clipboardReading && <LoaderCircle className='spin' size={15} />}{t.sendClipboard}</button><button className='secondary-button' onClick={() => setTextComposer(true)}>{t.sendText}</button>{lanUrls.length > 0 && <button className='secondary-button' onClick={() => setPhoneJoin(true)}><Smartphone size={17} />{t.openPhone}</button>}<button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
+        <div className='send-controls'><button className='primary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}><ArrowUpRight size={21} />{t.send}</button><button className='folder-button' aria-label={t.folders} title={t.folders} onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}><Folder size={21} /></button></div><p className='drop-caption'>{t.drop}</p><div className='hero-secondary-actions'>{receive.capable && <button className='secondary-button' onClick={() => { setQrTab('send'); setGuestOpen(true); }}>{t.qrTransfer}</button>}<button className='secondary-button' disabled={clipboardReading} onClick={() => { void sendClipboard(); }}>{clipboardReading && <LoaderCircle className='spin' size={15} />}{t.sendClipboard}</button><button className='secondary-button' onClick={() => setTextComposer(true)}>{t.sendText}</button>{lanUrls.length > 0 && <button className='secondary-button' onClick={() => setPhoneJoin(true)}><Smartphone size={17} />{t.openPhone}</button>}<button className='secondary-button' onClick={() => setPairing(true)}><Radio size={17} />{t.pairDevice}</button><button className='secondary-button' onClick={() => setSettings(true)}><Settings2 size={17} />{t.settings}</button></div>
         {isNativeAndroid() && state.status !== 'online' && <button className='secondary-button' disabled={busy || state.hostingOffline} onClick={() => runtime.hostOfflineRoom?.()}><Wifi size={17} />{t.hostOfflineRoom}</button>}
         <input ref={files} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.browse} data-testid='files-input' onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} /><input ref={folders} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.folders} onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} />
       </section>
@@ -669,7 +680,25 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       <div className='trust-row'><span><ShieldCheck size={15} />{t.private}</span><span><Wifi size={15} />{t.direct}</span><span><Check size={15} />{t.encrypted}</span></div>
     </main><footer><span className='footer-mark'>LanShare.</span><span>{t.footer}</span><span className='footer-hint'>{t.hint}</span></footer>
     {textComposer && !incoming && <Sheet title={t.sendText} onClose={() => setTextComposer(false)}><label className='input-label' htmlFor='text-drop'>{t.textHint}</label><textarea autoFocus id='text-drop' className='payload-input text-composer' dir='auto' value={textDraft} maxLength={MAX_TEXT_BYTES} onChange={(event) => setTextDraft(event.target.value)} aria-describedby='text-budget' /><p id='text-budget' className='muted text-budget bidi-isolate' dir='ltr' role='status'>{textBytes > MAX_TEXT_BYTES ? t.textLimit : `${textBytes.toLocaleString()} / 65,536 B`}</p><h2 className='settings-subtitle'>{t.choose}</h2>{clipboardSendBar}{multiControls}{peerTargets}{!state.devices.length && <p className='muted settings-empty'>{t.emptyHint}</p>}</Sheet>}
-    {guestDrop && guestOpen && <GuestDropSheet session={guestDrop} language={language} t={t} onClose={(clear) => { setGuestOpen(false); if (clear) { guestRef.current = null; setGuestDrop(null); } }} />}
+    {guestOpen && <Sheet title={receive.capable || receive.session ? t.qrTransfer : language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'} onClose={() => setGuestOpen(false)}>
+      <div className='panel-tabs' role='tablist' aria-label={t.qrTransfer}>
+        <button role='tab' id='qr-send-tab' aria-controls='qr-panel' aria-selected={qrTab === 'send'} onClick={() => setQrTab('send')}>{t.sendQr}</button>
+        {(receive.capable || receive.session) && <button role='tab' id='qr-receive-tab' aria-controls='qr-panel' aria-selected={qrTab === 'receive'} onClick={() => { setQrTab('receive'); void receive.start(); }}>{t.receiveQr}</button>}
+      </div>
+      <div id='qr-panel' role='tabpanel' aria-labelledby={qrTab === 'receive' ? 'qr-receive-tab' : 'qr-send-tab'}>
+        {qrTab === 'send' ? guestDrop ? <GuestDropSheet embedded session={guestDrop} language={language} t={t} onClose={(clear) => { setGuestOpen(false); if (clear) { guestRef.current = null; setGuestDrop(null); } }} /> : <div className='pair-display'><p className='muted'>{t.receiveSendHint}</p><button className='primary-button' onClick={() => { setGuestOpen(false); if (nativeAndroid) chooseNative('files'); else files.current?.click(); }}>{t.receiveChoose}</button></div> : <div className='pair-display'>
+          <p className='muted'>{t.receiveHint}</p>
+          {receive.session ? <><QrDisplay payload={receive.session.url} label={t.receiveQr} /><p className='receive-url bidi-isolate' dir='ltr'>{receive.session.url}</p><CopyButton value={receive.session.url} t={t} label={t.copyReceiveLink} /><p role='status'>{t.receiveReady} · {receive.seconds} {t.receiveSeconds}</p><button className='secondary-button' disabled={receive.busy} onClick={() => { void receive.stop(); }}>{t.stopReceiving}</button></> : <button className='primary-button' disabled={receive.busy || !receive.capable} onClick={() => { void receive.start(); }}>{t.startReceiving}</button>}
+          {receive.error && <p role='alert'>{t.receiveFailed}</p>}
+        </div>}
+      </div>
+    </Sheet>}
+    {guestOffer && <Sheet title={t.guestApproval} onClose={() => { void receive.decide(guestOffer.offerId, false); }}>
+      <div className='incoming-sender'><h2 dir='auto'>{guestOffer.senderLabel || t.guestBrowser}</h2></div><p className='selection-summary'>{t.receiveFileCount.replace('{count}', String(guestOffer.files.length))}<strong dir='ltr'>{formatBytes(guestOffer.totalBytes)}</strong></p>
+      <ul className='file-preview'>{guestOffer.files.map((file, index) => <li key={index}><bdi dir='ltr'>{file.name}</bdi><small>{formatBytes(file.size)}</small></li>)}</ul>
+      {guestOffer.insufficientStorage && <p role='alert'>{t.receiveNoSpace}</p>}{receive.error && <p role='alert'>{t.receiveFailed}</p>}
+      <div className='consent-actions'><button autoFocus className='secondary-button' disabled={receive.busy} onClick={() => { void receive.decide(guestOffer.offerId, false); }}>{t.receiveDecline}</button><button className='primary-button' disabled={receive.busy || guestOffer.insufficientStorage} onClick={() => { void receive.decide(guestOffer.offerId, true); }}>{t.receiveAccept}</button></div>
+    </Sheet>}
     {phoneJoin && lanUrls.length > 0 && <PhoneJoinSheet urls={lanUrls} t={t} onClose={() => setPhoneJoin(false)} />}
     {selection && !guestOpen && !textComposer && !incoming && <Sheet staging title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p>{clipboardSendBar}<StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><label><input type='checkbox' checked={oneTime} onChange={(event) => setOneTime(event.target.checked)} />{language === 'ar' ? 'تنزيل لمرة واحدة' : 'One-time download'}</label><button className='secondary-button' disabled={creatingDrop || !!guestDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid, oneTime).then(async (session) => { if (!mounted.current) { await session.stop(); return; } const sharedTree = selection; const sharing: DropSession = { ...session, stop: async () => { await session.stop(); await sharedTree.close(); } }; guestRef.current = sharing; setGuestDrop(sharing); setGuestOpen(true); setMulti(false); setSelectedPeers([]); if (selectionRef.current === sharedTree) { selectionRef.current = null; setSelection(null); } }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{peerTargets}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</Sheet>}
     {pairing && !state.pairRequest && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}

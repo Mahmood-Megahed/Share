@@ -48,6 +48,7 @@ export interface ClientSnapshot {
   autoCopyTrustedText?: boolean; clipboardNotice?: string; lanBytesSaved?: string; autoAcceptTrusted?: boolean; visibility: 'network' | 'trusted'; trustedPeers: readonly TrustedPeer[]; history: readonly TransferHistoryEntry[];
 }
 export interface ClientModel {
+  recordGuestReceive?(entry: TransferHistoryEntry): void;
   subscribe(listener: () => void): () => void; getSnapshot(): ClientSnapshot; start(): void; stop(): void;
   retry?(id: string): Promise<void>;
   resetLanBytesSaved?(): void; pause?(): void; resume?(): Promise<void>; discard?(): Promise<void>;
@@ -470,6 +471,12 @@ export class ClientRuntime implements ClientModel {
     void this.client?.forgetTrusted(token);
   }
   resetLanBytesSaved(): void { this.patch({ lanBytesSaved: resetLanSavings() }); }
+  recordGuestReceive(entry: TransferHistoryEntry): void {
+    if (this.historyRecorded.has(entry.id)) return;
+    this.historyRecorded.add(entry.id);
+    const history = [entry, ...this.snapshot.history.filter((item) => item.id !== entry.id)].slice(0, HISTORY_LIMIT);
+    this.patch({ history }); savePreference('history', JSON.stringify(history));
+  }
   clearHistory(): void { this.historyRecorded.clear(); this.patch({ history: [] }); savePreference('history', '[]'); }
   private rememberPeer(token: string, peer: Device): void {
     const trustedPeers = [{ token, peer: { name: peer.name, type: peer.type, os: peer.os } }, ...this.snapshot.trustedPeers.filter((item) => item.token !== token)].slice(0, 32);

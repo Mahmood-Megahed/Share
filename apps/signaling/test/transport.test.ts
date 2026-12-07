@@ -140,7 +140,7 @@ describe('HTTP endpoints and lifecycle', () => {
     for (const path of ['/healthz', '/readyz']) {
       const response = await httpRequest(url, path);
       expect(response.status).toBe(200);
-      expect(JSON.parse(response.body)).toEqual({ status: 'ok', version: 1 });
+      expect(JSON.parse(response.body)).toEqual({ status: 'ok', version: 1, guestReceive: true });
       expect(response.headers['cache-control']).toBe('no-store');
       expect(response.headers['x-content-type-options']).toBe('nosniff');
       expect(response.headers['content-type']).toContain('application/json');

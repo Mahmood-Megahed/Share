@@ -1,3 +1,4 @@
+import { guestReceiveWords } from '@lantern/protocol';
 export type Language = 'en' | 'ar';
 export function readPreference(key: string): string | null {
   try { return localStorage.getItem('lantern.' + key); } catch { return null; }
@@ -24,6 +25,7 @@ export function formatEta(seconds: number | null, language: Language = 'en'): st
 }
 export const words = {
   en: {
+    ...guestReceiveWords.en,
     directFilesReady: 'Files ready for direct download for 20 minutes', identicalSkipped: 'Identical · verified and skipped',
     groupLooseFiles: 'Group loose multi-file receives into a dated folder', groupLooseFilesFailed: 'Could not save folder grouping. Finish active transfers and try again.', viewReceivedFiles: 'View received files ({count})', clipboardEmpty: 'Clipboard is empty', sendToDevice: 'Send to {name}',
     paused: 'Paused', pause: 'Pause', resume: 'Resume', batchSent: '{completed} of {total} sent • {failed} failed', batchReceived: '{completed} of {total} received • {failed} failed',
@@ -77,6 +79,7 @@ export const words = {
     connectionMode: 'Connection mode', modeAuto: 'Automatic', modeLan: 'LAN only (default)', modeCloud: 'Cloud', connectionModeHint: 'LAN only keeps discovery on your local network. Automatic can also try cloud signaling. Files transfer directly between devices.', scanningLan: 'Finding a local LanShare server…', rescanLan: 'Rescan', lanLocal: 'LAN Local', hostingOffline: 'Hosting Offline', hostOfflineRoom: 'Host Offline Room', cloudSignaling: 'Cloud Signaling', noServerFound: 'No local server found and no cloud fallback is available.', cloudUnavailable: 'Cloud mode needs a WSS server URL.', folderCount: 'folders', transferCount: 'files'
   },
   ar: {
+    ...guestReceiveWords.ar,
     directFilesReady: 'الملفات جاهزة للتنزيل المباشر لمدة 20 دقيقة', identicalSkipped: 'مطابق · تم التحقق والتخطي',
     groupLooseFiles: 'تجميع الملفات المتعددة في مجلد مؤرخ', groupLooseFilesFailed: 'تعذر حفظ تجميع المجلدات. أكمل النقل الجاري ثم حاول مجددًا.', viewReceivedFiles: 'عرض الملفات المستلمة ({count})', clipboardEmpty: 'الحافظة فارغة', sendToDevice: 'إرسال إلى {name}',
     paused: 'متوقف مؤقتاً', pause: 'إيقاف مؤقت', resume: 'استكمال', batchSent: 'تم إرسال {completed} من {total} • فشل {failed}', batchReceived: 'تم استلام {completed} من {total} • فشل {failed}',

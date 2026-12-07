@@ -1,3 +1,4 @@
+export { guestReceiveWords } from './guest-receive.js';
 export { looseBatchFolder } from './receive-layout.js';
 import { safeRelativePath } from './safety.js';
 export { safeRelativePath, safeHttpLink } from './safety.js';
