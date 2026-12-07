@@ -50,7 +50,12 @@ async function setup(env: NodeJS.ProcessEnv = {}, maxBytes = MAX_DROP_BYTES) {
 async function directories(): Promise<string[]> {
   return Promise.all(vi.mocked(mkdtemp).mock.results.filter(result => result.type === 'return').map(result => result.value as Promise<string>));
 }
-async function absent(paths: string[]) { for (const path of paths) await expect(access(path)).rejects.toThrow(); }
+async function absent(paths: string[]) {
+  for (const path of paths) await expect.poll(async () => {
+    try { await access(path); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return true; }
+  }).toBe(true);
+}
 
 describe('LAN guest drops', () => {
   it.each(['10.0.0.1', '172.16.0.1', '172.31.255.255', '192.168.1.1'])('accepts RFC1918 %s', address => expect(privateIpv4(address)).toBe(true));
@@ -217,6 +222,23 @@ it('revokes after a finished keep-alive download while its file stream is still 
     expect((await send(`/api/drops/${uploaded.json.token}`, 'DELETE')).status).toBe(200);
     expect((await send(`/drop/${uploaded.json.token}`, 'GET')).status).toBe(404);
   } finally { release?.(); }
+});
+it('revokes a download after Content-Length bytes arrive before the file emits EOF', async () => {
+  const { send } = await setup(); const uploaded = await send();
+  const source = new PassThrough(); source.write('abcd');
+  vi.mocked(createReadStream).mockReturnValueOnce(source as unknown as ReturnType<typeof createReadStream>);
+  expect((await send(`/drop/${uploaded.json.token}`, 'GET')).body.toString()).toBe('abcd');
+  expect(source.readableEnded).toBe(false);
+  expect((await send(`/api/drops/${uploaded.json.token}`, 'DELETE')).status).toBe(200);
+  expect(source.destroyed).toBe(true);
+});
+it('releases a one-time preview at response completion before delayed file EOF', async () => {
+  const { send } = await setup(); const uploaded = await send(undefined, undefined, 'abcdefgh', { 'X-One-Time': 'true' });
+  const source = new PassThrough(); source.write('abc');
+  vi.mocked(createReadStream).mockReturnValueOnce(source as unknown as ReturnType<typeof createReadStream>);
+  expect((await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: 'bytes=0-2' })).body.toString()).toBe('abc');
+  expect((await send(`/api/drops/${uploaded.json.token}`, 'GET')).json).toMatchObject({ activeDownloads: 0, running: true, downloads: 0 });
+  expect((await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: 'bytes=3-' })).body.toString()).toBe('defgh');
 });
 it('does not advertise virtual adapters even when they precede physical Wi-Fi', async () => {
   const { rankedLanIpv4 } = await import('../src/lan-addresses.js');

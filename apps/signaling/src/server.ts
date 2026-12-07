@@ -16,7 +16,7 @@ import { LanStreamManager } from './lan-stream.js';
 import type { DuplicatePolicy } from './disk-storage.js';
 import { cleanupTempFiles } from './temp-cleanup.js';
 
-export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy } = {}) {
+export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; healthVersion?: string } = {}) {
   const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory, options.duplicatePolicy);
   const hub = new SignalingHub(config, streams);
   const admission = new RateLimiter(30, 60000);
@@ -61,7 +61,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     const origin = request.headers.origin;
     if (origin && (config.allowedOrigins.has(origin) || ['http://localhost', 'https://localhost', 'capacitor://localhost'].includes(origin))) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); }
     response.writeHead(stopping ? 503 : 200);
-    response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ status: stopping ? 'stopping' : 'ok', version: 1 }));
+    response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ status: stopping ? 'stopping' : 'ok', version: options.healthVersion ?? 1 }));
   });
   http.keepAliveTimeout = 5000;
   http.maxRequestsPerSocket = 100;

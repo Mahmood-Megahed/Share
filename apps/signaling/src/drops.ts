@@ -90,7 +90,7 @@ export class GuestDrops {
     drop.available = false;
     const streams = [...drop.streams];
     // A finished response may still own a keep-alive socket until its finish listener runs.
-    for (const stream of streams) if (!(stream instanceof ServerResponse && stream.writableFinished)) stream.destroy();
+    for (const stream of streams) if (!(stream instanceof ServerResponse && stream.writableEnded)) stream.destroy();
     await Promise.allSettled(streams.map((stream) => finished(stream)));
     await rm(drop.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     this.directories.delete(drop.directory);
@@ -182,15 +182,44 @@ export class GuestDrops {
     response.writeHead(range ? 206 : 200, { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${range.start}-${range.end}/${drop.size}` } : {}), 'Content-Type': 'application/octet-stream', 'Content-Length': range ? range.end - range.start + 1 : drop.size,
       'Content-Disposition': `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`,
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' });
+    const length = range ? range.end - range.start + 1 : drop.size;
+    let sent = 0, released = false, completed = false;
+    const release = () => {
+      if (released) return;
+      released = true; drop.running -= 1;
+      completed = response.writableFinished && sent === length;
+      if (completed && (!range || range.end === drop.size - 1)) {
+        drop.downloads += 1;
+        if (drop.oneTime) drop.available = false;
+      }
+      this.active.delete(response); drop.streams.delete(response);
+      source.unpipe(response); source.destroy();
+    };
+    const failed = () => { if (!response.writableEnded) response.destroy(); };
+    response.once('finish', release); response.once('close', release); source.once('error', failed);
     try {
-      await pipeline(source, response);
-      if (response.writableFinished && (!range || range.end === drop.size - 1)) { drop.downloads += 1; if (drop.oneTime) await this.remove(drop); }
+      const done = finished(response);
+      // pipe installs its write listener first, preserving backpressure before this byte counter.
+      source.pipe(response);
+      source.on('data', (chunk) => {
+        sent += Buffer.byteLength(chunk);
+        // Clients may reuse the socket as soon as Content-Length arrives, before file EOF.
+        if (sent === length) response.end();
+      });
+      if (length === 0) response.end();
+      await done;
+      if (completed && drop.oneTime && !drop.available) await this.remove(drop);
     } catch { /* Aborted downloads do not consume a one-time link. */ }
-    finally { drop.running -= 1; this.active.delete(source); this.active.delete(response); drop.streams.delete(source); drop.streams.delete(response); }
+    finally {
+      release();
+      await Promise.allSettled([finished(source)]);
+      source.off('error', failed); response.off('finish', release); response.off('close', release);
+      this.active.delete(source); drop.streams.delete(source);
+    }
   }
   async close(): Promise<void> {
     this.stopped = true; clearInterval(this.timer);
-    for (const stream of this.active) if (!(stream instanceof ServerResponse && stream.writableFinished)) stream.destroy();
+    for (const stream of this.active) if (!(stream instanceof ServerResponse && stream.writableEnded)) stream.destroy();
     await Promise.allSettled([...this.pending]);
     this.entries.clear();
     await Promise.all([...this.directories].map((directory) => rm(directory, { recursive: true, force: true })));
