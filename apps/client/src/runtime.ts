@@ -312,7 +312,7 @@ export class ClientRuntime implements ClientModel {
       this.endpoint = endpoint; this.patch({ serverUrl: endpoint, connectionRoute: connectionRoute(endpoint) });
       const client = new SignalingClient({ endpoint, device: this.snapshot.profile, ...(this.deviceId ? { deviceId: this.deviceId } : {}), socketFactory: (url) => new WebSocket(url), visibility: this.snapshot.visibility });
       this.client = client;
-      this.unsubscribers = [client.onDevices((devices) => this.presence.update(devices)), client.onStatus((status) => {
+      this.unsubscribers = [client.onDevices((devices) => this.presence.update(devices, client.currentDevice?.id ?? this.deviceId)), client.onStatus((status) => {
         if (status !== 'online') this.localTcpPeers.clear();
         this.patch({ status, lanRelayAvailable: client.lanRelayAvailable, ...(status === 'online' ? { problem: null } : {}) });
         if (status === 'online') { rememberLanHost(endpoint); this.queue.kick(); clearTimeout(this.fallbackTimer); this.fallbackTimer = undefined; this.scheduleElection(client); }

@@ -51,6 +51,11 @@ import java.util.concurrent.TimeUnit
 @CapacitorPlugin(name = "LanternStorage", permissions = [Permission(alias = "legacyStorage", strings = [Manifest.permission.WRITE_EXTERNAL_STORAGE])])
 class LanternStoragePlugin : Plugin() {
     private val io: ExecutorService = Executors.newSingleThreadExecutor()
+    private val httpIo: ExecutorService = Executors.newFixedThreadPool(4)
+    private val scanner = Executors.newSingleThreadScheduledExecutor()
+    private val scans = ConcurrentHashMap<String, String>()
+    private val scanScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val reservedPaths = ConcurrentHashMap.newKeySet<String>()
     private val writerLock = Any()
     private var writerClosing = false
     private val writerSlots = Semaphore(MAX_STORAGE_TASKS)
@@ -163,6 +168,8 @@ class LanternStoragePlugin : Plugin() {
             destinations.clear()
         }
         io.shutdown()
+        httpIo.shutdown()
+        scanner.shutdown()
         super.handleOnDestroy()
     }
 
@@ -187,8 +194,10 @@ class LanternStoragePlugin : Plugin() {
             } else resumed.countDown()
         }
         @Synchronized fun releaseLocks() { locks?.close(); locks = null }
-        fun closeConnection() {
-            runCatching { connection?.disconnect() }; connection = null
+        fun closeConnection(reusable: Boolean = false) {
+            val current = connection; connection = null
+            // Abort first to unblock an active read; consumed responses stay pooled.
+            if (!reusable) runCatching { current?.disconnect() }
             runCatching { input?.close() }; input = null
         }
         fun cancel() {
@@ -224,6 +233,8 @@ class LanternStoragePlugin : Plugin() {
             url.path.matches(Regex("/(?:api/lan-stream|drop)/[A-Za-z0-9_-]{32}"))) { "Only token-authenticated LAN HTTP is allowed" }
         return (url.openConnection() as java.net.HttpURLConnection).apply {
             connectTimeout = 10000; readTimeout = 60000; instanceFollowRedirects = false; useCaches = false
+            setRequestProperty("Connection", "Keep-Alive")
+            setRequestProperty("Accept-Encoding", "identity")
         }
     }
 
@@ -234,7 +245,7 @@ class LanternStoragePlugin : Plugin() {
             if (destroyed || httpTasks.size >= 4 || httpTasks.putIfAbsent(id, task) != null) { call.reject("HTTP operation unavailable"); return }
         }
         try {
-            io.execute {
+            httpIo.execute {
                 try { task.check(); operation(task) }
                 catch (error: Exception) {
                     val host = runCatching { java.net.URL(call.getString("url")).let { "${it.host}:${if (it.port > 0) it.port else 80}" } }.getOrDefault("LAN host")
@@ -251,7 +262,13 @@ class LanternStoragePlugin : Plugin() {
     }
 
     private fun httpProgress(call: PluginCall, task: HttpTask, name: String, total: Long): LanternHttpProgress =
-        LanternHttpProgress(context, name, total, { task.cancel() }) { bytes ->
+        LanternHttpProgress(
+            context, name, total, { task.cancel() },
+            call.getString("operationId") ?: error("Missing HTTP operation"),
+            call.getString("batchId") ?: call.getString("operationId") ?: error("Missing HTTP operation"),
+            call.getString("batchTotalBytes")?.toLongOrNull()?.takeIf { it >= total } ?: total,
+            call.getInt("batchFiles")?.takeIf { it in 1..MAX_ENTRIES } ?: 1,
+        ) { bytes ->
             notifyListeners("httpProgress", JSObject().put("operationId", call.getString("operationId")).put("bytes", bytes.toString()))
         }
 
@@ -284,15 +301,22 @@ class LanternStoragePlugin : Plugin() {
                 connection.setRequestProperty("X-LanShare-File-Index", fileIndex.toString())
             }
             var failures = 0
+            var needsOffsetProbe = false
             while (true) {
                 task.check(); val revision = task.pauseRevision
                 try {
-                    val head = connect("HEAD")
-                    if (head.responseCode != 200 || head.getHeaderField("Upload-In-Progress") == "true") throw java.io.IOException("HTTP upload offset unavailable")
-                    val offset = head.getHeaderField("Upload-Offset")?.toLongOrNull() ?: error("Missing upload offset")
-                    check(offset in 0..source.size) { "Invalid upload offset" }
-                    val completedHash = head.getHeaderField("X-LanShare-SHA256")
-                    task.closeConnection()
+                    var offset = 0L
+                    var completedHash: String? = null
+                    // Fresh files have no retained bytes; probe only on retry.
+                    if (needsOffsetProbe) {
+                        val head = connect("HEAD")
+                        if (head.responseCode != 200 || head.getHeaderField("Upload-In-Progress") == "true") throw java.io.IOException("HTTP upload offset unavailable")
+                        offset = head.getHeaderField("Upload-Offset")?.toLongOrNull() ?: error("Missing upload offset")
+                        check(offset in 0..source.size) { "Invalid upload offset" }
+                        completedHash = head.getHeaderField("X-LanShare-SHA256")
+                        head.inputStream.close()
+                        task.closeConnection(reusable = true)
+                    }
                     val digest = MessageDigest.getInstance("SHA-256")
                     val connection = if (completedHash == null) connect("POST").apply {
                         doOutput = true; setFixedLengthStreamingMode(source.size - offset)
@@ -302,7 +326,7 @@ class LanternStoragePlugin : Plugin() {
                     val input = context.contentResolver.openInputStream(source.uri) ?: error("Source unavailable")
                     task.input = input
                     input.use { stream ->
-                        val buffer = ByteArray(64 * 1024); var position = 0L
+                        val buffer = ByteArray(HTTP_BUFFER_BYTES); var position = 0L
                         // Rehash the exact retained prefix without sending it again.
                         while (position < offset) {
                             task.check()
@@ -337,9 +361,12 @@ class LanternStoragePlugin : Plugin() {
                         }
                         check(receipt.optString("sha256") == sha256 && receipt.optString("size") == source.size.toString()) { "Upload SHA-256 mismatch" }
                     } else check(completedHash == sha256) { "Upload SHA-256 mismatch" }
+                    task.closeConnection(reusable = true)
+                    task.progress?.complete()
                     call.resolve(JSObject().put("size", source.size.toString()).put("sha256", sha256))
                     break
                 } catch (error: java.io.IOException) {
+                    needsOffsetProbe = true
                     task.check(); if (revision == task.pauseRevision) { if (failures >= 5) throw error; task.retry(failures++) }
                     task.closeConnection()
                 } finally {
@@ -376,7 +403,7 @@ class LanternStoragePlugin : Plugin() {
                             (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size"))) throw java.io.IOException("HTTP ${connection.responseCode}: download rejected or invalid range")
                         val input = connection.inputStream; task.input = input
                         input.use { stream ->
-                            val buffer = ByteArray(64 * 1024)
+                            val buffer = ByteArray(HTTP_BUFFER_BYTES)
                             while (received < size) {
                                 task.check()
                                 val count = stream.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt())
@@ -389,6 +416,7 @@ class LanternStoragePlugin : Plugin() {
                                 task.progress?.update(received)
                             }
                         }
+                        task.closeConnection(reusable = true)
                         break
                     } catch (error: java.io.IOException) {
                         task.check(); if (received == size && size > 0L) break
@@ -402,6 +430,7 @@ class LanternStoragePlugin : Plugin() {
                 target.output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
                 target.output.close(); target.closed = true; task.check()
                 publishDestination(target, mime)
+                task.progress?.complete()
                 val uri = target.uri ?: target.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) } ?: error("Download URI missing")
                 call.resolve(JSObject().put("uri", uri.toString()).put("path", target.path).put("size", size.toString()).put("sha256", actual))
             } catch (error: Exception) { pending?.let { runCatching { deleteDestination(it) } }; throw error }
@@ -1043,12 +1072,30 @@ class LanternStoragePlugin : Plugin() {
             val temporary = target.temporaryFile ?: error("Pending file missing")
             val file = target.file ?: error("Final file missing")
             check(temporary.renameTo(file)) { "Could not publish download" }
+            reservedPaths.remove(file.absolutePath)
             file
         }
         target.committed = true
         if (filesystem != null && listOf("image/", "video/", "audio/").any { mime.startsWith(it) }) {
-            runCatching { MediaScannerConnection.scanFile(context, arrayOf(filesystem.absolutePath), arrayOf(mime), null) }
+            scans[filesystem.absolutePath] = mime
+            scheduleMediaScan()
         }
+    }
+
+    private fun scheduleMediaScan() {
+        if (!scanScheduled.compareAndSet(false, true)) return
+        try {
+            scanner.schedule(Runnable {
+                scanScheduled.set(false)
+                if (destroyed) return@Runnable
+                if (httpTasks.isNotEmpty()) { scheduleMediaScan(); return@Runnable }
+                val batch = scans.entries.map { it.key to it.value }
+                batch.forEach { (path, mime) -> scans.remove(path, mime) }
+                if (batch.isNotEmpty()) runCatching {
+                    MediaScannerConnection.scanFile(context, batch.map { it.first }.toTypedArray(), batch.map { it.second }.toTypedArray(), null)
+                }
+            }, 500L, TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) { scanScheduled.set(false) }
     }
 
     private fun createPending(path: String, size: Long, mime: String): DestinationHandle {
@@ -1093,7 +1140,9 @@ class LanternStoragePlugin : Plugin() {
             val uniqueName = uniqueFileName(directory, requestedName)
             val finalFile = File(directory, uniqueName)
             val temporary = File(directory, ".${UUID.randomUUID()}.pending")
+            reservedPaths.add(finalFile.absolutePath)
             val output = try { FileOutputStream(temporary) } catch (error: Exception) {
+                reservedPaths.remove(finalFile.absolutePath)
                 temporary.delete()
                 throw error
             }
@@ -1121,7 +1170,7 @@ class LanternStoragePlugin : Plugin() {
     private fun uniqueFileName(directory: File, requested: String): String {
         var candidate = requested
         var index = 1
-        while (File(directory, candidate).exists() || destinations.values.any { it.file == File(directory, candidate) }) {
+        while (File(directory, candidate).exists() || reservedPaths.contains(File(directory, candidate).absolutePath) || destinations.values.any { it.file == File(directory, candidate) }) {
             candidate = duplicateName(requested, index++)
             if (index > MAX_COLLISIONS) throw IllegalStateException("Could not reserve a unique destination name")
         }
@@ -1144,6 +1193,7 @@ class LanternStoragePlugin : Plugin() {
                 runCatching { target.output.close() }
                 target.closed = true
             }
+            target.file?.let { reservedPaths.remove(it.absolutePath) }
             target.uri?.let { context.contentResolver.delete(it, null, null) }
             target.temporaryFile?.let { file ->
                 if (file.exists() && !file.delete()) throw IllegalStateException("Could not delete pending file")
@@ -1188,6 +1238,7 @@ class LanternStoragePlugin : Plugin() {
     private fun safeRelativePath(value: String): Boolean = runCatching { sanitizedPath(value) == value }.getOrDefault(false)
 
     companion object {
+        private const val HTTP_BUFFER_BYTES = 262_144
         private const val MAX_CHUNK_BYTES = 262_144
         private const val MAX_WRITE_BYTES = 524_288
         private const val MAX_STORAGE_TASKS = 4

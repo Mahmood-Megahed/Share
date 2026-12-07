@@ -15,7 +15,7 @@ const STREAM_TTL_MS = 20 * 60 * 1000;
 const MAX_FILE_BYTES = 1n << 40n;
 export interface LanStreamFile { fileIndex: number; path: string; size: string; mime: string; }
 interface FileState extends LanStreamFile { pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; skipped?: boolean; savePath?: string; }
-interface StreamSession { paused?: boolean; layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
+interface StreamSession { diskOnly: boolean; paused?: boolean; layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
 export interface StreamEvent { sessionId: string; transferId: string; senderId: string; receiverId: string; fileIndex: number; bytes?: string; sha256?: string; }
 const privateIpv4 = (value: string): boolean => {
   if (!isIPv4(value)) return false;
@@ -38,7 +38,7 @@ export class LanStreamManager {
   constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string, private readonly duplicatePolicy: () => DuplicatePolicy = () => 'auto-rename') {
     this.timer = setInterval(() => { void this.sweep().catch(() => undefined); }, 1000); this.timer.unref();
   }
-  async prepare(senderId: string, receiverId: string, sessionId: string, transferId: string, files: readonly LanStreamFile[]): Promise<{ token: string; urls: string[] }> {
+  async prepare(senderId: string, receiverId: string, sessionId: string, transferId: string, files: readonly LanStreamFile[], diskOnly = false): Promise<{ token: string; urls: string[] }> {
     if (this.stopped || this.config.discoveryMode !== 'lan' || !files.length || files.length > 4096 || this.sessions.size >= 64) throw new Error('Direct LAN streaming is unavailable');
     const clean = files.map((file) => {
       if (!Number.isSafeInteger(file.fileIndex) || file.fileIndex < 0 || !/^(0|[1-9][0-9]{0,12})$/u.test(file.size) || BigInt(file.size) > MAX_FILE_BYTES || !file.path || file.path.length > 4096 || /[\r\n]/u.test(file.mime) || file.mime.length > 127) throw new Error('Invalid direct stream metadata');
@@ -48,9 +48,9 @@ export class LanStreamManager {
     const token = randomBytes(24).toString('base64url');
     const urls = baseUrls(this.config, this.bound).map((base) => `${base}/api/lan-stream/${token}`);
     if (!urls.length) throw new Error('No direct LAN address');
-    const directory = await createStagingDirectory('lantern-stream-');
-    if (this.stopped) { await rm(directory, { recursive: true, force: true }); throw new Error('Stopped'); }
-    this.sessions.set(token, { token, senderId, receiverId, sessionId, transferId, directory, expiresAt: Date.now() + 60_000, files: new Map(clean.map((file) => [file.fileIndex, { ...file, pathOnDisk: join(directory, `file-${file.fileIndex}`) }])), controller: new AbortController() });
+    const directory = diskOnly ? '' : await createStagingDirectory('lantern-stream-');
+    if (this.stopped) { if (directory) await rm(directory, { recursive: true, force: true }); throw new Error('Stopped'); }
+    this.sessions.set(token, { diskOnly, token, senderId, receiverId, sessionId, transferId, directory, expiresAt: Date.now() + 60_000, files: new Map(clean.map((file) => [file.fileIndex, { ...file, pathOnDisk: join(directory, `file-${file.fileIndex}`) }])), controller: new AbortController() });
     return { token, urls };
   }
   async registerDisk(token: string, sessionId: string, senderId: string, fileIndex: number, path: string): Promise<string> {
@@ -137,7 +137,7 @@ export class LanStreamManager {
       const offset = file.sha256 ? file.size : String(await stat(file.pathOnDisk).then((value) => value.size).catch(() => 0));
       response.writeHead(200, { 'Upload-Offset': offset, ...(file.sha256 ? { 'X-LanShare-SHA256': file.sha256 } : {}) }); response.end(); return;
     }
-    if (request.method === 'POST' && peerId === session.senderId) { await this.upload(request, response, session, file); return; }
+    if (request.method === 'POST' && peerId === session.senderId && !session.diskOnly) { await this.upload(request, response, session, file); return; }
     if (request.method === 'GET' && peerId === session.receiverId) { await this.download(request, response, session, file); return; }
     this.json(response, 403, { error: 'stream_forbidden' });
   }
@@ -211,7 +211,7 @@ export class LanStreamManager {
     if (this.sessions.get(session.token) !== session) return;
     this.sessions.delete(session.token); session.controller.abort();
     await Promise.all([...session.files.values()].filter((file) => file.saveDirectory && !file.savedPath && !file.external).map(async (file) => { await rm(file.pathOnDisk, { force: true, maxRetries: 10, retryDelay: 50 }); await releaseDownloadPart(file.pathOnDisk); }));
-    await rm(session.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    if (session.directory) await rm(session.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
   private async sweep(): Promise<void> {
     await Promise.all([...this.sessions.values()].filter((session) => !session.paused && session.expiresAt <= Date.now()).map((session) => this.remove(session)));

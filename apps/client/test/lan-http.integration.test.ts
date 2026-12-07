@@ -238,8 +238,10 @@ it('preserves a nested folder through sender and receiver pauses, exact offsets,
   await downloadPaused;
   await vi.waitFor(() => expect(sending.paused).toBe(true));
   await vi.waitFor(async () => {
-    const parts = (await readdir(downloaded)).filter((path) => path.endsWith('.part')); expect(parts).toHaveLength(1);
-    receiverOffset = (await stat(join(downloaded, parts[0]!))).size; expect(receiverOffset).toBeGreaterThan(0);
+    const parts = (await readdir(downloaded)).filter((path) => path.endsWith('.part'));
+    expect(parts.length).toBeGreaterThan(0); expect(parts.length).toBeLessThanOrEqual(4);
+    receiverOffset = Math.max(...await Promise.all(parts.map(async (path) => (await stat(join(downloaded, path))).size)));
+    expect(receiverOffset).toBeGreaterThan(0);
   });
   receiver.controlLanStream(senderId, sessionId, transferId, false); receiving.setPaused(false); diskPause.setPaused(false);
   await Promise.all([sent, received]);
@@ -255,3 +257,60 @@ it('preserves a nested folder through sender and receiver pauses, exact offsets,
   for (const directory of [uploaded, downloaded]) expect((await readdir(directory, { recursive: true })).filter((path) => path.endsWith('.part'))).toEqual([]);
   expect(binaryFrames).toBe(0); sender.closeSession(receiverId, sessionId); await tree.close();
 }, 20000);
+
+it('pipelines four registered desktop streams through the real sender and receiver with exact aggregate progress', async () => {
+  const { writeFile } = await import('node:fs/promises');
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'desktop-batch-pipeline-'))); directories.push(directory);
+  const downloaded = join(directory, 'received'); await mkdir(downloaded);
+  const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '0.0.0.0', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' })); servers.push(server);
+  const endpoint = (await server.listen()).url.replace('0.0.0.0', '127.0.0.1');
+  let binaryFrames = 0; const count = (binary: boolean) => { if (binary) binaryFrames++; };
+  const sender = await register(endpoint, 'Desktop sender', count, 'Windows'); const receiver = await register(endpoint, 'Native disk receiver', count, 'Android');
+  const senderId = sender.currentDevice!.id, receiverId = receiver.currentDevice!.id;
+  await vi.waitFor(() => expect(sender.currentDevices.some((peer) => peer.id === receiverId)).toBe(true));
+  const payloads = Array.from({ length: 8 }, (_, index) => new File([new Uint8Array(128 * 1024).fill(index + 1)], `image-${index}.png`, { type: 'image/png' }));
+  for (const file of payloads) await writeFile(join(directory, file.name), new Uint8Array(await file.arrayBuffer()));
+  const tree = selectFiles(payloads); const sessionId = randomUUID(), transferId = randomUUID();
+  const controller = new AbortController(); const active = new Map<string, AbortController>();
+  const listeners = new Set<(event: { operationId: string; bytes: number }) => void>();
+  const layout = new DownloadLayout(downloaded); let peak = 0;
+  let release = () => {}; const firstFour = new Promise<void>((resolve) => { release = resolve; });
+  const timeout = setTimeout(() => controller.abort(new Error('Pipeline did not fill four streams')), 3000);
+  const desktop = {
+    hasDiskPath: () => true, getFreeSpaceBytes: async () => ({ bytes: '1000000000' }),
+    registerSource: async (_file: File, metadata: Parameters<DesktopBridge['registerSource']>[1]) => {
+      const sourceSession = randomUUID();
+      const prepared = await server.streams.prepare(senderId, receiverId, sourceSession, sessionId, [{ fileIndex: metadata.fileIndex, path: metadata.path, size: metadata.size, mime: 'image/png' }], true);
+      server.streams.respond(sourceSession, receiverId, sessionId, [metadata.fileIndex]);
+      const sha256 = await server.streams.registerDisk(prepared.token, sourceSession, senderId, metadata.fileIndex, join(directory, metadata.path));
+      const base = prepared.urls.find((value) => !['127.0.0.1', 'localhost'].includes(new URL(value).hostname));
+      if (!base) throw new Error('No physical LAN address');
+      return { sha256, sourceUrl: attachmentUrl(base, sourceSession, receiverId, metadata.fileIndex) };
+    },
+    onProgress: (listener: (event: { operationId: string; bytes: number }) => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    setHttpPaused: async () => {}, cancel: async (id: string) => { active.get(id)?.abort(); },
+    download: async (input: Parameters<DesktopBridge['download']>[0]) => {
+      const operation = new AbortController(); active.set(input.operationId, operation); peak = Math.max(peak, active.size);
+      if (active.size === 4) { clearTimeout(timeout); release(); }
+      try {
+        await Promise.race([firstFour, new Promise<void>((_resolve, reject) => controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true }))]);
+        return { savedPath: await downloadToDisk(input, downloaded, AbortSignal.any([controller.signal, operation.signal]), (bytes) => { for (const listener of listeners) listener({ operationId: input.operationId, bytes }); }, layout) };
+      } finally { active.delete(input.operationId); }
+    },
+  } satisfies Pick<DesktopBridge, 'hasDiskPath' | 'getFreeSpaceBytes' | 'registerSource' | 'onProgress' | 'setHttpPaused' | 'cancel' | 'download'>;
+  vi.stubGlobal('window', { lanternDesktop: desktop });
+  const snapshots: ProgressSnapshot[] = []; let links: HttpDownload[] = [];
+  const received = new Promise<void>((resolve, reject) => {
+    const off = receiver.onMessage((message) => {
+      if (message.type !== 'lan-stream.offer') return; off();
+      void receiveLanHttp(receiver, message, streamManifest(message), endpoint, controller.signal, async () => [0, 1, 2, 3, 4, 5, 6, 7], (snapshot) => snapshots.push(snapshot), (files) => { links = files; }).then(resolve, reject);
+    });
+  });
+  const sent = sendLanHttp(sender, tree, receiverId, transferId, sessionId, endpoint, controller.signal, { progress: () => {}, state: () => {} });
+  try { await Promise.all([sent, received]); } finally { clearTimeout(timeout); controller.abort(); }
+  expect(peak).toBe(4); expect(active.size).toBe(0); expect(listeners.size).toBe(0); expect(links).toHaveLength(8);
+  expect(snapshots.at(-1)).toMatchObject({ bytesTransferred: 1048576n, totalBytes: 1048576n, verifiedFiles: 8, completedPercent: 100 });
+  expect(snapshots.every((snapshot, index) => snapshot.bytesTransferred <= 1048576n && (!index || snapshot.bytesTransferred >= snapshots[index - 1]!.bytesTransferred))).toBe(true);
+  for (const file of links) expect(createHash('sha256').update(await readFile(file.savedPath!)).digest('hex')).toBe(createHash('sha256').update(new Uint8Array(await payloads[file.fileIndex]!.arrayBuffer())).digest('hex'));
+  expect((await readdir(downloaded)).filter((path) => path.endsWith('.part'))).toEqual([]); expect(binaryFrames).toBe(0); await tree.close();
+}, 15_000);

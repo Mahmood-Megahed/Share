@@ -1,4 +1,4 @@
-import { HttpPauseController } from '@lantern/transfer-core';
+import { runHttpFiles, HttpFileProgress, HttpPauseController } from '@lantern/transfer-core';
 import { preflightNativeStorage } from './storage-preflight';
 import { desktopSourceId } from './desktop-sources';
 import { desktopBridge } from './desktop-bridge';
@@ -16,35 +16,38 @@ interface StreamHooks { progress: (progress: ProgressSnapshot) => void; state: (
 type StreamMessage = Extract<ServerMessage, { type: `lan-stream.${string}` }>;
 function mailbox(client: SignalingClient, peer: string, session: string, signal: AbortSignal, pause: HttpPauseController, onProgress?: (message: Extract<StreamMessage, { type: 'lan-stream.progress' }>) => void) {
   const messages = new Map<string, StreamMessage>();
-  let wake: (() => void) | undefined;
+  const waiters = new Set<() => void>();
+  const wake = () => { for (const waiter of [...waiters]) waiter(); };
   let closed = false;
   const unsubscribe = client.onMessage((message) => {
-    if (message.type === 'error' && message.code === 'SESSION_UNAVAILABLE') { closed = true; wake?.(); return; }
-    if (message.type === 'session.closed' && message.sessionId === session && message.from === peer) { closed = true; wake?.(); return; }
+    if (message.type === 'error' && message.code === 'SESSION_UNAVAILABLE') { closed = true; wake(); return; }
+    if (message.type === 'session.closed' && message.sessionId === session && message.from === peer) { closed = true; wake(); return; }
     if (!message.type.startsWith('lan-stream.') || !('sessionId' in message) || message.sessionId !== session || !('from' in message) || message.from !== peer) return;
     const stream = message as StreamMessage;
     if (stream.type === 'lan-stream.progress') { onProgress?.(stream); return; }
-    messages.set(`${stream.type}:${'fileIndex' in stream ? stream.fileIndex : ''}`, stream); wake?.();
+    messages.set(`${stream.type}:${'fileIndex' in stream ? stream.fileIndex : ''}`, stream); wake();
   });
-  const offline = client.onStatus((status) => { if (status !== 'online') { closed = true; wake?.(); } });
-  const aborted = () => wake?.(); signal.addEventListener('abort', aborted);
+  const offline = client.onStatus((status) => { if (status !== 'online') { closed = true; wake(); } });
+  const aborted = () => wake(); signal.addEventListener('abort', aborted);
   return {
-    async wait<T extends StreamMessage['type']>(type: T, fileIndex?: number): Promise<Extract<StreamMessage, { type: T }>> {
+    async wait<T extends StreamMessage['type']>(type: T, fileIndex?: number, waitingSignal = signal): Promise<Extract<StreamMessage, { type: T }>> {
       const key = `${type}:${fileIndex ?? ''}`;
       let deadline = Date.now() + 20 * 60_000;
       while (true) {
-        signal.throwIfAborted();
+        waitingSignal.throwIfAborted();
         if (pause.paused) deadline = Date.now() + 20 * 60_000;
         const message = messages.get(key);
         if (message) { messages.delete(key); return message as Extract<StreamMessage, { type: T }>; }
         if (closed || Date.now() >= deadline) throw new Error('Direct LAN HTTP session ended');
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => { wake = undefined; resolve(); }, Math.min(1000, deadline - Date.now()));
-          wake = () => { clearTimeout(timer); wake = undefined; resolve(); };
+          const done = () => { clearTimeout(timer); waiters.delete(done); waitingSignal.removeEventListener('abort', done); resolve(); };
+          const timer = setTimeout(done, Math.min(1000, deadline - Date.now()));
+          waiters.add(done); waitingSignal.addEventListener('abort', done, { once: true });
+          if (waitingSignal.aborted) done();
         });
       }
     },
-    close() { unsubscribe(); offline(); signal.removeEventListener('abort', aborted); wake?.(); messages.clear(); },
+    close() { unsubscribe(); offline(); signal.removeEventListener('abort', aborted); wake(); messages.clear(); },
   };
 }
 export function lanStreamUrl(offer: LanStreamOffer, endpoint: string): string {
@@ -158,10 +161,10 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
 export async function sendLanHttp(client: SignalingClient, tree: SourceTree, peerId: string, transferId: string, sessionId: string, endpoint: string, signal: AbortSignal, hooks: StreamHooks, pause = new HttpPauseController()): Promise<void> {
   let tracker: ProgressTracker | undefined;
   const stopPause = pause.subscribe((paused) => tracker?.setPaused(paused));
-  let completedBytes = 0n; let verifiedFiles = 0;
+  let aggregate: HttpFileProgress | undefined;
   const box = mailbox(client, peerId, sessionId, signal, pause, (event) => {
     const file = tree.manifest.entries.find((entry) => entry.kind === 'file' && entry.fileIndex === event.fileIndex);
-    if (file) tracker?.update({ bytesTransferred: completedBytes + BigInt(event.bytes), currentFileIndex: event.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles });
+    if (file?.kind === 'file') tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, BigInt(event.bytes)) ?? 0n, currentFileIndex: event.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 });
   });
   try {
     client.createLanStream(peerId, sessionId, transferId, [...tree.manifest.entries], tree.manifest.hash);
@@ -174,9 +177,10 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
     const files = tree.manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file' && (!indices || indices.includes(entry.fileIndex)));
     if (!files.length || indices && (new Set(indices).size !== indices.length || files.length !== indices.length)) throw new Error('Invalid HTTP selection');
     tracker = new ProgressTracker({ transferId, totalBytes: files.reduce((sum, file) => sum + BigInt(file.size), 0n), totalFiles: files.length, acceptedFileIndices: files.map((file) => file.fileIndex), onProgress: hooks.progress });
-    for (const file of files) {
-      await pause.wait(signal);
-      tracker.update({ bytesTransferred: completedBytes, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles }, true);
+    aggregate = new HttpFileProgress(files);
+    const concurrent = files.every((file) => !nativeSourceHandle(tree.sources[file.fileIndex]!));
+    await runHttpFiles(files, signal, pause, async (file, signal) => {
+      tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, 0n) ?? 0n, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 });
       let drop: DropSession | undefined;
       try {
         let sha256: string;
@@ -197,14 +201,15 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
           if (!drop.sha256 || !/^[0-9a-f]{64}$/u.test(drop.sha256) || !drop.urls[0]) throw new Error('Missing direct-pull SHA-256');
           sha256 = drop.sha256;
           client.publishLanStream(peerId, sessionId, transferId, file.fileIndex, sha256, drop.urls[0]);
-        } else sha256 = await upload(client, tree, file, url, sessionId, signal, (bytes) => tracker?.update({ bytesTransferred: completedBytes + bytes, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles }), pause);
-        const receipt = await box.wait('lan-stream.received', file.fileIndex);
+        } else sha256 = await upload(client, tree, file, url, sessionId, signal, (bytes) => tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, bytes) ?? 0n, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 }), pause);
+        const receipt = await box.wait('lan-stream.received', file.fileIndex, signal);
         await pause.wait(signal);
         if (receipt.sha256 !== sha256) throw new Error('Receiver SHA-256 mismatch');
       } finally { await drop?.stop().catch(() => undefined); }
-      completedBytes += BigInt(file.size); verifiedFiles++;
-      tracker.update({ bytesTransferred: completedBytes, currentFileIndex: file.fileIndex, currentFileName: file.path, state: verifiedFiles === files.length ? 'complete' : 'transferring', verifiedFiles }, true);
-    }
+      const bytesTransferred = aggregate?.complete(file.fileIndex) ?? 0n;
+      const verifiedFiles = aggregate?.verifiedFiles ?? 0;
+      tracker?.update({ bytesTransferred, currentFileIndex: file.fileIndex, currentFileName: file.path, state: verifiedFiles === files.length ? 'complete' : 'transferring', verifiedFiles }, verifiedFiles === files.length);
+    }, concurrent ? 4 : 1);
   } finally { stopPause(); box.close(); tracker?.dispose(); }
 }
 export function streamManifest(offer: LanStreamOffer): Manifest {
@@ -215,10 +220,10 @@ export function streamManifest(offer: LanStreamOffer): Manifest {
 export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOffer, manifest: Manifest, endpoint: string, signal: AbortSignal, consent: () => Promise<false | number[]>, progress: (progress: ProgressSnapshot) => void, ready: (files: HttpDownload[], published?: { uri: string; mime: string }) => void, pause = new HttpPauseController()): Promise<void> {
   let tracker: ProgressTracker | undefined;
   const stopPause = pause.subscribe((paused) => tracker?.setPaused(paused));
-  let completedBytes = 0n; let verifiedFiles = 0;
+  let aggregate: HttpFileProgress | undefined;
   const box = mailbox(client, offer.from, offer.sessionId, signal, pause, (event) => {
     const file = manifest.entries.find((entry) => entry.kind === 'file' && entry.fileIndex === event.fileIndex);
-    if (file) tracker?.update({ bytesTransferred: completedBytes + BigInt(event.bytes), currentFileIndex: event.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles });
+    if (file?.kind === 'file') tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, BigInt(event.bytes)) ?? 0n, currentFileIndex: event.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 });
   });
   try {
     const base = lanStreamUrl(offer, endpoint);
@@ -230,9 +235,9 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
     const files = manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file' && indices.includes(entry.fileIndex));
     tracker = new ProgressTracker({ transferId: offer.transferId, totalBytes: files.reduce((sum, file) => sum + BigInt(file.size), 0n), totalFiles: files.length, acceptedFileIndices: indices, onProgress: progress });
     const downloads: HttpDownload[] = []; let published: { uri: string; mime: string } | undefined;
-    for (const file of files) {
-      await pause.wait(signal);
-      const complete = await box.wait('lan-stream.complete', file.fileIndex);
+    aggregate = new HttpFileProgress(files);
+    await runHttpFiles(files, signal, pause, async (file, signal) => {
+      const complete = await box.wait('lan-stream.complete', file.fileIndex, signal);
       const self = client.currentDevice?.id; if (!self) throw new Error('Disconnected');
       const url = complete.sourceUrl ?? attachmentUrl(base, offer.sessionId, self, file.fileIndex);
       if (complete.sourceUrl) {
@@ -244,7 +249,7 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
         const operationId = `${offer.sessionId}:${file.fileIndex}:download`;
         const cancel = () => { void desktop.cancel(operationId).catch(() => undefined); };
         const stopProgress = desktop.onProgress((event) => {
-          if (event.operationId === operationId) tracker?.update({ bytesTransferred: completedBytes + BigInt(event.bytes), currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles });
+          if (event.operationId === operationId) tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, BigInt(event.bytes)) ?? 0n, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 });
         });
         const unpause = pause.subscribe((paused) => { void desktop.setHttpPaused(operationId, paused).catch(() => undefined); });
         await pause.wait(signal);
@@ -259,14 +264,14 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
         const operationId = `${offer.sessionId}:${file.fileIndex}:download`;
         const cancel = () => { void LanternStorage.cancelHttp({ operationId }).catch(() => undefined); };
         const listener = await LanternStorage.addListener?.('httpProgress', (event) => {
-          if (event.operationId === operationId && /^(0|[1-9][0-9]*)$/u.test(event.bytes) && BigInt(event.bytes) <= BigInt(file.size)) tracker?.update({ bytesTransferred: completedBytes + BigInt(event.bytes), currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles });
+          if (event.operationId === operationId && /^(0|[1-9][0-9]*)$/u.test(event.bytes) && BigInt(event.bytes) <= BigInt(file.size)) tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, BigInt(event.bytes)) ?? 0n, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 });
         });
         const unpause = pause.subscribe((paused) => { void LanternStorage.setHttpPaused({ operationId, paused }).catch(() => undefined); });
         await pause.wait(signal);
         signal.addEventListener('abort', cancel, { once: true });
         try {
           signal.throwIfAborted();
-          const receipt = await LanternStorage.downloadHttp({ operationId, url, path: file.path, size: file.size, mime: file.mime, sha256: complete.sha256 });
+          const receipt = await LanternStorage.downloadHttp({ batchId: offer.sessionId, batchTotalBytes: files.reduce((sum, entry) => sum + BigInt(entry.size), 0n).toString(), batchFiles: files.length, operationId, url, path: file.path, size: file.size, mime: file.mime, sha256: complete.sha256 });
           signal.throwIfAborted();
           if (receipt.sha256 !== complete.sha256 || receipt.size !== file.size) throw new Error('Native download verification failed');
           published = { uri: receipt.uri, mime: file.mime };
@@ -275,9 +280,11 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
       } else downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256 });
       await pause.wait(signal);
       client.confirmLanStream(offer.from, offer.sessionId, offer.transferId, file.fileIndex, complete.sha256);
-      completedBytes += BigInt(file.size); verifiedFiles++;
-      tracker.update({ bytesTransferred: completedBytes, currentFileIndex: file.fileIndex, currentFileName: file.path, state: verifiedFiles === files.length ? 'completing' : 'transferring', verifiedFiles }, true);
-    }
+      const bytesTransferred = aggregate?.complete(file.fileIndex) ?? 0n;
+      const verifiedFiles = aggregate?.verifiedFiles ?? 0;
+      tracker?.update({ bytesTransferred, currentFileIndex: file.fileIndex, currentFileName: file.path, state: verifiedFiles === files.length ? 'completing' : 'transferring', verifiedFiles }, verifiedFiles === files.length);
+    });
+    downloads.sort((a, b) => a.fileIndex - b.fileIndex);
     ready(downloads, published);
   } finally { stopPause(); box.close(); tracker?.dispose(); }
 }

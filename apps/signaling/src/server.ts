@@ -26,7 +26,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
   const staticAvailable = hasClient();
   let closed: Promise<void> | undefined;
   const drops: GuestDrops = new GuestDrops(config, () => http.address());
-  const http = createServer({ maxHeaderSize: 8192, requestTimeout: 0, headersTimeout: 5000 }, (request, response) => {
+  const http = createServer({ maxHeaderSize: 8192, requestTimeout: 0, headersTimeout: 15_000 }, (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('X-Frame-Options', 'DENY');
@@ -63,7 +63,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     response.writeHead(stopping ? 503 : 200);
     response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ status: stopping ? 'stopping' : 'ok', version: options.healthVersion ?? 1 }));
   });
-  http.keepAliveTimeout = 5000;
+  http.keepAliveTimeout = 10_000;
   http.maxRequestsPerSocket = 100;
   http.maxConnections = config.maxConnections + 128;
   const connections = new Set<Duplex>();

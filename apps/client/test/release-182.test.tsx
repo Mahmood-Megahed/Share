@@ -24,7 +24,7 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); this.dispatchEvent(new Event('close')); };
   window.lanternDesktop = {
     getSettings: async () => ({ downloadsFolder: 'Downloads', hotkeyEnabled: false, hotkeyRegistered: false, sendToAvailable: true, sendToEnabled: false }),
-    getDiagnostics: async () => ({ version: '1.8.2', port: 8787, addresses: [], remoteReachability: 'not-tested' }),
+    getDiagnostics: async () => ({ version: '1.8.3', port: 8787, addresses: [], remoteReachability: 'not-tested' }),
     runQuickSelfCheck: async () => ({ health: true, downloadsWritable: false }),
     setTransferPaused: async () => {}, setTransferActive: async () => {},
     onLaunchFiles: () => () => {}, onNetworkRefresh: () => () => {}, onClipboard: () => () => {},

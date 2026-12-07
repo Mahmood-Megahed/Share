@@ -64,7 +64,7 @@ class LanternTransferService : Service() {
                 transferred = intent.getStringExtra(EXTRA_TRANSFERRED)?.toLongOrNull() ?: transferred
                 total = intent.getStringExtra(EXTRA_TOTAL)?.toLongOrNull() ?: total
                 speedBytesPerSecond = intent.getDoubleExtra(EXTRA_SPEED, speedBytesPerSecond)
-                if (SystemClock.elapsedRealtime() - lastNotificationAt >= NOTIFICATION_INTERVAL_MS) updateNotification()
+                if (transferred >= total || SystemClock.elapsedRealtime() - lastNotificationAt >= NOTIFICATION_INTERVAL_MS) updateNotification()
             }
             else -> startTransfer()
         }

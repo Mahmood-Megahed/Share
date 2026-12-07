@@ -7,7 +7,7 @@ try {
   const address = server.http.address();
   const health = await fetch(`http://127.0.0.1:${address.port}/healthz`);
   assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), { status: 'ok', version: '1.8.2' });
+  assert.deepEqual(await health.json(), { status: 'ok', version: '1.8.3' });
   const page = await fetch(`http://127.0.0.1:${address.port}/`, { headers: { accept: 'text/html' } });
   assert.equal(page.status, 200);
   assert.match(await page.text(), /<html/u);

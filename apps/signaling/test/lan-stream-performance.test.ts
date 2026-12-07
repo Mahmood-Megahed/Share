@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import type * as FsModule from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import type * as FsPromisesModule from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runHttpFiles, HttpPauseController } from '@lantern/transfer-core';
 import { createSourceTree } from '@lantern/transfer-core';
 import { hashDiskFile } from '../src/disk-storage.js';
 import { createSignalingServer } from '../src/server.js';
@@ -108,6 +109,71 @@ async function expectStagingRemoved() {
 }
 
 describe('real LAN HTTP stream performance', () => {
+  it('registers a desktop disk source without allocating staging or allowing uploads over its token', async () => {
+    const { server, directory } = await fixture();
+    const source = join(directory, 'direct.bin'); await writeFile(source, 'direct bytes');
+    const sessionId = randomUUID(), transferId = randomUUID();
+    vi.mocked(mkdtemp).mockClear();
+    const offer = await server.streams.prepare('sender', 'receiver', sessionId, transferId, [{ fileIndex: 0, path: 'direct.bin', size: '12', mime: 'application/octet-stream' }], true);
+    server.streams.respond(sessionId, 'receiver', transferId, [0]);
+    const sha256 = await server.streams.registerDisk(offer.token, sessionId, 'sender', 0, source);
+    const url = new URL(offer.urls.find((value) => new URL(value).hostname === '127.0.0.1')!);
+    url.searchParams.set('sessionId', sessionId); url.searchParams.set('fileIndex', '0'); url.searchParams.set('peer', 'receiver');
+    const response = await fetch(url); expect(response.status).toBe(200); expect(await response.text()).toBe('direct bytes');
+    expect(sha256).toBe(createHash('sha256').update('direct bytes').digest('hex'));
+    url.searchParams.set('peer', 'sender');
+    const rejected = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: 'direct bytes' });
+    expect(rejected.status).toBe(403); await rejected.text();
+    expect(mkdtemp).not.toHaveBeenCalled(); await server.streams.close();
+    expect(await readFile(source, 'utf8')).toBe('direct bytes');
+  });
+
+  it('streams 50 x 128 KiB disk files in under 2500 ms with exact hashes, four workers and no WS payloads or temp files', async () => {
+    const { downloadToDisk } = await vi.importActual('../../desktop/src/downloads.ts') as { downloadToDisk(input: { operationId: string; url: string; path: string; size: string; sha256: string }, directory: string, signal: AbortSignal, progress: (bytes: number) => void): Promise<string> };
+    const { server, sender, receiver, directory, uploads, downloads, frames } = await fixture();
+    const records = await Promise.all(Array.from({ length: 50 }, async (_, fileIndex) => {
+      const bytes = Buffer.from(Uint8Array.from({ length: 128 * 1024 }, (_, offset) => (offset * 31 + fileIndex * 17) % 251));
+      const path = `image-${String(fileIndex).padStart(2, '0')}.png`, source = join(directory, path);
+      await writeFile(source, bytes);
+      return { fileIndex, path, source, size: String(bytes.length), mime: 'image/png', sha256: createHash('sha256').update(bytes).digest('hex') };
+    }));
+    const tree = createSourceTree(records.map((file) => ({ kind: 'file' as const, path: file.path, source: { id: file.source, size: BigInt(file.size), async read() { throw new Error('Use disk stream'); }, async close() {} } })));
+    const sessionId = randomUUID(), transferId = randomUUID();
+    sender.client.send({ version: 1, type: 'lan-stream.create', to: receiver.id, sessionId, transferId, entries: [...tree.manifest.entries], manifestHash: tree.manifest.hash });
+    const offer = await receiver.client.wait('lan-stream.offer');
+    receiver.client.send({ version: 1, type: 'lan-stream.respond', to: sender.id, sessionId, transferId, accept: true, acceptedFileIndices: records.map((file) => file.fileIndex) });
+    expect(await sender.client.wait('lan-stream.response')).toMatchObject({ accept: true });
+    const base = offer.urls.find((value) => new URL(value).hostname === '127.0.0.1');
+    if (!base) throw new Error('Missing loopback endpoint');
+    const sockets = new Set<unknown>(); const methods: string[] = [];
+    server.http.on('request', (request) => { if (request.url?.startsWith('/api/lan-stream/')) { sockets.add(request.socket); methods.push(request.method ?? ''); } });
+    let active = 0, peakActive = 0;
+    const saved: Array<{ path: string; sha256: string }> = [];
+    const started = performance.now();
+    await runHttpFiles(records, new AbortController().signal, new HttpPauseController(), async (file, signal) => {
+      peakActive = Math.max(peakActive, ++active);
+      try {
+        expect(await server.streams.registerDisk(offer.token, sessionId, sender.id, file.fileIndex, file.source)).toBe(file.sha256);
+        const url = new URL(base); url.searchParams.set('sessionId', sessionId); url.searchParams.set('peer', receiver.id); url.searchParams.set('fileIndex', String(file.fileIndex));
+        const path = await downloadToDisk({ operationId: `${transferId}:${file.fileIndex}`, url: url.href, path: file.path, size: file.size, sha256: file.sha256 }, downloads, signal, () => {});
+        saved.push({ path, sha256: file.sha256 });
+        receiver.client.send({ version: 1, type: 'lan-stream.received', to: sender.id, sessionId, transferId, fileIndex: file.fileIndex, sha256: file.sha256 });
+      } finally { active--; }
+    });
+    const elapsedMs = performance.now() - started, payloadBytes = 50 * 128 * 1024;
+    const throughputMBps = payloadBytes / 1_000_000 / (elapsedMs / 1000);
+    process.stdout.write(`LAN small-file benchmark: ${JSON.stringify({ files: 50, payloadBytes, elapsedMs, throughputMBps, peakActive, connections: sockets.size, ...frames() })}
+`);
+    expect(elapsedMs).toBeLessThan(2500); expect(throughputMBps).toBeGreaterThanOrEqual(2.5); expect(peakActive).toBe(4);
+    expect(methods).toHaveLength(50); expect(new Set(methods)).toEqual(new Set(['GET'])); expect(sockets.size).toBeLessThanOrEqual(4);
+    expect(saved).toHaveLength(50);
+    for (const file of saved) expect(await hashDiskFile(file.path)).toBe(file.sha256);
+    expect((await readdir(downloads)).sort()).toEqual(records.map((file) => file.path).sort()); expect(await readdir(uploads)).toEqual([]);
+    await Promise.all([sender.client.barrier(), receiver.client.barrier()]); expect(frames().wsBinaryFrames).toBe(0);
+    await server.streams.close(); await expectStagingRemoved(); await tree.close();
+    expect((await readdir(directory, { recursive: true })).filter((path) => /\.(part|tmp|pending)$/u.test(path))).toEqual([]);
+  }, 15_000);
+
   it('prepares a 543 MiB offer in under 100 ms without reading or hashing file contents', async () => {
     const { server } = await fixture();
     const read = vi.fn(async () => { throw new Error('Offer preparation must never read the source'); });

@@ -6,6 +6,18 @@ const device: Device = { id: '00000000-0000-4000-8000-000000000001', name: 'Phon
 afterEach(() => vi.useRealTimers());
 
 describe('peer disconnect grace', () => {
+  it('never publishes the local device ID, including a cached self peer after reconnect', () => {
+    vi.useFakeTimers();
+    const publish = vi.fn(); const presence = new PeerPresence(publish);
+    const self = { ...device, id: '00000000-0000-4000-8000-000000000002', name: 'Windows desktop' };
+    presence.update([self, device]); publish.mockClear();
+    presence.update([self, device], self.id);
+    presence.update([self], self.id);
+    vi.advanceTimersByTime(3000);
+    expect(publish.mock.calls.every(([devices]) => devices.every((peer: Device) => peer.id !== self.id))).toBe(true);
+    expect(publish).toHaveBeenLastCalledWith([]); presence.clear();
+  });
+
   it('retains a peer through a brief loss and cancels removal on same-ID upsert', () => {
     vi.useFakeTimers();
     const publish = vi.fn(); const presence = new PeerPresence(publish);

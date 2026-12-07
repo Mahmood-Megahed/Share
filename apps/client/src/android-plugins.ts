@@ -11,7 +11,7 @@ export interface NativeSourceEntry {
 export interface AndroidStoragePlugin {
   addListener?(eventName: 'httpProgress', listener: (event: { operationId: string; bytes: string }) => void): Promise<PluginListenerHandle>;
   uploadHttp(options: { operationId: string; handle: string; url: string; peerId: string; sessionId: string; fileIndex: number }): Promise<{ size: string; sha256: string }>;
-  downloadHttp(options: { operationId: string; url: string; path: string; size: string; mime: string; sha256: string }): Promise<{ uri: string; path: string; size: string; sha256: string }>;
+  downloadHttp(options: { batchId?: string; batchTotalBytes?: string; batchFiles?: number; operationId: string; url: string; path: string; size: string; mime: string; sha256: string }): Promise<{ uri: string; path: string; size: string; sha256: string }>;
   setHttpPaused(options: { operationId: string; paused: boolean }): Promise<void>;
   cancelHttp(options: { operationId: string }): Promise<void>;
   getBatteryOptimizationStatus(): Promise<{ ignoring: boolean }>;

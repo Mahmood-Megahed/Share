@@ -16,7 +16,7 @@ async function reachable(host: string, port: number): Promise<boolean> {
   });
 }
 export async function getDesktopDiagnostics(addresses = rankedLanIpv4(), port = 8787): Promise<DesktopDiagnostics> {
-  return { version: '1.8.2', port, remoteReachability: 'not-tested', addresses: await Promise.all(addresses.map(async (address) => ({ address, url: `http://${address}:${port}`, reachable: await reachable(address, port) }))) };
+  return { version: '1.8.3', port, remoteReachability: 'not-tested', addresses: await Promise.all(addresses.map(async (address) => ({ address, url: `http://${address}:${port}`, reachable: await reachable(address, port) }))) };
 }
 export async function startWithRecovery<T>(start: () => Promise<T>, recover: (port: number) => Promise<'retry' | 'exit'>, log: (value: Record<string, unknown>) => void = (value) => { process.stderr.write(`${JSON.stringify(value)}\n`); }, port = 8787): Promise<T | undefined> {
   for (;;) {
@@ -35,7 +35,7 @@ export async function startDesktopServer(options: { port?: number; disableMdns?:
     const error: NodeJS.ErrnoException = new Error(`Port ${port} is already occupied`); error.code = 'EADDRINUSE'; throw error;
   }
   const config = loadConfig({ NODE_ENV: 'production', HOST: '0.0.0.0', PORT: String(port), PUBLIC_WS_URL: `ws://127.0.0.1:${port}/ws`, DISCOVERY_MODE: 'lan', ALLOWED_ORIGINS: `http://127.0.0.1:${port},http://localhost:${port},http://localhost,https://localhost`, DISABLE_MDNS: options.disableMdns ? 'true' : 'false' });
-  const server = createSignalingServer(config, { ...options, healthVersion: '1.8.2' });
+  const server = createSignalingServer(config, { ...options, healthVersion: '1.8.3' });
   try { await server.listen(); return server; }
   catch (error) { await server.close(); throw error; }
 }

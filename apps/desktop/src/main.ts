@@ -183,7 +183,7 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const fileIndex = args['fileIndex'];
     if (!Number.isSafeInteger(fileIndex) || (fileIndex as number) < 0 || !server || sources.size >= 64) throw new Error('Invalid disk registration');
     const sourceSession = randomUUID(); sources.add(sourceSession);
-    const prepared = await server.streams.prepare(peerId, receiverId, sourceSession, sessionId, [{ fileIndex: fileIndex as number, path: string(args['path']), size: string(args['size'], 20), mime: 'application/octet-stream' }]);
+    const prepared = await server.streams.prepare(peerId, receiverId, sourceSession, sessionId, [{ fileIndex: fileIndex as number, path: string(args['path']), size: string(args['size'], 20), mime: 'application/octet-stream' }], true);
     server.streams.respond(sourceSession, receiverId, sessionId, undefined);
     try {
       const sha256 = await server.streams.registerDisk(prepared.token, sourceSession, peerId, fileIndex as number, path);
