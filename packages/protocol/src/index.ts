@@ -258,6 +258,7 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
       "SERVER_SHUTDOWN",
     ]),
     message: z.string().min(1).max(160),
+    sessionId: UuidSchema.optional(),
   }),
 ]);
 

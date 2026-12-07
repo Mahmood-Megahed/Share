@@ -32,7 +32,7 @@ function mailbox(client: SignalingClient, peer: string, session: string, signal:
   const wake = () => { for (const waiter of [...waiters]) waiter(); };
   let closed = false;
   const unsubscribe = client.onMessage((message) => {
-    if (message.type === 'error' && message.code === 'SESSION_UNAVAILABLE') { closed = true; wake(); return; }
+    if (message.type === 'error' && message.code === 'SESSION_UNAVAILABLE' && message.sessionId === session) { closed = true; wake(); return; }
     if (message.type === 'session.closed' && message.sessionId === session && message.from === peer) { closed = true; wake(); return; }
     if (!message.type.startsWith('lan-stream.') || !('sessionId' in message) || message.sessionId !== session || !('from' in message) || message.from !== peer) return;
     const stream = message as StreamMessage;
@@ -320,7 +320,7 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
         signal.addEventListener('abort', cancel, { once: true });
         try {
           signal.throwIfAborted();
-          const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => desktop.download({ operationId, url, path: file.path, size: file.size, sha256: complete.sha256, batchPaths: files.map((entry) => entry.path) }));
+          const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => desktop.download({ operationId, url, path: file.path, size: file.size, sha256: complete.sha256, senderName: client.currentDevices?.find((peer) => peer.id === offer.from)?.name ?? '', batchPaths: files.map((entry) => entry.path) }));
           signal.throwIfAborted();
           downloads.push({ fileIndex: file.fileIndex, name: file.path, url, sha256: complete.sha256, savedPath: receipt.savedPath, mime: file.mime, size: file.size, ...(receipt.folderPath ? { folderPath: receipt.folderPath } : {}), ...(receipt.skipped ? { skipped: true } : {}) });
         } finally { reconnecting(file.fileIndex, false); unpause(); stopProgress(); signal.removeEventListener('abort', cancel); }

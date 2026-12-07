@@ -1,9 +1,9 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { DesktopBridge, DesktopLaunchFile } from '../../client/src/desktop-bridge.js';
+import type { DesktopBridge, DesktopLaunchFile, DesktopClipboardPayload } from '../../client/src/desktop-bridge.js';
 
 const launchCallbacks = new Set<(files: DesktopLaunchFile[]) => void>();
 const pendingLaunchFiles: DesktopLaunchFile[] = [];
-type ClipboardPayload = { text?: string; png?: string };
+type ClipboardPayload = DesktopClipboardPayload;
 const clipboardCallbacks = new Set<(value: ClipboardPayload) => void>();
 let pendingClipboard: ClipboardPayload | undefined;
 function deliverClipboard(): void {
@@ -22,6 +22,8 @@ const bridge: DesktopBridge = {
   copyFirewallFixCommand: () => ipcRenderer.invoke('desktop:copy-firewall'),
   cleanTempFiles: () => ipcRenderer.invoke('desktop:clean-temp'),
   getSettings: () => ipcRenderer.invoke('desktop:settings'),
+  setReceiveOrganization: (value) => ipcRenderer.invoke('desktop:receive-organization', value),
+  reportOnlinePeers: (peers) => ipcRenderer.invoke('desktop:online-peers', peers),
   setTransferSpeedLimit: (value) => ipcRenderer.invoke('desktop:transfer-speed-limit', value),
   setGroupLooseFiles: (enabled) => ipcRenderer.invoke('desktop:group-loose-files', enabled),
   readClipboard: () => ipcRenderer.invoke('desktop:read-clipboard'),

@@ -1,3 +1,5 @@
+import { buildPeerClipboardMenu, sanitizeTrayPeers, dispatchPeerClipboard } from './tray-peers.js';
+import type { DesktopPeer, DesktopClipboardPayload } from '../../client/src/desktop-bridge.js';
 import { BytePacer, transferRate } from '../../signaling/src/stream-pacing.js';
 import { words, type Language } from '../../client/src/preferences.js';
 import { TransferQuitGuard, validateTaskbarProgress } from './transfer-ui.js';
@@ -15,7 +17,7 @@ import { mkdir, open, readFile, realpath, stat, statfs, writeFile } from 'node:f
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { DownloadLayout, isInsideDirectory, identicalDownload, type DuplicatePolicy } from '../../signaling/src/disk-storage.js';
+import { DownloadLayout, isInsideDirectory, identicalDownload, receiveOrganization, type ReceiveOrganization, type DuplicatePolicy } from '../../signaling/src/disk-storage.js';
 import { downloadToDisk, validateStreamUrl, type DesktopDownload } from './downloads.js';
 
 const quitGuard = new TransferQuitGuard();
@@ -40,10 +42,12 @@ let transferPaused = false;
 let downloads = '';
 let duplicatePolicy: DuplicatePolicy = 'auto-rename';
 let groupLooseFiles = true;
+let organization: ReceiveOrganization = 'off';
+let onlinePeers: DesktopPeer[] = [];
 let transferSpeedLimit = 0;
 let downloadPacer: BytePacer | undefined;
 let stopWake: (() => void) | undefined;
-let pendingClipboard: { text?: string; png?: string } | undefined;
+let pendingClipboard: DesktopClipboardPayload | undefined;
 const operations = new Map<string, AbortController>();
 const pauses = new Map<string, HttpPauseController>();
 const sources = new Set<string>();
@@ -63,9 +67,9 @@ async function enqueueLaunchFiles(argv: string[], cwd: string): Promise<void> {
 }
 async function saveSettings(): Promise<void> {
   await mkdir(app.getPath('userData'), { recursive: true });
-  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled, duplicatePolicy, groupLooseFiles, transferSpeedLimit, language }), { mode: 0o600 });
+  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled, duplicatePolicy, groupLooseFiles, receiveOrganization: organization, transferSpeedLimit, language }), { mode: 0o600 });
 }
-async function currentSettings() { return { downloadsFolder: downloads, duplicatePolicy, groupLooseFiles, transferSpeedLimit, ...summon.status, sendToAvailable: process.platform === 'win32', sendToEnabled: await sendTo?.enabled() ?? false }; }
+async function currentSettings() { return { receiveOrganization: organization, downloadsFolder: downloads, duplicatePolicy, groupLooseFiles, transferSpeedLimit, ...summon.status, sendToAvailable: process.platform === 'win32', sendToEnabled: await sendTo?.enabled() ?? false }; }
 function focus(): void { if (!window) return; if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
 function releasePower(): void { if (powerId !== undefined && powerSaveBlocker.isStarted(powerId)) powerSaveBlocker.stop(powerId); powerId = undefined; }
 function trusted(event: IpcMainInvokeEvent): void {
@@ -78,7 +82,7 @@ function string(value: unknown, limit = 4096): string { if (typeof value !== 'st
 function record(input: unknown): Record<string, unknown> { if (!input || typeof input !== 'object') throw new Error('Invalid desktop arguments'); return input as Record<string, unknown>; }
 async function settings(): Promise<void> {
   downloads = join(app.getPath('downloads'), 'LanShare');
-  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; transferSpeedLimit = transferRate(record(value)['transferSpeedLimit']); downloadPacer = transferSpeedLimit ? new BytePacer(transferSpeedLimit) : undefined; groupLooseFiles = record(value)['groupLooseFiles'] != false; language = record(value)['language'] === 'ar' ? 'ar' : 'en'; hotkeyEnabled = record(value)['hotkeyEnabled'] === true; duplicatePolicy = record(value)['duplicatePolicy'] === 'skip-identical' ? 'skip-identical' : 'auto-rename'; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
+  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; organization = receiveOrganization(record(value)['receiveOrganization']); transferSpeedLimit = transferRate(record(value)['transferSpeedLimit']); downloadPacer = transferSpeedLimit ? new BytePacer(transferSpeedLimit) : undefined; groupLooseFiles = record(value)['groupLooseFiles'] != false; language = record(value)['language'] === 'ar' ? 'ar' : 'en'; hotkeyEnabled = record(value)['hotkeyEnabled'] === true; duplicatePolicy = record(value)['duplicatePolicy'] === 'skip-identical' ? 'skip-identical' : 'auto-rename'; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
   await mkdir(downloads, { recursive: true }); downloads = await realpath(downloads);
 }
 function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostics, firewallCommand: string): void {
@@ -98,6 +102,13 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
   handle('desktop:copy-firewall', () => clipboard.writeText(firewallCommand));
   handle('desktop:clean-temp', () => { if (!server) throw new Error('Desktop server unavailable'); return server.cleanTempFiles(); });
   handle('desktop:settings', currentSettings);
+  handle('desktop:online-peers', (value) => { onlinePeers = sanitizeTrayPeers(value); menu(); });
+  handle('desktop:receive-organization', async (value) => {
+    if (typeof value !== 'string' || !['off', 'sender', 'type'].includes(value) || operations.size || transferActive) throw new Error('Wait for active transfers');
+    const previous = organization; organization = receiveOrganization(value);
+    try { await saveSettings(); } catch (error) { organization = previous; throw error; }
+    downloadLayouts.clear(); return currentSettings();
+  });
   handle('desktop:duplicate-policy', async (value) => {
     if (value !== 'auto-rename' && value !== 'skip-identical') throw new Error('Invalid duplicate policy');
     if (operations.size || transferActive) throw new Error('Wait for active transfers before changing duplicate policy');
@@ -224,12 +235,12 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     if (local && isInsideDirectory(downloads, local)) return { savedPath: local, folderPath: dirname(local), skipped: server?.streams.wasSkipped(url.pathname.split('/').at(-1) ?? '', Number(url.searchParams.get('fileIndex'))) };
     const batchPaths = args['batchPaths'];
     if (batchPaths !== undefined && (!Array.isArray(batchPaths) || batchPaths.length > 4096 || batchPaths.some((path) => typeof path !== 'string'))) throw new Error('Invalid batch paths');
-    if (duplicatePolicy === 'skip-identical' && !(groupLooseFiles && Array.isArray(batchPaths) && batchPaths.length >= 5 && batchPaths.every((path: string) => !path.includes('/') && !path.includes('\\')))) {
+    if (organization === 'off' && duplicatePolicy === 'skip-identical' && !(groupLooseFiles && Array.isArray(batchPaths) && batchPaths.length >= 5 && batchPaths.every((path: string) => !path.includes('/') && !path.includes('\\')))) {
       const existing = await identicalDownload(downloads, request.path, request.size, request.sha256);
       if (existing) return { savedPath: existing, folderPath: dirname(existing), skipped: true };
     }
     const key = request.operationId.split(':')[0]!;
-    if (!downloadLayouts.has(key)) { if (downloadLayouts.size >= 64) throw new Error('Too many download sessions'); downloadLayouts.set(key, new DownloadLayout(downloads, duplicatePolicy, { paths: batchPaths as string[] ?? [request.path], enabled: groupLooseFiles })); }
+    if (!downloadLayouts.has(key)) { if (downloadLayouts.size >= 64) throw new Error('Too many download sessions'); downloadLayouts.set(key, new DownloadLayout(downloads, duplicatePolicy, { paths: batchPaths as string[] ?? [request.path], enabled: groupLooseFiles, organization, senderName: typeof args['senderName'] === 'string' ? args['senderName'].slice(0, 160) : '' })); }
     const controller = new AbortController(); operations.set(request.operationId, controller);
     const pause = new HttpPauseController(); pauses.set(request.operationId, pause);
     try {
@@ -245,6 +256,9 @@ function menu(): void {
       focus();
       void readClipboard(clipboard).then((payload) => { pendingClipboard = payload; window?.webContents.send('desktop:clipboard-available'); }).catch(() => { dialog.showErrorBox(words[language].sendClipboard, words[language].clipboardUnavailable); });
     } },
+    { label: words[language].sendClipboardTo, submenu: buildPeerClipboardMenu(onlinePeers, language, (deviceId) => {
+      void dispatchPeerClipboard(deviceId, () => onlinePeers, () => readClipboard(clipboard), focus, (payload) => { pendingClipboard = payload; window?.webContents.send('desktop:clipboard-available'); }).catch(() => { dialog.showErrorBox(words[language].sendClipboard, words[language].clipboardPeerUnavailable); });
+    }) },
     { label: words[language].openDownloads, click: () => { void shell.openPath(downloads); } },
     { label: words[language].startWithWindows, type: 'checkbox', checked: app.getLoginItemSettings({ path: stableExe() }).openAtLogin, click: (item) => { app.setLoginItemSettings({ openAtLogin: item.checked, path: stableExe() }); menu(); } },
     { type: 'separator' }, { label: words[language].quitApp, click: () => { void requestTrayQuit().catch(() => undefined); } },
@@ -270,7 +284,7 @@ else {
     process.env['LANSHARE_CLIENT_DIR'] = app.isPackaged ? join(process.resourcesPath, 'client') : resolve(here, '../../client/dist');
     const modulePath = './server.mjs';
     const bundled = await import(modulePath) as typeof DesktopServer;
-    server = await bundled.startWithRecovery(() => bundled.startDesktopServer({ downloadsDirectory: () => downloads, duplicatePolicy: () => duplicatePolicy, groupLooseFiles: () => groupLooseFiles, bytesPerSecond: () => transferSpeedLimit }), async (port) => {
+    server = await bundled.startWithRecovery(() => bundled.startDesktopServer({ downloadsDirectory: () => downloads, duplicatePolicy: () => duplicatePolicy, groupLooseFiles: () => groupLooseFiles, receiveOrganization: () => organization, bytesPerSecond: () => transferSpeedLimit }), async (port) => {
       const t = words[language];
       const result = await dialog.showMessageBox({ type: 'warning', title: 'LanShare — ' + t.portConflict, message: t.portInUse.replace('{port}', String(port)), detail: t.portConflictHint.replace('{port}', String(port)), buttons: [t.retry, t.exitApp], defaultId: 0, cancelId: 1, noLink: true });
       return result.response === 0 ? 'retry' : 'exit';
@@ -282,8 +296,8 @@ else {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event, url) => { if (new URL(url).origin !== origin) event.preventDefault(); });
     window.on('close', (event) => { if (!quitting) { event.preventDefault(); window?.hide(); } });
-    window.webContents.on('did-start-loading', () => { rendererReady = false; });
-    window.webContents.on('render-process-gone', () => { rendererReady = false; diskSources.clear(); releasePower(); for (const operation of operations.values()) operation.abort(); });
+    window.webContents.on('did-start-loading', () => { rendererReady = false; onlinePeers = []; menu(); });
+    window.webContents.on('render-process-gone', () => { rendererReady = false; onlinePeers = []; menu(); diskSources.clear(); releasePower(); for (const operation of operations.values()) operation.abort(); });
     const icon = nativeImage.createFromPath(join(here, '../assets/tray.png'));
     tray = new Tray(icon); tray.setToolTip('LanShare'); tray.on('double-click', focus); menu();
     await window.loadURL(origin);

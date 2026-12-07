@@ -106,8 +106,8 @@ export class SignalingHub {
     return true;
   }
 
-  private fail(peer: Peer, code: ErrorCode, message: string): void {
-    this.send(peer, { version: 1, type: 'error', code, message });
+  private fail(peer: Peer, code: ErrorCode, message: string, sessionId?: string): void {
+    this.send(peer, { version: 1, type: 'error', code, message, ...(sessionId ? { sessionId } : {}) });
   }
 
   private receive(peer: Peer, data: RawData, binary: boolean): void {
@@ -191,7 +191,7 @@ export class SignalingHub {
     this.sendPresence(peer, devices);
     this.broadcastDevice(peer);
     for (const session of this.sessions.values()) if (session.streamTransferId && [session.initiator, session.receiver].includes(peer.id) && this.peers.has(session.initiator) && this.peers.has(session.receiver)) delete session.disconnectedAt;
-    for (const message of this.streams?.replay(peer.id) ?? []) if (this.sessions.has('sessionId' in message ? message.sessionId : '')) this.send(peer, message);
+    for (const message of this.streams?.replay(peer.id) ?? []) if (this.sessions.has('sessionId' in message ? message.sessionId ?? '' : '')) this.send(peer, message);
   }
 
   private sendPresence(peer: Peer, devices: Device[]): void {
@@ -420,29 +420,29 @@ export class SignalingHub {
   private async createStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.create' }>): Promise<void> {
     const other = this.peers.get(message.to);
     if (!this.streams || !other || !this.relayAllowed(peer) || !this.relayAllowed(other) || !this.canReach(peer, other) || this.sessions.has(message.sessionId) || this.sessionCount(peer.id) >= this.config.maxSessionsPerDevice || this.sessionCount(other.id) >= this.config.maxSessionsPerDevice) {
-      this.fail(peer, 'SESSION_UNAVAILABLE', 'Direct HTTP requires an authorized LAN session'); return;
+      this.fail(peer, 'SESSION_UNAVAILABLE', 'Direct HTTP requires an authorized LAN session', message.sessionId); return;
     }
     const session: Session = { id: message.sessionId, initiator: peer.id, receiver: other.id, answered: false, updatedAt: Date.now(), streamTransferId: message.transferId };
     this.sessions.set(session.id, session);
     try {
-      const prepared = await this.streams.prepare(peer.id, other.id, session.id, message.transferId, message.entries.filter((entry) => entry.kind === 'file'));
+      const prepared = await this.streams.prepare(peer.id, other.id, session.id, message.transferId, message.entries.filter((entry) => entry.kind === 'file'), false, peer.device?.name);
       if (this.sessions.get(session.id) !== session || this.peers.get(peer.id) !== peer || this.peers.get(other.id) !== other) { this.streams.cancel(session.id); return; }
       const offer = { version: 1 as const, type: 'lan-stream.offer' as const, sessionId: session.id, transferId: message.transferId, entries: message.entries, manifestHash: message.manifestHash, ...prepared };
       const urlsFor = (target: Peer) => target.address === '127.0.0.1' || target.address === '::1' ? prepared.urls : prepared.urls.filter((value) => !['localhost', '127.0.0.1', '[::1]'].includes(new URL(value).hostname));
       if (!this.send(peer, { ...offer, urls: urlsFor(peer), from: other.id }) || !this.send(other, { ...offer, urls: urlsFor(other), from: peer.id })) this.streams.cancel(session.id);
-    } catch { this.sessions.delete(session.id); this.fail(peer, 'SESSION_UNAVAILABLE', 'Could not prepare direct HTTP'); }
+    } catch { this.sessions.delete(session.id); this.fail(peer, 'SESSION_UNAVAILABLE', 'Could not prepare direct HTTP', message.sessionId); }
   }
 
   private respondStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.respond' }>): void {
     const session = this.sessions.get(message.sessionId);
     const sender = this.peers.get(message.to);
-    if (!session || session.receiver !== peer.id || session.initiator !== message.to || session.streamTransferId !== message.transferId || session.answered || !sender || !this.canReach(peer, sender)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'No pending direct HTTP session'); return; }
+    if (!session || session.receiver !== peer.id || session.initiator !== message.to || session.streamTransferId !== message.transferId || session.answered || !sender || !this.canReach(peer, sender)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'No pending direct HTTP session', message.sessionId); return; }
     try {
       const indices = message.accept ? this.streams?.respond(session.id, peer.id, message.transferId, message.acceptedFileIndices) : undefined;
       session.answered = true; session.updatedAt = Date.now();
       this.send(sender, { version: 1, type: 'lan-stream.response', from: peer.id, sessionId: session.id, transferId: message.transferId, accept: message.accept, ...(indices ? { acceptedFileIndices: indices } : {}) });
       if (!message.accept) { this.sessions.delete(session.id); this.streams?.cancel(session.id); }
-    } catch { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid direct HTTP selection'); }
+    } catch { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid direct HTTP selection', message.sessionId); }
   }
 
   private publishStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.publish' }>): void {
@@ -453,7 +453,7 @@ export class SignalingHub {
     const registeredDisk = this.streams?.diskSource(message.sourceUrl, peer.id, message.to, message.fileIndex, message.sha256) === true;
     const diskSource = registeredDisk || /^\/api\/lan-stream\/[A-Za-z0-9_-]{32}$/u.test(url.pathname) && host === peer.address && url.searchParams.get('peer') === message.to && url.searchParams.get('fileIndex') === String(message.fileIndex) && /^[0-9a-f-]{36}$/u.test(url.searchParams.get('sessionId') ?? '');
     const validSource = url.protocol === 'http:' && !url.username && !url.password && !url.hash && !['127.0.0.1', 'localhost', '[::1]'].includes(host) && isLocalAddress(host) && (nativeDrop || diskSource);
-    if (!session || session.initiator !== peer.id || session.receiver !== message.to || !receiver || !this.canReach(peer, receiver) || !validSource || !this.streams?.publish(session.id, peer.id, message.transferId, message.fileIndex, message.sha256, url.href)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid native direct pull'); return; }
+    if (!session || session.initiator !== peer.id || session.receiver !== message.to || !receiver || !this.canReach(peer, receiver) || !validSource || !this.streams?.publish(session.id, peer.id, message.transferId, message.fileIndex, message.sha256, url.href)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid native direct pull', message.sessionId); return; }
     session.updatedAt = Date.now();
     if (registeredDisk && receiver.localAddress && !['127.0.0.1', '::1'].includes(receiver.localAddress)) url.hostname = receiver.localAddress;
     this.send(receiver, { version: 1, type: 'lan-stream.complete', from: peer.id, sessionId: session.id, transferId: message.transferId, fileIndex: message.fileIndex, sha256: message.sha256, sourceUrl: url.href });
@@ -461,14 +461,14 @@ export class SignalingHub {
 
   private failedStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.failed' }>): void {
     const session = this.sessions.get(message.sessionId); const other = this.peers.get(message.to);
-    if (!session?.answered || session.streamTransferId !== message.transferId || !other || !this.canReach(peer, other) || !((session.initiator === peer.id && session.receiver === other.id) || (session.receiver === peer.id && session.initiator === other.id)) || !this.streams?.fail(session.id, peer.id, message.transferId, message.fileIndex)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid HTTP file failure'); return; }
+    if (!session?.answered || session.streamTransferId !== message.transferId || !other || !this.canReach(peer, other) || !((session.initiator === peer.id && session.receiver === other.id) || (session.receiver === peer.id && session.initiator === other.id)) || !this.streams?.fail(session.id, peer.id, message.transferId, message.fileIndex)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid HTTP file failure', message.sessionId); return; }
     session.updatedAt = Date.now();
     this.send(other, { version: 1, type: 'lan-stream.failed', from: peer.id, sessionId: session.id, transferId: message.transferId, fileIndex: message.fileIndex });
   }
 
   private controlStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.control' }>): void {
     const session = this.sessions.get(message.sessionId); const other = this.peers.get(message.to);
-    if (!session?.answered || session.streamTransferId !== message.transferId || !other || !this.canReach(peer, other) || !((session.initiator === peer.id && session.receiver === other.id) || (session.receiver === peer.id && session.initiator === other.id))) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid HTTP control'); return; }
+    if (!session?.answered || session.streamTransferId !== message.transferId || !other || !this.canReach(peer, other) || !((session.initiator === peer.id && session.receiver === other.id) || (session.receiver === peer.id && session.initiator === other.id))) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid HTTP control', message.sessionId); return; }
     session.updatedAt = Date.now();
     session.paused = message.paused; this.streams?.setPaused(session.id, message.paused);
     this.send(other, { version: 1, type: 'lan-stream.control', from: peer.id, sessionId: session.id, transferId: message.transferId, paused: message.paused });
@@ -476,7 +476,7 @@ export class SignalingHub {
 
   private receivedStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.received' }>): void {
     const session = this.sessions.get(message.sessionId);
-    if (!session || session.receiver !== peer.id || session.initiator !== message.to || !this.streams?.received(session.id, peer.id, message.transferId, message.fileIndex, message.sha256)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid direct HTTP receipt'); return; }
+    if (!session || session.receiver !== peer.id || session.initiator !== message.to || !this.streams?.received(session.id, peer.id, message.transferId, message.fileIndex, message.sha256)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid direct HTTP receipt', message.sessionId); return; }
     const sender = this.peers.get(message.to);
     if (sender) this.send(sender, { version: 1, type: 'lan-stream.received', from: peer.id, sessionId: message.sessionId, transferId: message.transferId, fileIndex: message.fileIndex, sha256: message.sha256 });
     session.updatedAt = Date.now();
@@ -573,7 +573,7 @@ export class SignalingHub {
   private closeSession(peer: Peer, to: string, sessionId: string): void {
     const session = this.sessions.get(sessionId);
     if (session === undefined || !(session.initiator === peer.id && session.receiver === to || session.receiver === peer.id && session.initiator === to)) {
-      this.fail(peer, 'SESSION_UNAVAILABLE', 'No matching negotiation exists'); return;
+      this.fail(peer, 'SESSION_UNAVAILABLE', 'No matching negotiation exists', sessionId); return;
     }
     this.rememberClosedRelay(session);
     this.sessions.delete(sessionId);

@@ -1,3 +1,5 @@
+import { desktopShortcut } from './desktop-shortcuts';
+import type { ReceiveOrganization } from './desktop-bridge';
 import { readHomeClipboard, preferredClipboardPeer } from './home-clipboard';
 import { AndroidBackgroundSettings, FriendlyNameSettings, QuickSelfCheck } from './native-polish';
 import { copyText, safeHttpLink, openReceivedLink } from './text-ux';
@@ -305,13 +307,16 @@ function PairRequestSheet({ request, runtime, t, now }: { request: NonNullable<C
 
 function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientSnapshot; runtime: ClientModel; t: Text; onClose: () => void; android: boolean }) {
   const [groupLooseFiles, setGroupLooseFiles] = useState(() => readPreference('groupLooseFiles') !== 'false');
+  const [organization, setOrganization] = useState<ReceiveOrganization>(() => { const value = readPreference('receiveOrganization'); return value === 'sender' || value === 'type' ? value : 'off'; });
+  const [organizationSaving, setOrganizationSaving] = useState(false);
+  const [organizationError, setOrganizationError] = useState(false);
   const [speedLimit, setSpeedLimit] = useState(() => readPreference('transferSpeedLimit') ?? '0');
   const [sizeLimit, setSizeLimit] = useState(() => readPreference('autoAcceptSizeLimit') ?? 'unlimited');
   const [speedSaving, setSpeedSaving] = useState(false);
   const [speedError, setSpeedError] = useState(false);
   const [groupSaving, setGroupSaving] = useState(false);
   const [groupError, setGroupError] = useState(false);
-  useEffect(() => { let mounted = true; void desktopBridge()?.getSettings().then((value) => { if (mounted) { setGroupLooseFiles(value.groupLooseFiles !== false); if (value.transferSpeedLimit !== undefined) { setSpeedLimit(String(value.transferSpeedLimit)); savePreference('transferSpeedLimit', String(value.transferSpeedLimit)); } } }).catch(() => undefined); return () => { mounted = false; }; }, []);
+  useEffect(() => { let mounted = true; void desktopBridge()?.getSettings().then((value) => { if (mounted) { setGroupLooseFiles(value.groupLooseFiles !== false); setOrganization(value.receiveOrganization ?? 'off'); savePreference('receiveOrganization', value.receiveOrganization ?? 'off'); if (value.transferSpeedLimit !== undefined) { setSpeedLimit(String(value.transferSpeedLimit)); savePreference('transferSpeedLimit', String(value.transferSpeedLimit)); } } }).catch(() => undefined); return () => { mounted = false; }; }, []);
   const [sound, setSound] = useState(() => soundEffectsEnabled(android));
   const language = t === words.ar ? 'ar' : 'en';
   const [serverUrl, setServerUrl] = useState(state.serverOverride ?? '');
@@ -320,6 +325,13 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
   return <Sheet title={t.settings} onClose={onClose}>
     <FriendlyNameSettings state={state} runtime={runtime} language={language} />
     <AndroidBackgroundSettings language={language} />
+    {!android && <><label className='input-label' htmlFor='receive-organization'>{t.organizeReceived}</label>
+    <select id='receive-organization' className='name-input' value={organization} disabled={organizationSaving || transferBusy} onChange={(event) => {
+      const value = event.target.value as ReceiveOrganization; setOrganizationSaving(true); setOrganizationError(false);
+      void (desktopBridge()?.setReceiveOrganization?.(value) ?? Promise.resolve()).then(() => { setOrganization(value); savePreference('receiveOrganization', value); }).catch(() => setOrganizationError(true)).finally(() => setOrganizationSaving(false));
+    }}><option value='off'>{t.organizeOff}</option><option value='sender'>{t.organizeSender}</option><option value='type'>{t.organizeType}</option></select>
+    {organizationError && <p role='alert'>{t.organizeFailed}</p>}
+    <details className='diagnostics-card'><summary>{t.keyboardShortcuts}</summary><ul className='shortcut-list'>{([['Ctrl+O', t.shortcutFiles], ['Ctrl+Shift+O', t.shortcutFolders], ['Ctrl+T', t.shortcutText], ['Ctrl+H', t.shortcutHistory], ['Ctrl+,', t.shortcutSettings], ['Esc', t.shortcutClose]]).map(([key, label]) => <li key={key}><kbd dir='ltr'>{key}</kbd><span>{label}</span></li>)}</ul></details></>}
     <label className='input-label' htmlFor='transfer-speed-limit'>{t.transferSpeedLimit}</label>
     <select id='transfer-speed-limit' className='name-input' value={speedLimit} disabled={speedSaving || transferBusy} onChange={(event) => {
       const value = event.target.value; setSpeedSaving(true); setSpeedError(false);
@@ -437,8 +449,9 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   const [now, setNow] = useState(Date.now());
   const [pairing, setPairing] = useState(false);
   const [settings, setSettings] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [clipboardReading, setClipboardReading] = useState(false);
-  const [clipboardMessage, setClipboardMessage] = useState<'clipboardEmpty' | 'clipboardUnavailable'>();
+  const [clipboardMessage, setClipboardMessage] = useState<'clipboardEmpty' | 'clipboardUnavailable' | 'clipboardPeerUnavailable'>();
   const [clipboardStaged, setClipboardStaged] = useState(false);
   const [textComposer, setTextComposer] = useState(false);
   const [textDraft, setTextDraft] = useState('');
@@ -474,6 +487,12 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
   }, [runtime]);
   useEffect(() => busy && !nativeAndroid ? keepScreenAwake() : undefined, [busy, nativeAndroid]);
   useEffect(() => desktopBridge()?.onClipboard?.((value) => {
+    const current = runtime.getSnapshot();
+    if (value.targetPeerId) {
+      if (current.status !== 'online' || current.connectionRoute !== 'lan' || current.connectionMode === 'cloud' || !current.devices.some((peer) => peer.id === value.targetPeerId)) { setClipboardMessage('clipboardPeerUnavailable'); return; }
+      closeSelection(); setSelectedPeer(value.targetPeerId); setClipboardStaged(true); setMulti(false);
+    }
+    if (!value.png && !value.text?.trim()) { setClipboardMessage('clipboardEmpty'); return; }
     if (value.text) { setTextDraft(value.text); setTextComposer(true); setTextError(false); }
     else if (value.png) {
       const bytes = Uint8Array.from(atob(value.png), (character) => character.charCodeAt(0));
@@ -647,6 +666,19 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     document.addEventListener('keydown', submit);
     return () => document.removeEventListener('keydown', submit);
   });
+  useEffect(() => {
+    if (nativeAndroid) return;
+    const listener = (event: KeyboardEvent) => {
+      const action = desktopShortcut(event); if (!action) return;
+      event.preventDefault();
+      if (action === 'files') files.current?.click();
+      else if (action === 'folders') folders.current?.click();
+      else if (action === 'text') setTextComposer(true);
+      else if (action === 'history') setHistoryOpen((value) => !value);
+      else setSettings((value) => !value);
+    };
+    document.addEventListener('keydown', listener); return () => document.removeEventListener('keydown', listener);
+  }, [nativeAndroid]);
   const togglePeer = (id: string) => setSelectedPeers((ids) => ids.includes(id) ? ids.filter((value) => value !== id) : [...ids, id]);
   const enterGroup = (id: string) => { setMulti(true); setSelectedPeers((ids) => ids.includes(id) ? ids : [...ids, id]); };
   const multiControls = <>{multi ? <div className='staging-actions'><button className='quiet-button' onClick={() => { setMulti(false); setSelectedPeers([]); }}>{t.cancel}</button><button className='primary-button' disabled={state.status !== 'online' || !selectedPeers.some((id) => state.devices.some((peer) => peer.id === id)) || (textComposer ? !textDraft.trim() || textBytes > MAX_TEXT_BYTES : !selection)} onClick={() => {
@@ -715,6 +747,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     {selection && !guestOpen && !textComposer && !incoming && <Sheet staging title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p>{clipboardSendBar}<StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><label><input type='checkbox' checked={oneTime} onChange={(event) => setOneTime(event.target.checked)} />{language === 'ar' ? 'تنزيل لمرة واحدة' : 'One-time download'}</label><button className='secondary-button' disabled={creatingDrop || !!guestDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid, oneTime).then(async (session) => { if (!mounted.current) { await session.stop(); return; } const sharedTree = selection; const sharing: DropSession = { ...session, stop: async () => { await session.stop(); await sharedTree.close(); } }; guestRef.current = sharing; setGuestDrop(sharing); setGuestOpen(true); setMulti(false); setSelectedPeers([]); if (selectionRef.current === sharedTree) { selectionRef.current = null; setSelection(null); } }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{peerTargets}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</Sheet>}
     {pairing && !state.pairRequest && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}
     {state.pairRequest && <PairRequestSheet request={state.pairRequest} runtime={runtime} t={t} now={now} />}
+    {historyOpen && <Sheet title={t.recentTransfers} onClose={() => setHistoryOpen(false)}><HistorySection history={state.history} runtime={runtime} t={t} language={language} adapter={platformAdapter} android={nativeAndroid} busy={busy} onForward={forward} /></Sheet>}
     {settings && <SettingsSheet android={nativeAndroid} state={state} runtime={runtime} t={t} onClose={() => setSettings(false)} />}
     {incoming && <IncomingConsent key={incoming.offer.transferId} incoming={incoming} runtime={runtime} t={t} now={now} />}
     {renaming && !selection && !incoming && <Sheet title={t.rename} onClose={() => setRenaming(false)}><form onSubmit={(event) => { event.preventDefault(); runtime.rename(draft); setRenaming(false); }}><label className='input-label' htmlFor='device-name'>{t.thisDevice}</label><input autoFocus id='device-name' className='name-input' value={draft} maxLength={48} required onChange={(event) => setDraft(event.target.value)} /><button className='primary-button w-full' type='submit'>{t.save}</button></form></Sheet>}

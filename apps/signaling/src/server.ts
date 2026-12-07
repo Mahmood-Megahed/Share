@@ -14,10 +14,10 @@ import { GuestDrops } from './drops.js';
 import { GuestReceives } from './guest-receive.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import { LanStreamManager } from './lan-stream.js';
-import type { DuplicatePolicy } from './disk-storage.js';
+import type { DuplicatePolicy, ReceiveOrganization } from './disk-storage.js';
 import { cleanupTempFiles } from './temp-cleanup.js';
 
-export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; groupLooseFiles?: () => boolean; healthVersion?: string; startupSweepDelayMs?: number; bytesPerSecond?: () => number; stallMs?: number } = {}) {
+export function createSignalingServer(config: Config, options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; receiveOrganization?: () => ReceiveOrganization; groupLooseFiles?: () => boolean; healthVersion?: string; startupSweepDelayMs?: number; bytesPerSecond?: () => number; stallMs?: number } = {}) {
   const streams = new LanStreamManager(config, () => http.address(), (event) => hub.streamEvent(event), options.downloadsDirectory, options.duplicatePolicy, options.groupLooseFiles, options);
   const hub = new SignalingHub(config, streams);
   const admission = new RateLimiter(30, 60000);

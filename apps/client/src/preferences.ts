@@ -30,6 +30,7 @@ export function formatEta(seconds: number | null, language: Language = 'en'): st
 export const words = {
   en: {
     ...guestReceiveWords.en,
+    organizeReceived: 'Organize received files', organizeOff: 'Off (Default)', organizeSender: 'By Sender Device', organizeType: 'By File Type', organizeFailed: 'Could not save file organization. Finish active transfers and try again.', keyboardShortcuts: 'Keyboard shortcuts', shortcutFiles: 'Open file picker', shortcutFolders: 'Open folder picker', shortcutText: 'Open Send Text', shortcutHistory: 'Toggle Transfer History', shortcutSettings: 'Toggle Settings', shortcutClose: 'Close topmost dialog', sendClipboardTo: 'Send Clipboard to...', noNearbyDevices: 'No nearby devices', clipboardPeerUnavailable: 'Device offline or clipboard unavailable. Try again.',
     transferSpeedLimit: 'Transfer speed limit', unlimited: 'Unlimited', speed10: '10 MB/s', speed25: '25 MB/s', speedLimitFailed: 'Could not save the transfer speed limit. Try again.', autoAcceptSizeLimit: 'Auto-accept size limit', alwaysNoLimit: 'Always (No limit)', upTo100: 'Up to 100 MB', upTo500: 'Up to 500 MB',
     directFilesReady: 'Files ready for direct download for 20 minutes', identicalSkipped: 'Identical · verified and skipped',
     groupLooseFiles: 'Group loose multi-file receives into a dated folder', groupLooseFilesFailed: 'Could not save folder grouping. Finish active transfers and try again.', viewReceivedFiles: 'View received files ({count})', clipboardEmpty: 'Clipboard is empty', sendToDevice: 'Send to {name}',
@@ -85,6 +86,7 @@ export const words = {
   },
   ar: {
     ...guestReceiveWords.ar,
+    organizeReceived: 'تنظيم الملفات المستلمة تلقائيًا', organizeOff: 'إيقاف (الافتراضي)', organizeSender: 'حسب الجهاز المُرسل', organizeType: 'حسب نوع الملف', organizeFailed: 'تعذر حفظ تنظيم الملفات. أكمل النقل الجاري ثم حاول مجددًا.', keyboardShortcuts: 'اختصارات لوحة المفاتيح', shortcutFiles: 'فتح اختيار الملفات', shortcutFolders: 'فتح اختيار المجلد', shortcutText: 'فتح إرسال نص', shortcutHistory: 'إظهار سجل النقل أو إخفاؤه', shortcutSettings: 'إظهار الإعدادات أو إخفاؤها', shortcutClose: 'إغلاق النافذة العلوية', sendClipboardTo: 'إرسال الحافظة إلى...', noNearbyDevices: 'لا توجد أجهزة قريبة', clipboardPeerUnavailable: 'الجهاز غير متصل أو الحافظة غير متاحة. حاول مجددًا.',
     transferSpeedLimit: 'الحد الأقصى لسرعة النقل', unlimited: 'بلا حد', speed10: '١٠ م.ب/ث', speed25: '٢٥ م.ب/ث', speedLimitFailed: 'تعذر حفظ الحد الأقصى لسرعة النقل. حاول مجددًا.', autoAcceptSizeLimit: 'الحد الأقصى للقبول التلقائي', alwaysNoLimit: 'دائمًا (بلا حد)', upTo100: 'حتى ١٠٠ م.ب', upTo500: 'حتى ٥٠٠ م.ب',
     directFilesReady: 'الملفات جاهزة للتنزيل المباشر لمدة 20 دقيقة', identicalSkipped: 'مطابق · تم التحقق والتخطي',
     groupLooseFiles: 'تجميع الملفات المتعددة في مجلد مؤرخ', groupLooseFilesFailed: 'تعذر حفظ تجميع المجلدات. أكمل النقل الجاري ثم حاول مجددًا.', viewReceivedFiles: 'عرض الملفات المستلمة ({count})', clipboardEmpty: 'الحافظة فارغة', sendToDevice: 'إرسال إلى {name}',

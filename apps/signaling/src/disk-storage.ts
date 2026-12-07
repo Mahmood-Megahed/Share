@@ -67,15 +67,36 @@ async function safeSubdirectory(root: string, relativePath: string): Promise<str
   }
   return directory;
 }
+export type ReceiveOrganization = 'off' | 'sender' | 'type';
+export function receiveOrganization(value: unknown): ReceiveOrganization { return value === 'sender' || value === 'type' ? value : 'off'; }
+function senderFolder(value: string): string {
+  const clean = truncateName(value.normalize('NFC').replace(/[<>:"/\\|?*⁄∕⧸／＼\p{Cc}\p{Cf}\uD800-\uDFFF]/gu, '').replace(/^[.\s]+/gu, ''), 160, 100).replace(/[.\s]+$/gu, '') || 'Device';
+  return /^(con|prn|aux|nul|clock\$|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/iu.test(clean) ? `_${clean}` : clean;
+}
+function fileCategory(path: string): string {
+  const extension = extname(path).slice(1).toLowerCase();
+  for (const [category, extensions] of Object.entries({ Images: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic', 'avif', 'tiff'], Videos: ['mp4', 'mkv', 'mov', 'avi', 'webm', 'm4v'], Audio: ['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a'], Documents: ['pdf', 'txt', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'md', 'epub', 'odt'], Archives: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'] })) if (extensions.includes(extension)) return category;
+  return 'Other';
+}
 export class DownloadLayout {
+  private senderLayout: Promise<DownloadLayout> | undefined;
   private readonly roots = new Map<string, Promise<string>>();
   private readonly batchName: string | undefined;
   private batchRoot: Promise<string> | undefined;
-  constructor(private readonly directory: string, private readonly policy: DuplicatePolicy = 'auto-rename', batch?: { paths: readonly string[]; enabled: boolean; now?: Date }) {
-    this.batchName = batch ? looseBatchFolder(batch.paths.map(safeRelativePath), batch.enabled, batch.now) : undefined;
+  constructor(private readonly directory: string, private readonly policy: DuplicatePolicy = 'auto-rename', private readonly batch?: { paths: readonly string[]; enabled: boolean; now?: Date; organization?: ReceiveOrganization; senderName?: string }) {
+    this.batchName = batch && batch.organization !== 'type' ? looseBatchFolder(batch.paths.map(safeRelativePath), batch.enabled, batch.now) : undefined;
   }
   async path(value: string): Promise<string> {
     const path = safeRelativePath(value);
+    if (this.batch?.organization === 'sender') {
+      const folder = senderFolder(this.batch.senderName ?? '');
+      this.senderLayout ??= realpath(this.directory).then((root) => safeSubdirectory(root, folder)).then((directory) => new DownloadLayout(directory, this.policy, { ...this.batch!, organization: 'off' }));
+      return `${folder}/${await (await this.senderLayout).path(path)}`;
+    }
+    if (this.batch?.organization === 'type' && !path.includes('/')) {
+      const category = fileCategory(path); await safeSubdirectory(await realpath(this.directory), category);
+      return `${category}/${path}`;
+    }
     if (this.batchName && !path.includes('/')) {
       this.batchRoot ??= this.reserve(this.batchName, true);
       return `${await this.batchRoot}/${path}`;

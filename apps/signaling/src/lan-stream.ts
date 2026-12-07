@@ -8,7 +8,7 @@ import { isIPv4, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DownloadLayout, createDownloadPart, createStagingDirectory, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName, identicalDownload, type DuplicatePolicy } from './disk-storage.js';
+import { DownloadLayout, createDownloadPart, createStagingDirectory, hashDiskFile, publishDownload, releaseDownloadPart, safeDownloadName, identicalDownload, type ReceiveOrganization, type DuplicatePolicy } from './disk-storage.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import type { Config } from './config.js';
 
@@ -16,7 +16,7 @@ const STREAM_TTL_MS = 20 * 60 * 1000;
 const MAX_FILE_BYTES = 1n << 40n;
 export interface LanStreamFile { fileIndex: number; path: string; size: string; mime: string; }
 interface FileState extends LanStreamFile { failed?: boolean; sourceUrl?: string; pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; skipped?: boolean; savePath?: string; }
-interface StreamSession { diskOnly: boolean; paused?: boolean; layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
+interface StreamSession { senderName: string; diskOnly: boolean; paused?: boolean; layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
 export interface StreamEvent { sessionId: string; transferId: string; senderId: string; receiverId: string; fileIndex: number; bytes?: string; sha256?: string; }
 const privateIpv4 = (value: string): boolean => {
   if (!isIPv4(value)) return false;
@@ -58,10 +58,10 @@ export class LanStreamManager {
     watchdog.dispose(); const active = this.watchdogs.get(session.sessionId); active?.delete(watchdog);
     if (!active?.size) this.watchdogs.delete(session.sessionId);
   }
-  constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string, private readonly duplicatePolicy: () => DuplicatePolicy = () => 'auto-rename', private readonly groupLooseFiles: () => boolean = () => true, private readonly options: { stallMs?: number; bytesPerSecond?: () => number } = {}) {
+  constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null, private readonly notify: (event: StreamEvent) => void = () => undefined, private readonly downloadsDirectory?: () => string, private readonly duplicatePolicy: () => DuplicatePolicy = () => 'auto-rename', private readonly groupLooseFiles: () => boolean = () => true, private readonly options: { stallMs?: number; bytesPerSecond?: () => number; receiveOrganization?: () => ReceiveOrganization } = {}) {
     this.timer = setInterval(() => { void this.sweep().catch(() => undefined); }, 1000); this.timer.unref();
   }
-  async prepare(senderId: string, receiverId: string, sessionId: string, transferId: string, files: readonly LanStreamFile[], diskOnly = false): Promise<{ token: string; urls: string[] }> {
+  async prepare(senderId: string, receiverId: string, sessionId: string, transferId: string, files: readonly LanStreamFile[], diskOnly = false, senderName = ''): Promise<{ token: string; urls: string[] }> {
     if (this.stopped || this.config.discoveryMode !== 'lan' || !files.length || files.length > 4096 || this.sessions.size >= 64) throw new Error('Direct LAN streaming is unavailable');
     const clean = files.map((file) => {
       if (!Number.isSafeInteger(file.fileIndex) || file.fileIndex < 0 || !/^(0|[1-9][0-9]{0,12})$/u.test(file.size) || BigInt(file.size) > MAX_FILE_BYTES || !file.path || file.path.length > 4096 || /[\r\n]/u.test(file.mime) || file.mime.length > 127) throw new Error('Invalid direct stream metadata');
@@ -73,7 +73,7 @@ export class LanStreamManager {
     if (!urls.length) throw new Error('No direct LAN address');
     const directory = diskOnly ? '' : await createStagingDirectory('lantern-stream-');
     if (this.stopped) { if (directory) await rm(directory, { recursive: true, force: true }); throw new Error('Stopped'); }
-    this.sessions.set(token, { diskOnly, token, senderId, receiverId, sessionId, transferId, directory, expiresAt: Date.now() + 60_000, files: new Map(clean.map((file) => [file.fileIndex, { ...file, pathOnDisk: join(directory, `file-${file.fileIndex}`) }])), controller: new AbortController() });
+    this.sessions.set(token, { diskOnly, senderName, token, senderId, receiverId, sessionId, transferId, directory, expiresAt: Date.now() + 60_000, files: new Map(clean.map((file) => [file.fileIndex, { ...file, pathOnDisk: join(directory, `file-${file.fileIndex}`) }])), controller: new AbortController() });
     return { token, urls };
   }
   async registerDisk(token: string, sessionId: string, senderId: string, fileIndex: number, path: string): Promise<string> {
@@ -196,7 +196,7 @@ export class LanStreamManager {
     try {
       if (!file.saveDirectory && this.downloadsDirectory && offset === 0n) {
         file.saveDirectory = this.downloadsDirectory();
-        session.layout ??= new DownloadLayout(file.saveDirectory, this.duplicatePolicy(), { paths: [...session.files.values()].filter((entry) => session.accepted?.has(entry.fileIndex)).map((entry) => entry.path), enabled: this.groupLooseFiles() });
+        session.layout ??= new DownloadLayout(file.saveDirectory, this.duplicatePolicy(), { paths: [...session.files.values()].filter((entry) => session.accepted?.has(entry.fileIndex)).map((entry) => entry.path), enabled: this.groupLooseFiles(), organization: this.options.receiveOrganization?.() ?? 'off', senderName: session.senderName });
         file.savePath = await session.layout.path(file.path);
         file.pathOnDisk = await createDownloadPart(file.saveDirectory, file.path);
       }

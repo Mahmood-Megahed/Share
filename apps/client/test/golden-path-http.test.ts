@@ -108,6 +108,18 @@ it('Golden Path Lock: 48 HTTP files survive a TCP blip, retry only the two failu
     const tree = selectFiles(payloads); const reads = tree.sources.map((source) => vi.spyOn(source, 'read')); const closes = tree.sources.map((source) => vi.spyOn(source, 'close'));
     const sender = runtimes[0]!, receiver = runtimes[1]!; const reconnecting: boolean[] = [];
     sender.subscribe(() => { reconnecting.push(sender.getSnapshot().active?.reconnecting ?? false); });
+    const senderClient = clients[0]!;
+    const closeSession = senderClient.closeSession.bind(senderClient);
+    let delayedClose: (() => void) | undefined;
+    let previousClosed = false;
+    senderClient.onMessage((message) => { if (message.type === 'session.closed') previousClosed = true; });
+    vi.spyOn(senderClient, 'closeSession').mockImplementationOnce((peer, session) => { delayedClose = () => closeSession(peer, session); });
+    const createStream = senderClient.createLanStream.bind(senderClient);
+    vi.spyOn(senderClient, 'createLanStream').mockImplementation((...args) => {
+      // Replay the prior batch's second close after the retry installs its mailbox.
+      delayedClose?.(); delayedClose = undefined;
+      createStream(...args);
+    });
     await sender.send(tree, clients[0]!.currentDevices[0]!);
     await vi.waitFor(() => expect(sender.getSnapshot().active, sender.getSnapshot().active?.detail).toMatchObject({ state: 'partial-failure', retryable: true, batch: { failed: [46, 47] } }), { timeout: 5000 });
     await vi.waitFor(() => expect(receiver.getSnapshot().active?.state).toBe('partial-failure'));
@@ -116,6 +128,7 @@ it('Golden Path Lock: 48 HTTP files survive a TCP blip, retry only the two failu
     const counts = reads.map((read) => read.mock.calls.length);
     await vi.waitFor(() => { for (let index = 0; index < 46; index++) expect(closes[index]).toHaveBeenCalledOnce(); });
     expect(closes[46]).not.toHaveBeenCalled(); expect(closes[47]).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(previousClosed).toBe(true));
     BlipXhr.failures.clear(); const before = BlipXhr.uploads.length;
     await sender.retry(sender.getSnapshot().active!.id);
     await vi.waitFor(() => expect(sender.getSnapshot().active).toMatchObject({ state: 'complete', verified: true }), { timeout: 5000 });

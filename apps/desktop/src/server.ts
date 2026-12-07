@@ -1,4 +1,4 @@
-import type { DuplicatePolicy } from '../../signaling/src/disk-storage.js';
+import type { DuplicatePolicy, ReceiveOrganization } from '../../signaling/src/disk-storage.js';
 import { connect } from 'node:net';
 import { rankedLanIpv4 } from '../../signaling/src/lan-addresses.js';
 import type { DesktopDiagnostics } from '../../client/src/desktop-bridge.js';
@@ -29,7 +29,7 @@ export async function startWithRecovery<T>(start: () => Promise<T>, recover: (po
     }
   }
 }
-export async function startDesktopServer(options: { port?: number; disableMdns?: boolean; downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; groupLooseFiles?: () => boolean; startupSweepDelayMs?: number; bytesPerSecond?: () => number } = {}) {
+export async function startDesktopServer(options: { port?: number; disableMdns?: boolean; downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; receiveOrganization?: () => ReceiveOrganization; groupLooseFiles?: () => boolean; startupSweepDelayMs?: number; bytesPerSecond?: () => number } = {}) {
   const port = options.port ?? 8787;
   if (port && await reachable('127.0.0.1', port)) {
     const error: NodeJS.ErrnoException = new Error(`Port ${port} is already occupied`); error.code = 'EADDRINUSE'; throw error;

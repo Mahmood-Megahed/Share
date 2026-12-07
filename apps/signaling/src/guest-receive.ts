@@ -10,7 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import type { Config } from './config.js';
 import { privateIpv4, DROP_TTL_MS } from './drops.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
-import { createDownloadPart, DownloadLayout, publishDownload, releaseDownloadPart, safeDownloadName, type DuplicatePolicy } from './disk-storage.js';
+import { createDownloadPart, DownloadLayout, publishDownload, releaseDownloadPart, safeDownloadName, type ReceiveOrganization, type DuplicatePolicy } from './disk-storage.js';
 import { guestReceivePage } from './guest-receive-page.js';
 import { RateLimiter } from './rate-limit.js';
 
@@ -47,7 +47,7 @@ export class GuestReceives {
   private readonly timer: ReturnType<typeof setInterval>;
   private stopped = false;
   constructor(private readonly config: Config, private readonly bound: () => AddressInfo | string | null,
-    private readonly options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; groupLooseFiles?: () => boolean } = {}) {
+    private readonly options: { downloadsDirectory?: () => string; duplicatePolicy?: () => DuplicatePolicy; receiveOrganization?: () => ReceiveOrganization; groupLooseFiles?: () => boolean } = {}) {
     this.timer = setInterval(() => { void this.sweep(); this.limits.sweep(); }, 1000); this.timer.unref();
   }
   get enabled(): boolean { return !this.stopped && this.config.discoveryMode === 'lan' && local(new URL(this.config.publicWsUrl).hostname); }
@@ -162,7 +162,7 @@ export class GuestReceives {
           if (!await this.space(offer, directory, true)) { this.json(response, 507, { error: 'insufficient_storage', requiredBytes: offer.requiredBytes, availableBytes: offer.availableBytes }); return; }
           if (!this.live(session)) { this.json(response, 404, { error: 'expired_or_revoked' }); return; }
           offer.directory = directory; offer.policy = this.options.duplicatePolicy?.() ?? 'auto-rename';
-          offer.layout = new DownloadLayout(directory, offer.policy, { paths: offer.files.map((file) => file.name), enabled: this.options.groupLooseFiles?.() ?? true });
+          offer.layout = new DownloadLayout(directory, offer.policy, { paths: offer.files.map((file) => file.name), enabled: this.options.groupLooseFiles?.() ?? true, organization: this.options.receiveOrganization?.() ?? 'off', senderName: offer.senderLabel });
           offer.state = 'approved';
         }
         this.json(response, 200, this.view(offer));

@@ -1,6 +1,9 @@
 import type { TaskbarProgress } from './taskbar-progress.js';
 import type { SelfCheckInput } from './self-check.js';
-export interface DesktopSettings { downloadsFolder: string; duplicatePolicy?: 'auto-rename' | 'skip-identical'; groupLooseFiles?: boolean; transferSpeedLimit?: number; hotkeyEnabled: boolean; hotkeyRegistered: boolean; sendToAvailable?: boolean; sendToEnabled?: boolean; }
+export type ReceiveOrganization = 'off' | 'sender' | 'type';
+export interface DesktopPeer { deviceId: string; name: string; }
+export interface DesktopClipboardPayload { text?: string; png?: string; targetPeerId?: string; }
+export interface DesktopSettings { receiveOrganization?: ReceiveOrganization; downloadsFolder: string; duplicatePolicy?: 'auto-rename' | 'skip-identical'; groupLooseFiles?: boolean; transferSpeedLimit?: number; hotkeyEnabled: boolean; hotkeyRegistered: boolean; sendToAvailable?: boolean; sendToEnabled?: boolean; }
 export interface DesktopLaunchFile { id: string; name: string; size: string; mime: string; }
 export interface DesktopSourceMetadata { sessionId: string; peerId: string; receiverId: string; fileIndex: number; path: string; size: string; }
 export interface DesktopDiagnostics {
@@ -20,6 +23,8 @@ export interface DesktopBridge {
   pickDownloadsFolder(): Promise<DesktopSettings>;
   setHotkeyEnabled(enabled: boolean): Promise<DesktopSettings>;
   setSendToEnabled(enabled: boolean): Promise<DesktopSettings>;
+  setReceiveOrganization?(mode: ReceiveOrganization): Promise<DesktopSettings>;
+  reportOnlinePeers?(peers: DesktopPeer[]): Promise<void>;
   setTransferSpeedLimit?(bytesPerSecond: number): Promise<DesktopSettings>;
   setGroupLooseFiles?(enabled: boolean): Promise<DesktopSettings>;
   readClipboard?(): Promise<{ text?: string; png?: string } | undefined>;
@@ -27,7 +32,7 @@ export interface DesktopBridge {
   setDuplicatePolicy(policy: 'auto-rename' | 'skip-identical'): Promise<DesktopSettings>;
   openSavedFile(path: string): Promise<void>;
   onNetworkRefresh(callback: () => void): () => void;
-  onClipboard(callback: (value: { text?: string; png?: string }) => void): () => void;
+  onClipboard(callback: (value: DesktopClipboardPayload) => void): () => void;
   openLink(url: string): Promise<void>;
   copyText(text: string): Promise<void>;
   getFreeSpaceBytes(): Promise<{ bytes: string }>;
@@ -40,7 +45,7 @@ export interface DesktopBridge {
   setTransferActive(active: boolean): Promise<void>;
   notifyIncoming(body: string): Promise<void>;
   registerSource(file: File, metadata: DesktopSourceMetadata): Promise<{ sha256: string; sourceUrl: string }>;
-  download(input: { operationId: string; url: string; path: string; size: string; sha256: string; batchPaths?: string[] }): Promise<{ savedPath: string; skipped?: boolean; folderPath?: string }>;
+  download(input: { operationId: string; url: string; path: string; size: string; sha256: string; batchPaths?: string[]; senderName?: string }): Promise<{ savedPath: string; skipped?: boolean; folderPath?: string }>;
   setHttpPaused(operationId: string, paused: boolean): Promise<void>;
   setTransferPaused(paused: boolean): Promise<void>;
   cancel(operationId: string): Promise<void>;

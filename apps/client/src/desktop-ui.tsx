@@ -99,6 +99,11 @@ export function ClipboardNotice({ state, language }: { state: ClientSnapshot; la
 export function DesktopLifecycle({ state, language = 'en' }: { state: ClientSnapshot; language?: Language }) {
   const desktop = desktopBridge();
   useEffect(() => { void desktop?.setLanguage?.(language).catch(() => undefined); }, [desktop, language]);
+  useEffect(() => {
+    const peers = state.status === 'online' && state.connectionRoute === 'lan' && state.connectionMode !== 'cloud' ? state.devices.slice(0, 6).map((peer) => ({ deviceId: peer.id, name: peer.name.replace(/[&\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 80) })).filter((peer) => peer.name) : [];
+    void desktop?.reportOnlinePeers?.(peers).catch(() => undefined);
+  }, [desktop, state.devices, state.status, state.connectionRoute, state.connectionMode]);
+  useEffect(() => { const clear = () => { void desktop?.reportOnlinePeers?.([]).catch(() => undefined); }; window.addEventListener('pagehide', clear); return () => { window.removeEventListener('pagehide', clear); clear(); }; }, [desktop]);
   const active = !!state.active && !['complete', 'cancelled', 'failed', 'interrupted', 'partial-failure', 'declined'].includes(state.active.state);
   const progress = taskbarProgress(state.active);
   useEffect(() => { void desktop?.setTaskbarProgress?.(progress).catch(() => undefined); }, [desktop, progress.value, progress.mode]);
