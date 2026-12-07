@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import { ServerResponse, type IncomingMessage } from 'node:http';
 import { isIPv4, type AddressInfo } from 'node:net';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import { byteRange } from './http-range.js';
@@ -89,7 +89,8 @@ export class GuestDrops {
   private async remove(drop: Drop): Promise<void> {
     drop.available = false;
     const streams = [...drop.streams];
-    for (const stream of streams) stream.destroy();
+    // A finished response may still own a keep-alive socket until its finish listener runs.
+    for (const stream of streams) if (!(stream instanceof ServerResponse && stream.writableFinished)) stream.destroy();
     await Promise.allSettled(streams.map((stream) => finished(stream)));
     await rm(drop.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     this.directories.delete(drop.directory);
@@ -189,7 +190,7 @@ export class GuestDrops {
   }
   async close(): Promise<void> {
     this.stopped = true; clearInterval(this.timer);
-    for (const stream of this.active) stream.destroy();
+    for (const stream of this.active) if (!(stream instanceof ServerResponse && stream.writableFinished)) stream.destroy();
     await Promise.allSettled([...this.pending]);
     this.entries.clear();
     await Promise.all([...this.directories].map((directory) => rm(directory, { recursive: true, force: true })));

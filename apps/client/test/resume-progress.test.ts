@@ -80,9 +80,9 @@ describe('receive checkpoint lifetime', () => {
   });
 });
 describe('space guard', () => {
-  it('includes a safety buffer and reports required and available space bilingually', () => {
+  it('includes a safety buffer and exposes required and available space for localized UI', () => {
     expect(() => checkAvailableStorage(100n, 100n)).toThrow(InsufficientStorageError);
-    expect(() => checkAvailableStorage(100n, 100n)).toThrow('المطلوب 52428900');
+    expect(() => checkAvailableStorage(100n, 100n)).toThrow('required 52428900 B, available 100 B');
     expect(() => checkAvailableStorage(100n, undefined)).not.toThrow();
     expect(() => checkAvailableStorage(100n, 52428900n)).not.toThrow();
   });

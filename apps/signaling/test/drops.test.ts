@@ -45,7 +45,7 @@ async function setup(env: NodeJS.ProcessEnv = {}, maxBytes = MAX_DROP_BYTES) {
       }); res.on('error', reject);
     }); req.on('error', reject); req.end(method === 'POST' ? body : undefined);
   });
-  return { drops, send, port, close, expire: () => { now += DROP_TTL_MS; } };
+  return { drops, send, port, http, close, expire: () => { now += DROP_TTL_MS; } };
 }
 async function directories(): Promise<string[]> {
   return Promise.all(vi.mocked(mkdtemp).mock.results.filter(result => result.type === 'return').map(result => result.value as Promise<string>));
@@ -184,7 +184,7 @@ it.each([
     expect(result.headers['content-disposition']).toContain("filename*=UTF-8''" + encodeURIComponent('تقرير عربي.pdf'));
   }
 });
-it('keeps public download tokens separate from owner and other-drop revocation secrets', async () => {
+it.each(Array.from({ length: 25 }, (_, index) => index + 1))('keeps public download tokens separate from owner and other-drop revocation secrets (iteration %i)', async () => {
   const { send } = await setup(); const first = await send(), second = await send();
   expect(first.json.ownerToken).toMatch(/^[A-Za-z0-9_-]{32}$/u); expect(first.json.ownerToken).not.toBe(first.json.token);
   expect(first.json.url).not.toContain(first.json.ownerToken);
@@ -197,6 +197,26 @@ it('keeps public download tokens separate from owner and other-drop revocation s
   expect((await send(`/api/drops/${first.json.token}`, 'DELETE')).status).toBe(200);
   expect((await send(`/drop/${first.json.token}`, 'GET')).status).toBe(404);
   expect((await send(`/drop/${second.json.token}`, 'GET')).status).toBe(200);
+});
+it('revokes after a finished keep-alive download while its file stream is still closing', async () => {
+  const { send, http } = await setup(); const uploaded = await send();
+  let release: (() => void) | undefined;
+  http.prependListener('request', (req, res) => {
+    if (!req.url?.startsWith('/drop/')) return;
+    const emit = res.emit.bind(res) as (event: string | symbol, ...args: unknown[]) => boolean;
+    res.emit = (event: string | symbol, ...args: unknown[]) => {
+      if (event === 'finish') { release = () => { release = undefined; emit(event, ...args); }; return true; }
+      return emit(event, ...args);
+    };
+  });
+  try {
+    expect((await send(`/drop/${uploaded.json.token}`, 'GET')).body.toString()).toBe('abcd');
+    await expect.poll(() => typeof release).toBe('function');
+    // Delay the finish listener that detaches the socket until DELETE enters remove().
+    http.on('request', (req) => { if (req.method === 'DELETE') release?.(); });
+    expect((await send(`/api/drops/${uploaded.json.token}`, 'DELETE')).status).toBe(200);
+    expect((await send(`/drop/${uploaded.json.token}`, 'GET')).status).toBe(404);
+  } finally { release?.(); }
 });
 it('does not advertise virtual adapters even when they precede physical Wi-Fi', async () => {
   const { rankedLanIpv4 } = await import('../src/lan-addresses.js');

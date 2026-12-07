@@ -126,7 +126,7 @@ export class ClientRuntime implements ClientModel {
     lanBytesSaved: readLanSavings().lanBytesSaved,
     autoCopyTrustedText: readPreference('autoCopyTrustedText') === 'true',
     trustedDevices: readTrustedDevices(), autoAcceptTrusted: readPreference('autoAcceptTrusted') !== 'false',
-    preferLocalTcp: readPreference('preferLocalTcp') === 'true', lanRelayAvailable: false, lastTransportError: null,
+    preferLocalTcp: readPreference('preferLocalTcp') !== 'false', lanRelayAvailable: false, lastTransportError: null,
     visibility: readPreference('visibility') === 'trusted' ? 'trusted' : 'network', trustedPeers: readTrustedPeers(), history: readHistory()
   };
   private cleanupBarrier: Promise<unknown> = Promise.resolve();

@@ -46,7 +46,7 @@ function Sheet({ title, children, onClose, staging = false }: { title: string; c
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       const dialogs = document.querySelectorAll('dialog[open]');
-      if (dialogs[dialogs.length - 1] !== ref.current) return;
+      if ((stack?.dropTarget ?? dialogs[dialogs.length - 1]) !== ref.current) return;
       event.preventDefault(); event.stopImmediatePropagation(); ref.current?.close();
     };
     document.addEventListener('keydown', escape, true);
@@ -60,10 +60,16 @@ function Sheet({ title, children, onClose, staging = false }: { title: string; c
     const unregister = stack?.register(dialog, staging);
     return () => { unregister?.(); if (dialog.open) { suppressClose.current = true; dialog.close(); } };
   }, [stack, staging]);
-  return <dialog ref={ref} aria-labelledby={id} onClose={() => { if (!suppressClose.current) onClose(); }}>
+  return <dialog ref={ref} aria-labelledby={id} onClick={(event) => {
+    if (event.target !== event.currentTarget) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom) return;
+    const dialogs = document.querySelectorAll('dialog[open]');
+    if ((stack?.dropTarget ?? dialogs[dialogs.length - 1]) === ref.current) ref.current?.close();
+  }} onCancel={(event) => { event.preventDefault(); ref.current?.close(); }} onClose={() => { if (!suppressClose.current) onClose(); }}>
     <motion.div initial={{ y: 22, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ duration: 0.22 }} className='sheet-content'>
-      <div className='sheet-grip' /><div className='flex items-center gap-4'><h1 id={id} className='sheet-title'>{title}</h1><button className='icon-button ms-auto' onClick={() => ref.current?.close()} aria-label={words[document.documentElement.lang === 'ar' ? 'ar' : 'en'].close}><X size={20} /></button></div>
-      {children}
+      <header className='sheet-header'><div className='sheet-grip' /><div className='flex items-center gap-4'><h1 id={id} className='sheet-title'>{title}</h1><button className='icon-button ms-auto' onClick={() => ref.current?.close()} aria-label={words[document.documentElement.lang === 'ar' ? 'ar' : 'en'].close}><X size={24} /></button></div></header>
+      <div className='sheet-body'>{children}</div>
     </motion.div>
   </dialog>;
 }
@@ -126,12 +132,12 @@ function Transfer({ transfer, t, language, cancel, pause, resume, discard, retry
     <p className='percentages'>{language === 'ar' ? `${t.completed} ${completed}% · ${t.remaining} ${remaining}%` : `${completed}% ${t.completed} · ${remaining}% ${t.remaining}`}</p>
     <div className='transfer-metrics'><div><span>{t.speed}</span><strong dir='ltr' className='bidi-isolate'>{formatSpeed(transfer.paused ? 0 : p?.speedBytesPerSec ?? 0, language)}</strong></div><div><span>{t.eta}</span><strong dir='ltr' className='bidi-isolate'>{formatEta(done ? 0 : transfer.paused ? null : p?.etaSeconds ?? null, language)}</strong></div></div>
     {transfer.kind === 'text' && <p className='muted'>{t.textDrop}</p>}{p && transfer.kind !== 'text' && <div className='current-file'><FileIcon size={15} /><span dir='ltr' className='bidi-isolate'>{p.currentFileName}</span><small>{t.file} {Math.min(transfer.acceptedFileIndices ? transfer.acceptedFileIndices.indexOf(p.currentFileIndex) + 1 : p.currentFileIndex + 1, p.totalFiles)} {t.of} {p.totalFiles}</small></div>}
-    {transfer.detail && <p role='alert'>{transfer.detail}</p>}
+    {transfer.detail && <p role='alert'>{transfer.detail.startsWith('Not enough storage:') ? t.insufficientStorage : language === 'ar' ? t.connectionFailed : transfer.detail}</p>}
     {transfer.transportKind === 'lan-http' && (transfer.paused || transfer.state === 'transferring') && <button className='secondary-button' onClick={transfer.paused ? resume : pause}>{transfer.paused ? (language === 'ar' ? 'استكمال' : 'Resume') : (language === 'ar' ? 'إيقاف مؤقت' : 'Pause')}</button>}
     {transfer.resumable && <div><p role='status'>{transfer.reconnecting ? (language === 'ar' ? `توقف عند ${completed}% — جاري محاولة الاستكمال...` : `Interrupted at ${completed}% — Reconnecting to resume...`) : ''}</p><button className='primary-button' onClick={resume} disabled={transfer.reconnecting}>{language === 'ar' ? `استكمال من ${completed}%` : `Resume from ${completed}%`}</button><button className='secondary-button' onClick={discard}>{language === 'ar' ? 'إلغاء وحذف' : 'Discard'}</button></div>}
     {failed && transfer.direction === 'send' && transfer.retryable && !transfer.resumable && <button className='primary-button' onClick={retry}>{language === 'ar' ? 'إعادة المحاولة' : 'Retry'}</button>}
     {done && <div className='verified'><ShieldCheck size={17} />{t.verified}</div>}
-    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <>{transfer.fileCount === 1 && transfer.publishedUri && !transfer.httpDownloads && <DesktopSavedFile path={transfer.publishedUri} mimeType={transfer.mimeType} />}<p className='muted text-sm'>{transfer.httpDownloads?.some((file) => !file.savedPath) ? (language === 'ar' ? 'الملفات جاهزة للتنزيل المباشر لمدة 20 دقيقة' : 'Files ready for direct download for 20 minutes') : transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.httpDownloads && <ul className='received-files'>{transfer.httpDownloads.map((file) => <li className='received-file' key={file.fileIndex}><span className='received-file-name bidi-isolate' dir='ltr'>{file.name}</span>{file.skipped && <span role='status'>{language === 'ar' ? 'مطابق · تم التحقق والتخطي' : 'Identical · verified and skipped'}</span>}{file.savedPath ? <DesktopSavedFile path={file.savedPath} mimeType={file.mime} /> : <a className='primary-button' href={file.url} download={file.name.split('/').at(-1)}>{t.downloadFile}</a>}</li>)}</ul>}{transfer.receivedFiles && <ul className='received-files'>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.receivedFiles?.length === 1} t={t} />)}</ul>}{transfer.downloadUrl && transfer.fileCount > 1 && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}</>}
+    {done && transfer.direction === 'receive' && transfer.kind !== 'text' && <>{transfer.fileCount === 1 && transfer.publishedUri && !transfer.httpDownloads && <DesktopSavedFile path={transfer.publishedUri} mimeType={transfer.mimeType} language={language} />}<p className='muted text-sm'>{transfer.httpDownloads?.some((file) => !file.savedPath) ? (language === 'ar' ? 'الملفات جاهزة للتنزيل المباشر لمدة 20 دقيقة' : 'Files ready for direct download for 20 minutes') : transfer.downloadUrl ? t.browserSaved : t.diskSaved}</p>{transfer.httpDownloads && <ul className='received-files'>{transfer.httpDownloads.map((file) => <li className='received-file' key={file.fileIndex}><span className='received-file-name bidi-isolate' dir='ltr'>{file.name}</span>{file.skipped && <span role='status'>{language === 'ar' ? 'مطابق · تم التحقق والتخطي' : 'Identical · verified and skipped'}</span>}{file.savedPath ? <DesktopSavedFile path={file.savedPath} mimeType={file.mime} language={language} /> : <a className='primary-button' href={file.url} download={file.name.split('/').at(-1)}>{t.downloadFile}</a>}</li>)}</ul>}{transfer.receivedFiles && <ul className='received-files'>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.receivedFiles?.length === 1} t={t} />)}</ul>}{transfer.downloadUrl && transfer.fileCount > 1 && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}</>}
   </motion.section>;
 }
 function QrDisplay({ payload, label }: { payload: string; label: string }) {
@@ -271,18 +277,30 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
   const [serverUrlStatus, setServerUrlStatus] = useState('');
   return <Sheet title={t.settings} onClose={onClose}>
     <FriendlyNameSettings state={state} runtime={runtime} language={language} />
-    <AndroidBackgroundSettings />
-    <QuickSelfCheck state={state} />
+    <AndroidBackgroundSettings language={language} />
     <label className='input-label' htmlFor='connection-mode'>{t.connectionMode}</label>
-    <select id='connection-mode' className='name-input' value={state.connectionMode ?? 'auto'} disabled={transferBusy} onChange={(event) => runtime.setConnectionMode?.(event.target.value as 'auto' | 'lan' | 'cloud')}>
+    <select id='connection-mode' className='name-input' value={state.connectionMode ?? 'lan'} disabled={transferBusy} onChange={(event) => runtime.setConnectionMode?.(event.target.value as 'auto' | 'lan' | 'cloud')}>
       <option value='auto'>{t.modeAuto}</option><option value='lan'>{t.modeLan}</option><option value='cloud'>{t.modeCloud}</option>
     </select>
     <p className='muted settings-empty'>{t.connectionModeHint}</p>
-    <label className='visibility-toggle'><span><strong>{t.preferLocalTcp}</strong><small>{t.preferLocalTcpHint}</small></span><input type='checkbox' role='switch' aria-label={t.preferLocalTcp} checked={state.preferLocalTcp ?? false} onChange={(event) => runtime.setPreferLocalTcp?.(event.target.checked)} /></label>
+    <label className='visibility-toggle'><span><strong>{t.preferLocalTcp}</strong><small>{t.preferLocalTcpHint}</small></span><input type='checkbox' role='switch' aria-label={t.preferLocalTcp} checked={state.preferLocalTcp ?? true} onChange={(event) => runtime.setPreferLocalTcp?.(event.target.checked)} /></label>
     {state.connectionMode !== 'cloud' && <button className='secondary-button' disabled={transferBusy || state.discovering} onClick={() => runtime.rescanLan?.()}>{state.discovering ? t.scanningLan : t.rescanLan}</button>}
     {isNativeAndroid() && <button className='secondary-button' disabled={transferBusy || state.hostingOffline} onClick={() => runtime.hostOfflineRoom?.()}><Wifi size={17} />{t.hostOfflineRoom}</button>}
     {state.status === 'online' && state.connectionRoute && <p className='pair-notice' role='status'>{state.hostingOffline ? t.hostingOffline : state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling}</p>}
-    <h2 className='settings-subtitle'>{t.serverUrl}</h2>
+    <h2 className='settings-subtitle'>{t.visibility}</h2>
+    <label className='visibility-toggle'><span><strong>{t.visibility}</strong><small>{state.visibility === 'trusted' ? t.trustedOnly : t.everyone}</small></span><input type='checkbox' role='switch' aria-label={t.trustedOnly} checked={state.visibility === 'trusted'} onChange={(event) => runtime.setVisibility(event.target.checked ? 'trusted' : 'network')} /></label>
+    <label className='visibility-toggle'><span><strong>{t.autoCopyTrusted}</strong><small>{t.autoAcceptHint}</small></span><input type='checkbox' role='switch' aria-label={t.autoCopyTrusted} checked={state.autoCopyTrustedText ?? false} onChange={(event) => runtime.setAutoCopyTrustedText?.(event.target.checked)} /></label>
+    <h2 className='settings-subtitle'>{t.autoAcceptTrusted}</h2>
+    <label className='visibility-toggle'><span><strong>{t.autoAcceptTrusted}</strong><small>{t.autoAcceptHint}</small></span><input type='checkbox' role='switch' aria-label={t.autoAcceptTrusted} checked={state.autoAcceptTrusted ?? false} onChange={(event) => runtime.setAutoAcceptTrusted?.(event.target.checked)} /></label>
+    <label className='visibility-toggle'><span><strong>{t.soundEffects}</strong><small>{t.soundHint}</small></span><input type='checkbox' role='switch' aria-label={t.soundEffects} checked={sound} onChange={(event) => { setSound(event.target.checked); saveSoundEffects(event.target.checked); }} /></label>
+    <h2 className='settings-subtitle'>{t.trustedDevices}</h2>
+    <TrustedDeviceSettings state={state} runtime={runtime} language={language} />
+    {state.trustedPeers.length > 0 && <><h3 className='settings-subtitle'>{language === 'ar' ? 'أسرار الربط المحفوظة' : 'Saved pairings'}</h3><ul className='trusted-list'>{state.trustedPeers.map((item) => <li key={item.token}><span className='device-symbol'><DeviceIcon type={item.peer.type} size={20} /></span><span className='trusted-copy'><strong dir='auto'>{item.peer.name}</strong><small>{item.peer.os}</small></span><button className='quiet-button' onClick={() => runtime.forgetTrusted(item.token)}>{t.revoke}</button></li>)}</ul></>}
+    <h2 className='settings-subtitle'>{language === 'ar' ? 'البيانات المنقولة محليًا' : 'Offline transfers'}</h2>
+    <p className='muted settings-empty' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
+    <button className='quiet-button' onClick={() => runtime.resetLanBytesSaved?.()}>{language === 'ar' ? 'إعادة تعيين العداد' : 'Reset data-saved counter'}</button>
+    <UpdateSettings language={language} /><DesktopSettings language={language} />
+    <details className='diagnostics-card settings-advanced'><summary>{t.advanced}</summary>
     <p className='muted settings-empty'>{t.serverUrlHint}</p>
     <label className='input-label' htmlFor='server-url'>{t.serverUrl}</label>
     <input id='server-url' className='name-input bidi-isolate' type='url' dir='ltr' autoCapitalize='none' spellCheck={false} value={serverUrl} onChange={(event) => setServerUrl(event.target.value)} />
@@ -292,20 +310,10 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
       if (saved) setServerUrl(runtime.getSnapshot().serverOverride ?? '');
     }}>{t.saveServerUrl}</button>
     {serverUrlStatus && <p className='pair-notice' role='status'>{serverUrlStatus}</p>}
-    <h2 className='settings-subtitle'>{t.visibility}</h2>
-    <label className='visibility-toggle'><span><strong>{t.visibility}</strong><small>{state.visibility === 'trusted' ? t.trustedOnly : t.everyone}</small></span><input type='checkbox' role='switch' aria-label={t.trustedOnly} checked={state.visibility === 'trusted'} onChange={(event) => runtime.setVisibility(event.target.checked ? 'trusted' : 'network')} /></label>
-    <label className='visibility-toggle'><span><strong>Auto-copy text from Trusted Devices / نسخ النصوص تلقائيًا من الأجهزة الموثوقة</strong><small>{t.autoAcceptHint}</small></span><input type='checkbox' role='switch' aria-label='Auto-copy text from Trusted Devices / نسخ النصوص تلقائيًا من الأجهزة الموثوقة' checked={state.autoCopyTrustedText ?? false} onChange={(event) => runtime.setAutoCopyTrustedText?.(event.target.checked)} /></label>
-    <h2 className='settings-subtitle'>{t.autoAcceptTrusted}</h2>
-    <label className='visibility-toggle'><span><strong>{t.autoAcceptTrusted}</strong><small>{t.autoAcceptHint}</small></span><input type='checkbox' role='switch' aria-label={t.autoAcceptTrusted} checked={state.autoAcceptTrusted ?? false} onChange={(event) => runtime.setAutoAcceptTrusted?.(event.target.checked)} /></label>
-    <DiagnosticsCard state={state} runtime={runtime} language={language} copy={copyText} />
-    <label className='visibility-toggle'><span><strong>{t.soundEffects}</strong><small>{t.soundHint}</small></span><input type='checkbox' role='switch' aria-label={t.soundEffects} checked={sound} onChange={(event) => { setSound(event.target.checked); saveSoundEffects(event.target.checked); }} /></label>
-    <h2 className='settings-subtitle'>{t.trustedDevices}</h2>
-    <TrustedDeviceSettings state={state} runtime={runtime} language={language} />
-    {state.trustedPeers.length > 0 && <><h3 className='settings-subtitle'>{language === 'ar' ? 'أسرار الربط المحفوظة' : 'Saved pairings'}</h3><ul className='trusted-list'>{state.trustedPeers.map((item) => <li key={item.token}><span className='device-symbol'><DeviceIcon type={item.peer.type} size={20} /></span><span className='trusted-copy'><strong dir='auto'>{item.peer.name}</strong><small>{item.peer.os}</small></span><button className='quiet-button' onClick={() => runtime.forgetTrusted(item.token)}>{t.revoke}</button></li>)}</ul></>}
-    <h2 className='settings-subtitle'>{language === 'ar' ? 'البيانات المنقولة محليًا' : 'Offline transfers'}</h2>
-    <p className='muted settings-empty' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
-    <button className='quiet-button' onClick={() => runtime.resetLanBytesSaved?.()}>{language === 'ar' ? 'إعادة تعيين العداد' : 'Reset data-saved counter'}</button>
-    <UpdateSettings language={language} /><DesktopSettings /><DesktopDiagnostics /><small className='settings-version bidi-isolate' dir='ltr'>LanShare v{APP_VERSION}</small>
+      <DiagnosticsCard state={state} runtime={runtime} language={language} copy={copyText} />
+      <QuickSelfCheck state={state} language={language} /><DesktopDiagnostics language={language} />
+    </details>
+    <small className='settings-version bidi-isolate' dir='ltr'>LanShare v{APP_VERSION}</small>
   </Sheet>;
 }
 function HistorySection({ history, runtime, t, language, adapter, android, busy, onForward }: { history: readonly TransferHistoryEntry[]; runtime: ClientModel; t: Text; language: Language; adapter?: PlatformAdapter | undefined; android: boolean; busy: boolean; onForward: (entry: TransferHistoryEntry) => Promise<void> }) {
@@ -325,7 +333,7 @@ function HistorySection({ history, runtime, t, language, adapter, android, busy,
       <p className='history-meta'><bdi>{entry.direction === 'send' ? t.sent : t.received}</bdi> · <bdi>{entry.peerName}</bdi> · {entry.fileCount} {t.transferCount} · {entry.folderCount} {t.folderCount} · <bdi dir='ltr' className='bidi-isolate'>{formatBytes(BigInt(entry.totalBytes))}</bdi></p>
       <p className='history-meta'><bdi dir='ltr' className='bidi-isolate'>{entry.transport ?? '—'}</bdi> · <bdi dir='ltr' className='bidi-isolate'>{formatSpeed(entry.averageSpeed ?? Number.NaN, language)}</bdi></p>
       {!!entry.files?.length && <ul className='file-preview'>{entry.files.map((file, index) => <li key={`${index}:${file.path}`}><bdi dir='ltr' className='bidi-isolate'>{file.path}</bdi><small dir='ltr' className='bidi-isolate'>{formatBytes(BigInt(file.size))}</small></li>)}</ul>}
-      {entry.savedPaths?.map((path) => <div className='history-actions' key={path}>{!(path === entry.publishedUri && (adapter?.openFile || adapter?.showInFolder)) && <DesktopSavedFile path={path} mimeType={entry.mimeType} />}</div>)}
+      {entry.savedPaths?.map((path) => <div className='history-actions' key={path}>{!(path === entry.publishedUri && (adapter?.openFile || adapter?.showInFolder)) && <DesktopSavedFile path={path} mimeType={entry.mimeType} language={language} />}</div>)}
       {entry.kind === 'text' && entry.direction === 'send' && entry.text !== undefined && <div className='text-drop-card'><p dir='auto'>{entry.text}</p></div>}
       {entry.kind === 'text' && entry.direction === 'receive' && entry.status === 'complete' && entry.text !== undefined && <TextCard text={entry.text} t={t} />}
       {canForwardHistory(entry, android) && <div className='history-actions'><button className='quiet-button' disabled={busy || forwarding} onClick={() => { setForwardError(false); setForwarding(true); void onForward(entry).catch(() => setForwardError(true)).finally(() => setForwarding(false)); }}>{language === 'ar' ? 'إعادة إرسال' : entry.kind === 'text' ? 'Load in Composer' : 'Forward'}</button></div>}
@@ -572,7 +580,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     else target(device);
   }} />;
   const incoming = state.incoming;
-  return <SheetStack.Provider value={backStack.current}><DesktopLifecycle state={state} /><AutoAcceptedNotice state={state} language={language} /><ClipboardNotice state={state} language={language} /><MotionConfig reducedMotion='user'><div className='app-shell'>
+  return <SheetStack.Provider value={backStack.current}><DesktopLifecycle state={state} language={language} /><AutoAcceptedNotice state={state} language={language} /><ClipboardNotice state={state} language={language} /><MotionConfig reducedMotion='user'><div className='app-shell'>
     <header className='site-header'><a tabIndex={-1} className='wordmark' href='/' aria-label='LanShare'><span className='logo-mark'><Radio size={23} /></span>LanShare<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
     <main>
       <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
@@ -583,7 +591,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
         {isNativeAndroid() && state.status !== 'online' && <button className='secondary-button' disabled={busy || state.hostingOffline} onClick={() => runtime.hostOfflineRoom?.()}><Wifi size={17} />{t.hostOfflineRoom}</button>}
         <input ref={files} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.browse} data-testid='files-input' onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} /><input ref={folders} className='sr-only' tabIndex={-1} type='file' multiple aria-label={t.folders} onChange={(event) => { pick(event.currentTarget.files); event.currentTarget.value = ''; }} />
       </section>
-      {!!(state.queue?.length || state.queueOutcomes?.length) && <section className='transfer-panel' aria-label={language === 'ar' ? 'الطابور' : 'Queue'}><div className='section-heading'><h2>{language === 'ar' ? 'الطابور' : 'Queue'}</h2><button className='quiet-button' onClick={() => runtime.clearQueue?.()}>{language === 'ar' ? 'مسح الطابور' : 'Clear queue'}</button></div><ul>{[...(state.queueOutcomes ?? []), ...(state.queue ?? []).map((job) => ({ ...job, status: 'queued' as const, retryId: undefined }))].map((job) => <li className='device-card' key={job.id}><span><bdi>{job.peer.name}</bdi> · <bdi dir='ltr' className='bidi-isolate'>{job.name}</bdi><small role='status'>{({ queued: language === 'ar' ? 'في الانتظار' : 'Queued', active: language === 'ar' ? 'جارٍ الإرسال' : 'Sending', complete: language === 'ar' ? 'اكتمل' : 'Succeeded', cancelled: language === 'ar' ? 'ملغى' : 'Cancelled', failed: language === 'ar' ? 'فشل' : 'Failed' })[job.status]}</small></span>{['queued', 'active'].includes(job.status) && <button className='icon-button ms-auto' aria-label={`${t.cancel} ${job.peer.name}`} onClick={() => runtime.removeQueued?.(job.id)}>×</button>}{job.status === 'failed' && job.retryId && <button className='quiet-button' onClick={() => { if (job.retryId) void runtime.retry?.(job.retryId); }}>{language === 'ar' ? 'إعادة المحاولة' : 'Retry'}</button>}</li>)}</ul></section>}
+      {!!state.queue?.length && <section className='transfer-panel' aria-label={language === 'ar' ? 'الطابور' : 'Queue'}><div className='section-heading'><h2>{language === 'ar' ? 'الطابور' : 'Queue'}</h2><button className='quiet-button' onClick={() => runtime.clearQueue?.()}>{language === 'ar' ? 'مسح الطابور' : 'Clear queue'}</button></div><ul>{[...(state.queueOutcomes ?? []), ...(state.queue ?? []).map((job) => ({ ...job, status: 'queued' as const, retryId: undefined }))].map((job) => <li className='device-card' key={job.id}><span><bdi>{job.peer.name}</bdi> · <bdi dir='ltr' className='bidi-isolate'>{job.name}</bdi><small role='status'>{({ queued: language === 'ar' ? 'في الانتظار' : 'Queued', active: language === 'ar' ? 'جارٍ الإرسال' : 'Sending', complete: language === 'ar' ? 'اكتمل' : 'Succeeded', cancelled: language === 'ar' ? 'ملغى' : 'Cancelled', failed: language === 'ar' ? 'فشل' : 'Failed' })[job.status]}</small></span>{['queued', 'active'].includes(job.status) && <button className='icon-button ms-auto' aria-label={`${t.cancel} ${job.peer.name}`} onClick={() => runtime.removeQueued?.(job.id)}>×</button>}{job.status === 'failed' && job.retryId && <button className='quiet-button' onClick={() => { if (job.retryId) void runtime.retry?.(job.retryId); }}>{language === 'ar' ? 'إعادة المحاولة' : 'Retry'}</button>}</li>)}</ul></section>}
       {state.active && <Transfer transfer={state.active} t={t} language={language} cancel={() => runtime.cancel()} pause={() => runtime.pause?.()} resume={() => { void runtime.resume?.(); }} discard={() => { void runtime.discard?.(); }} retry={() => { if (state.active) void runtime.retry?.(state.active.id); }} />}
       <section className='devices-section'><div className='section-heading'><h2>{t.devices}<span className='count-badge'>{state.devices.length}</span></h2><span className='scanning-indicator'><Wifi size={14} />{t[state.status]}</span></div>
         <AnimatePresence mode='popLayout'>{state.devices.length ? <motion.div className='device-grid' initial={{ opacity: 0 }} animate={{ opacity: 1 }}>{state.devices.map((device) => <motion.div key={device.id} layout initial={{ y: 8, opacity: 0 }} animate={{ y: 0, opacity: 1 }}><DeviceCard device={device} t={t} /></motion.div>)}</motion.div> : <motion.div className='empty-devices' initial={{ opacity: 0 }} animate={{ opacity: 1 }}><span className='empty-icon'><Radio size={24} strokeWidth={1.4} /></span><strong>{t.empty}</strong><p>{t.emptyHint}</p></motion.div>}</AnimatePresence>

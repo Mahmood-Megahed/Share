@@ -46,9 +46,9 @@ it('loads the default desktop folder, chooses a custom folder and opens the save
   const desktop = bridge(); window.lanternDesktop = desktop;
   render(<><DesktopSettings /><DesktopSavedFile path={'D:\\Received\\hello.txt'} /></>);
   expect(await screen.findByText('C:\\Downloads\\LanShare')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Change save folder / تغيير مجلد الحفظ' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Change save folder' }));
   expect(await screen.findByText('D:\\Received')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Open Folder / فتح المجلد' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Open Folder' }));
   expect(desktop.showInFolder).toHaveBeenCalledExactlyOnceWith('D:\\Received\\hello.txt');
 });
 it('keeps desktop-only folder controls absent in a browser', () => {
@@ -84,10 +84,10 @@ it('shows desktop LAN reachability, copies the explicit firewall fix, and report
   expect(await screen.findByText('http://192.168.1.8:8787')).toBeTruthy();
   expect(screen.getByText(/Reachable locally/)).toBeTruthy();
   expect(screen.getByText(/not verified/)).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Copy Firewall Fix Command / نسخ أمر فتح الجدار الناري' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Copy Firewall Fix Command' }));
   expect(await screen.findByText(/Command copied/)).toBeTruthy();
   expect(desktop.copyFirewallFixCommand).toHaveBeenCalledOnce();
-  fireEvent.click(screen.getByRole('button', { name: 'Clean Temp Files / تنظيف الملفات المؤقتة' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Clean Temp Files' }));
   expect(await screen.findByText(/2048 bytes/)).toBeTruthy();
 });
 
@@ -96,7 +96,7 @@ it('persists the summon toggle and reports a shortcut conflict without hiding th
   vi.mocked(desktop.getSettings).mockResolvedValue({ downloadsFolder: 'C:', hotkeyEnabled: true, hotkeyRegistered: false });
   render(<DesktopSettings />);
   expect(await screen.findByText(/Shortcut unavailable/)).toBeTruthy();
-  fireEvent.click(screen.getByRole('switch', { name: 'Global summon hotkey / اختصار إظهار التطبيق' }));
+  fireEvent.click(screen.getByRole('switch', { name: 'Global summon hotkey' }));
   await waitFor(() => expect(desktop.setHotkeyEnabled).toHaveBeenCalledExactlyOnceWith(false));
 });
 it('blocks native HTTP acceptance before responding when the 50 MiB reserve is unavailable', async () => {
@@ -149,7 +149,7 @@ it('shows the Windows SendTo toggle and forwards a one-click opt-in', async () =
   const desktop = bridge(); window.lanternDesktop = desktop;
   vi.mocked(desktop.getSettings).mockResolvedValue({ downloadsFolder: 'Downloads', hotkeyEnabled: true, hotkeyRegistered: true, sendToAvailable: true, sendToEnabled: false });
   render(<DesktopSettings />);
-  const toggle = await screen.findByRole('switch', { name: /Add to Windows Send to Menu/ });
+  const toggle = await screen.findByRole('switch', { name: /Add to Windows.*Send to.*Menu/ });
   expect((toggle as HTMLInputElement).checked).toBe(false); fireEvent.click(toggle);
   await waitFor(() => expect(desktop.setSendToEnabled).toHaveBeenCalledExactlyOnceWith(true));
   await waitFor(() => expect((toggle as HTMLInputElement).checked).toBe(true));
@@ -159,8 +159,8 @@ it('shows the Windows SendTo toggle and forwards a one-click opt-in', async () =
 it('opens a saved file with one click and persists the explicit duplicate policy', async () => {
   const desktop = bridge(); window.lanternDesktop = desktop;
   render(<><DesktopSettings /><DesktopSavedFile path={'D:/Received/photo.png'} /></>);
-  fireEvent.click(screen.getByRole('button', { name: 'Open / فتح' })); expect(desktop.openSavedFile).toHaveBeenCalledExactlyOnceWith('D:/Received/photo.png');
-  const policy = await screen.findByRole('combobox', { name: 'Duplicate files / الملفات المكررة' });
+  fireEvent.click(screen.getByRole('button', { name: 'Open' })); expect(desktop.openSavedFile).toHaveBeenCalledExactlyOnceWith('D:/Received/photo.png');
+  const policy = await screen.findByRole('combobox', { name: 'Duplicate files' });
   await waitFor(() => expect((policy as HTMLSelectElement).disabled).toBe(false));
   expect((policy as HTMLSelectElement).value).toBe('auto-rename'); fireEvent.change(policy, { target: { value: 'skip-identical' } });
   await waitFor(() => expect(desktop.setDuplicatePolicy).toHaveBeenCalledExactlyOnceWith('skip-identical'));

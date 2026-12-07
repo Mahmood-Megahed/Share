@@ -8,7 +8,7 @@ export function updateTransferTitle(active: { state: string; progress: ProgressS
 
 export class InsufficientStorageError extends Error {
   constructor(readonly required: bigint, readonly available: bigint) {
-    super(`Not enough storage: required ${required} B, available ${available} B / مساحة غير كافية: المطلوب ${required} بايت، المتاح ${available} بايت`);
+    super(`Not enough storage: required ${required} B, available ${available} B`);
   }
 }
 

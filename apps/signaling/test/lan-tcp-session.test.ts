@@ -333,8 +333,14 @@ describe('localhost to LAN TCP session integration', () => {
     const first: { sending: Peer; incoming: Peer } = await fixture.connect();
     const bytes = Uint8Array.from({ length: 2 * 1024 * KiB + 713 }, (_, index) => (index * 7) % 251);
     const transferId = randomUUID();
+    const interrupted = new Promise<void>((resolve) => {
+      const off = first.incoming.engine.subscribe(() => {
+        if (first.incoming.engine.state === 'interrupted') { off(); resolve(); }
+      });
+    });
     await expect(first.sending.engine.sendTree(sourceTree(bytes), { transferId })).rejects.toThrow();
-    await vi.waitFor(() => expect(first?.incoming.engine.state).toBe('interrupted'));
+    await interrupted;
+    expect(first.incoming.engine.state).toBe('interrupted');
     const saved = await receiverJournal.load(transferId);
     const offset = saved?.files[0]?.offset ?? 0n;
     expect(offset).toBeGreaterThan(0n); expect(offset).toBeLessThan(BigInt(bytes.length));

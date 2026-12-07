@@ -112,16 +112,16 @@ describe('selective incoming acceptance', () => {
 });
 
 describe('client transport preference and session ownership', () => {
-  it('defaults TCP preference off and persists explicit true and false across runtimes', () => {
+  it('defaults TCP preference on and persists explicit true and false across runtimes', () => {
     const value = runtime();
-    expect(value.getSnapshot().preferLocalTcp).toBe(false);
+    expect(value.getSnapshot().preferLocalTcp).toBe(true);
     value.setPreferLocalTcp(true);
     expect(localStorage.getItem('lantern.preferLocalTcp')).toBe('true');
     expect(runtime().getSnapshot().preferLocalTcp).toBe(true);
     value.setPreferLocalTcp(false);
     expect(runtime().getSnapshot().preferLocalTcp).toBe(false);
     localStorage.setItem('lantern.preferLocalTcp', 'invalid');
-    expect(runtime().getSnapshot().preferLocalTcp).toBe(false);
+    expect(runtime().getSnapshot().preferLocalTcp).toBe(true);
   });
 
   it('answers relay.open with TCP, without inventing a WebRTC offer or duplicating negotiation', async () => {
@@ -154,7 +154,7 @@ describe('client transport preference and session ownership', () => {
   });
 
   it('keeps the sanitized RTC reason and remembers successful TCP fallback for this signaling session only', async () => {
-    const { value } = online();
+    const { value } = online(); value.setPreferLocalTcp(false);
     connectPeer.mockImplementation(async (options) => { options.onTransportError?.('ICE failed at [endpoint] [redacted]'); return connected('lan-tcp'); });
     deliver(value, offer());
     await vi.waitFor(() => expect(value.getSnapshot().active?.transportKind).toBe('lan-tcp'));
@@ -191,7 +191,7 @@ describe('client transport preference and session ownership', () => {
     vi.stubGlobal('RTCPeerConnection', rtc);
     const actual = await vi.importActual<typeof TransferCore>('@lantern/transfer-core');
     connectPeer.mockImplementation(actual.connectTransferPeer);
-    const { value, signaling } = online();
+    const { value, signaling } = online(); value.setPreferLocalTcp(false);
     const channel = () => Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0, bufferedAmountLowThreshold: 0, send: () => {}, close: () => {} });
     const close = vi.fn();
     const openRelay = vi.fn(async () => ({ control: channel(), data: channel(), close, getMaxMessageSize: () => 65536 }));

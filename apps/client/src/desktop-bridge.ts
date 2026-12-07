@@ -10,6 +10,7 @@ export interface DesktopDiagnostics {
   addresses: Array<{ address: string; url: string; reachable: boolean }>;
 }
 export interface DesktopBridge {
+  setLanguage?(language: 'en' | 'ar'): Promise<void>;
   runQuickSelfCheck(): Promise<SelfCheckInput>;
   setTaskbarProgress(progress: TaskbarProgress): Promise<void>;
   getDiagnostics(): Promise<DesktopDiagnostics>;

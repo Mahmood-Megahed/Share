@@ -25,9 +25,9 @@ export class LaunchFileQueue {
 
 interface Shortcuts { register(accelerator: string, callback: () => void): boolean; unregister(accelerator: string): void; }
 export class SummonHotkey {
-  private enabled = true;
+  private enabled = false;
   private registered = false;
-  private readonly accelerator = 'CommandOrControl+Shift+L';
+  private readonly accelerator = 'CommandOrControl+Alt+L';
   constructor(private readonly shortcuts: Shortcuts, private readonly focus: () => void) {}
   get status(): { hotkeyEnabled: boolean; hotkeyRegistered: boolean } { return { hotkeyEnabled: this.enabled, hotkeyRegistered: this.registered }; }
   setEnabled(enabled: boolean): typeof this.status {

@@ -23,14 +23,16 @@ describe('desktop launch files', () => {
   });
 });
 describe('summon hotkey', () => {
-  it('defaults on, tolerates a conflicting shortcut, toggles, and unregisters on disposal', () => {
+  it('defaults off, tolerates a conflicting shortcut, toggles, and unregisters on disposal', () => {
     const shortcuts = { register: vi.fn().mockReturnValueOnce(false).mockReturnValue(true), unregister: vi.fn() };
     const focus = vi.fn(); const hotkey = new SummonHotkey(shortcuts, focus);
+    expect(hotkey.status).toEqual({ hotkeyEnabled: false, hotkeyRegistered: false });
+    expect(shortcuts.register).not.toHaveBeenCalled();
     expect(hotkey.setEnabled(true)).toEqual({ hotkeyEnabled: true, hotkeyRegistered: false });
     expect(hotkey.setEnabled(false)).toEqual({ hotkeyEnabled: false, hotkeyRegistered: false });
     expect(hotkey.setEnabled(true)).toEqual({ hotkeyEnabled: true, hotkeyRegistered: true });
     shortcuts.register.mock.calls[1]?.[1](); expect(focus).toHaveBeenCalledOnce();
-    hotkey.dispose(); expect(shortcuts.unregister).toHaveBeenCalledWith('CommandOrControl+Shift+L');
+    hotkey.dispose(); expect(shortcuts.unregister).toHaveBeenCalledWith('CommandOrControl+Alt+L');
   });
 });
 describe('storage pre-flight margin', () => {

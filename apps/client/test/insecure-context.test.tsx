@@ -34,6 +34,7 @@ describe('HTTP LAN guest capabilities', () => {
   });
 
   it('renders the HTTPS/APK explanation for cloud without randomUUID, subtle, or WebRTC', async () => {
+    localStorage.setItem('lantern.connectionMode', 'cloud');
     localStorage.setItem('lantern.serverUrl', 'wss://signal.example/ws');
     vi.stubGlobal('isSecureContext', false);
     vi.stubGlobal('crypto', { getRandomValues });

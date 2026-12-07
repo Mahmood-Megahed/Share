@@ -29,16 +29,16 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 describe('transport settings and indicator', () => {
-  it.each([['en', 'Settings & privacy', 'Prefer Local TCP on LAN (Skip WebRTC wait)'], ['ar', 'الإعدادات والخصوصية', 'تفضيل النقل المحلي المباشر (أكثر استقرارًا)']] as const)('shows an off-by-default transport switch in %s and forwards changes', async (language, settings, label) => {
+  it.each([['en', 'Settings & privacy', 'Prefer Local TCP on LAN (Skip WebRTC wait)'], ['ar', 'الإعدادات والخصوصية', 'تفضيل النقل المحلي المباشر (أكثر استقرارًا)']] as const)('shows an on-by-default transport switch in %s and forwards changes', async (language, settings, label) => {
     localStorage.setItem('lantern.language', language);
     const runtime = model(); runtime.setPreferLocalTcp = vi.fn();
     render(<App runtime={runtime} />);
     fireEvent.click(screen.getAllByRole('button', { name: settings })[0]!);
     const toggle = screen.getByRole('switch', { name: label }) as HTMLInputElement;
-    expect(toggle.checked).toBe(false);
+    expect(toggle.checked).toBe(true);
     fireEvent.click(toggle);
-    expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
-    expect(screen.getByText('LanShare v1.8.1')).toBeTruthy();
+    expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(false);
+    expect(screen.getByText('LanShare v1.8.2')).toBeTruthy();
   });
 
   it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {

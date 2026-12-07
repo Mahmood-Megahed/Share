@@ -8,7 +8,7 @@ export type ConnectionRoute = 'lan' | 'cloud';
 export function nativeAndroid(): boolean { return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android'; }
 export function readConnectionMode(): ConnectionMode {
   const value = readPreference('connectionMode');
-  return value === 'lan' || value === 'cloud' ? value : 'auto';
+  return value === 'auto' || value === 'cloud' ? value : 'lan';
 }
 export function validateServerUrl(value: string): string {
   const endpoint = value.trim();

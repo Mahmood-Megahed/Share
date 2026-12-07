@@ -15,6 +15,7 @@ function deliverLaunchFiles(): void {
   if (callback && pendingLaunchFiles.length) callback(pendingLaunchFiles.splice(0));
 }
 const bridge: DesktopBridge = {
+  setLanguage: (language) => ipcRenderer.invoke('desktop:language', language),
   runQuickSelfCheck: () => ipcRenderer.invoke('desktop:self-check'),
   setTaskbarProgress: (progress) => ipcRenderer.invoke('desktop:taskbar-progress', progress),
   getDiagnostics: () => ipcRenderer.invoke('desktop:diagnostics'),

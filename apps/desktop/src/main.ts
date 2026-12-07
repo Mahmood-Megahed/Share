@@ -1,3 +1,4 @@
+import { words, type Language } from '../../client/src/preferences.js';
 import { TransferQuitGuard, validateTaskbarProgress } from './transfer-ui.js';
 import { runDesktopSelfCheck } from './self-check.js';
 import { readClipboard } from './clipboard.js';
@@ -21,8 +22,8 @@ let progressTimer: ReturnType<typeof setTimeout> | undefined;
 async function requestTrayQuit(): Promise<void> {
   await quitGuard.request(transferActive || operations.size > 0 || sources.size > 0, async () => {
     const result = await dialog.showMessageBox({ type: 'warning', title: 'LanShare',
-      message: 'Transfer in progress — Quit anyway? / يوجد نقل قيد التنفيذ — هل تريد الإغلاق؟',
-      buttons: ['Keep transferring / متابعة النقل', 'Quit / إغلاق'], defaultId: 0, cancelId: 0, noLink: true });
+      message: words[language].quitConfirmation,
+      buttons: [words[language].keepTransferring, words[language].quitApp], defaultId: 0, cancelId: 0, noLink: true });
     return result.response === 1;
   }, () => app.quit());
 }
@@ -45,7 +46,8 @@ const sources = new Set<string>();
 const launchFiles = new LaunchFileQueue();
 const diskSources = new Map<string, string>();
 let rendererReady = false;
-let hotkeyEnabled = true;
+let hotkeyEnabled = false;
+let language: Language = 'en';
 let sendTo: WindowsSendTo | undefined;
 const stableExe = () => stableExecutablePath(process.env, () => app.getPath('exe'));
 const downloadLayouts = new Map<string, DownloadLayout>();
@@ -57,7 +59,7 @@ async function enqueueLaunchFiles(argv: string[], cwd: string): Promise<void> {
 }
 async function saveSettings(): Promise<void> {
   await mkdir(app.getPath('userData'), { recursive: true });
-  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled, duplicatePolicy }), { mode: 0o600 });
+  await writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ downloads, hotkeyEnabled, duplicatePolicy, language }), { mode: 0o600 });
 }
 async function currentSettings() { return { downloadsFolder: downloads, duplicatePolicy, ...summon.status, sendToAvailable: process.platform === 'win32', sendToEnabled: await sendTo?.enabled() ?? false }; }
 function focus(): void { if (!window) return; if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
@@ -72,10 +74,15 @@ function string(value: unknown, limit = 4096): string { if (typeof value !== 'st
 function record(input: unknown): Record<string, unknown> { if (!input || typeof input !== 'object') throw new Error('Invalid desktop arguments'); return input as Record<string, unknown>; }
 async function settings(): Promise<void> {
   downloads = join(app.getPath('downloads'), 'LanShare');
-  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; hotkeyEnabled = record(value)['hotkeyEnabled'] !== false; duplicatePolicy = record(value)['duplicatePolicy'] === 'skip-identical' ? 'skip-identical' : 'auto-rename'; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
+  try { const value: unknown = JSON.parse(await readFile(join(app.getPath('userData'), 'settings.json'), 'utf8')); const stored = record(value)['downloads']; language = record(value)['language'] === 'ar' ? 'ar' : 'en'; hotkeyEnabled = record(value)['hotkeyEnabled'] === true; duplicatePolicy = record(value)['duplicatePolicy'] === 'skip-identical' ? 'skip-identical' : 'auto-rename'; if (typeof stored === 'string' && stored.length < 4096) downloads = resolve(stored); } catch { /* First launch uses the default downloads folder. */ }
   await mkdir(downloads, { recursive: true }); downloads = await realpath(downloads);
 }
 function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostics, firewallCommand: string): void {
+  handle('desktop:language', async (value) => {
+    if (value !== 'en' && value !== 'ar') throw new Error('Invalid language');
+    if (language === value) return;
+    language = value; menu(); await saveSettings();
+  });
   handle('desktop:self-check', () => runDesktopSelfCheck(downloads));
   handle('desktop:taskbar-progress', (input) => {
     const progress = validateTaskbarProgress(input);
@@ -209,14 +216,14 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
 }
 function menu(): void {
   tray?.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Open LanShare', click: focus },
-    { label: 'Send Clipboard / إرسال الحافظة', click: () => {
+    { label: words[language].openApp, click: focus },
+    { label: words[language].sendClipboard, click: () => {
       focus();
-      void readClipboard(clipboard).then((payload) => { pendingClipboard = payload; window?.webContents.send('desktop:clipboard-available'); }).catch(() => { dialog.showErrorBox('Send Clipboard / إرسال الحافظة', 'Clipboard unavailable or too large / الحافظة غير متاحة أو كبيرة جداً'); });
+      void readClipboard(clipboard).then((payload) => { pendingClipboard = payload; window?.webContents.send('desktop:clipboard-available'); }).catch(() => { dialog.showErrorBox(words[language].sendClipboard, words[language].clipboardUnavailable); });
     } },
-    { label: 'Open Downloads Folder', click: () => { void shell.openPath(downloads); } },
-    { label: 'Start with Windows', type: 'checkbox', checked: app.getLoginItemSettings({ path: stableExe() }).openAtLogin, click: (item) => { app.setLoginItemSettings({ openAtLogin: item.checked, path: stableExe() }); menu(); } },
-    { type: 'separator' }, { label: 'Quit', click: () => { void requestTrayQuit().catch(() => undefined); } },
+    { label: words[language].openDownloads, click: () => { void shell.openPath(downloads); } },
+    { label: words[language].startWithWindows, type: 'checkbox', checked: app.getLoginItemSettings({ path: stableExe() }).openAtLogin, click: (item) => { app.setLoginItemSettings({ openAtLogin: item.checked, path: stableExe() }); menu(); } },
+    { type: 'separator' }, { label: words[language].quitApp, click: () => { void requestTrayQuit().catch(() => undefined); } },
   ]));
 }
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -240,8 +247,8 @@ else {
     const modulePath = './server.mjs';
     const bundled = await import(modulePath) as typeof DesktopServer;
     server = await bundled.startWithRecovery(() => bundled.startDesktopServer({ downloadsDirectory: () => downloads, duplicatePolicy: () => duplicatePolicy }), async (port) => {
-      const result = await dialog.showMessageBox({ type: 'warning', title: 'LanShare — Port conflict / تعارض المنفذ', message: `Port ${port} is already in use / المنفذ ${port} مستخدم بالفعل`, detail: `Close the older LanShare or Node process using port ${port}, then choose Retry. Use Task Manager to identify your old process; do not stop unfamiliar services.
-أغلق نسخة LanShare أو عملية Node القديمة التي تستخدم المنفذ ${port} ثم اضغط إعادة المحاولة.`, buttons: ['Retry / إعادة المحاولة', 'Exit / خروج'], defaultId: 0, cancelId: 1, noLink: true });
+      const t = words[language];
+      const result = await dialog.showMessageBox({ type: 'warning', title: 'LanShare — ' + t.portConflict, message: t.portInUse.replace('{port}', String(port)), detail: t.portConflictHint.replace('{port}', String(port)), buttons: [t.retry, t.exitApp], defaultId: 0, cancelId: 1, noLink: true });
       return result.response === 0 ? 'retry' : 'exit';
     });
     if (!server) { app.quit(); return; }
@@ -256,5 +263,5 @@ else {
     const icon = nativeImage.createFromPath(join(here, '../assets/tray.png'));
     tray = new Tray(icon); tray.setToolTip('LanShare'); tray.on('double-click', focus); menu();
     await window.loadURL(origin);
-  }).catch((error: unknown) => { dialog.showErrorBox('LanShare could not start', `Port 8787 must be available. ${error instanceof Error ? error.message : String(error)}`); app.quit(); });
+  }).catch(() => { dialog.showErrorBox(words[language].startupFailed, words[language].startupHint); app.quit(); });
 }

@@ -7,7 +7,7 @@ import { localHost } from './runtime';
 import { nativeAndroid } from './server-url';
 import { sanitizeDeviceName } from './device-name';
 import type { ClientModel, ClientSnapshot } from './runtime';
-import { privateIpv4, sanitizeSelfCheck, selfCheckLabels, selfCheckPayload, type SelfCheckInput, type SelfCheckReport } from './self-check';
+import { privateIpv4, sanitizeSelfCheck, selfCheckPayload, type SelfCheckInput, type SelfCheckReport } from './self-check';
 import { copyText } from './text-ux';
 import { words, type Language } from './preferences';
 
@@ -21,7 +21,8 @@ export function FriendlyNameSettings({ state, runtime, language }: { state: Clie
   </form>;
 }
 
-export function AndroidBackgroundSettings() {
+export function AndroidBackgroundSettings({ language = 'en' }: { language?: Language }) {
+  const t = words[language];
   const [ignoring, setIgnoring] = useState<boolean>();
   const [error, setError] = useState(false);
   const [opening, setOpening] = useState(false);
@@ -35,11 +36,11 @@ export function AndroidBackgroundSettings() {
     return () => { disposed = true; void listener.then((handle) => handle.remove()).catch(() => undefined); };
   }, []);
   if (!nativeAndroid()) return null;
-  return <section className='diagnostics-card'><h2 className='settings-subtitle'>Background transfers / النقل في الخلفية</h2>
-    <p role='status'>Battery optimization / تحسين البطارية: <span className={`status-badge ${ignoring ? 'status-complete' : 'status-interrupted'}`}>{ignoring === undefined ? 'Unknown / غير معروف' : ignoring ? 'Exempt / مستثنى' : 'Restricted / مقيّد'}</span></p>
-    <p className='muted settings-empty'>Allow background activity in your device’s battery settings for long screen-off transfers. OEM settings may also require allowing auto-start. / اسمح بالنشاط في الخلفية للنقل الطويل أثناء إطفاء الشاشة. قد تحتاج أيضاً للسماح بالتشغيل التلقائي في إعدادات الجهاز.</p>
-    <button className='secondary-button' disabled={opening || ignoring === true} onClick={() => { setOpening(true); setError(false); void LanternStorage.requestBatteryOptimizationExemption().catch(() => setError(true)).finally(() => setOpening(false)); }}>Optimize for Background Transfers / تحسين النقل في الخلفية</button>
-    {error && <p role='alert'>Battery settings unavailable / إعدادات البطارية غير متاحة</p>}
+  return <section className='diagnostics-card'><h2 className='settings-subtitle'>{t.backgroundTransfers}</h2>
+    <p role='status'>{t.batteryOptimization}: <span className={`status-badge ${ignoring ? 'status-complete' : 'status-interrupted'}`}>{ignoring === undefined ? t.unknownStatus : ignoring ? t.exempt : t.restricted}</span></p>
+    <p className='muted settings-empty'>{t.backgroundHint}</p>
+    <button className='secondary-button' disabled={opening || ignoring === true} onClick={() => { setOpening(true); setError(false); void LanternStorage.requestBatteryOptimizationExemption().catch(() => setError(true)).finally(() => setOpening(false)); }}>{t.optimizeBackground}</button>
+    {error && <p role='alert'>{t.batteryUnavailable}</p>}
   </section>;
 }
 
@@ -67,13 +68,24 @@ export async function runQuickSelfCheck(state: Pick<ClientSnapshot, 'serverUrl'>
   }
   return sanitizeSelfCheck(input);
 }
-export function QuickSelfCheck({ state }: { state: ClientSnapshot }) {
+export function QuickSelfCheck({ state, language = 'en' }: { state: ClientSnapshot; language?: Language }) {
+  const t = words[language];
   const [report, setReport] = useState<SelfCheckReport>();
   const [running, setRunning] = useState(false);
-  const [status, setStatus] = useState('');
-  return <section className='diagnostics-card'><h2 className='settings-subtitle'>Quick System Self-Check / فحص سريع للاتصال</h2>
-    <button className='secondary-button' disabled={running} onClick={() => { setRunning(true); setStatus(''); void runQuickSelfCheck(state).then(setReport).catch(() => { setReport(sanitizeSelfCheck({})); setStatus('Check unavailable / الفحص غير متاح'); }).finally(() => setRunning(false)); }}>{running ? 'Checking… / جارٍ الفحص…' : 'Run Quick Self-Check / فحص سريع للاتصال'}</button>
-    {report && <><ul>{report.checks.map((check) => <li key={check.key}><span>{selfCheckLabels[check.key]}</span> <span className={`status-badge ${check.status === 'pass' ? 'status-complete' : 'status-interrupted'}`}>{check.status === 'pass' ? 'Pass / ناجح' : 'Warn / تنبيه'}</span><p dir='ltr' className='bidi-isolate'>{check.detail}</p></li>)}</ul><p className='muted settings-empty'>Local checks do not verify remote firewall or router access. / الفحص المحلي لا يؤكد وصول الأجهزة الأخرى عبر الجدار الناري أو الموجّه.</p><button className='quiet-button' onClick={() => { void copyText(selfCheckPayload(report)).then(() => setStatus('Copied / تم النسخ')).catch(() => setStatus('Copy failed / تعذّر النسخ')); }}>Copy Sanitized Report / نسخ تقرير الفحص</button></>}
-    <p role='status' aria-live='polite'>{status}</p>
+  const [status, setStatus] = useState<keyof typeof words.en>();
+  const labels = { health: t.selfCheckHealth, lanIpv4: t.selfCheckIpv4, port: t.selfCheckPort, downloads: t.selfCheckDownloads, space: t.selfCheckSpace };
+  const detail = (check: SelfCheckReport['checks'][number]) => {
+    switch (check.key) {
+      case 'health': return check.status === 'pass' ? t.responding : t.notChecked;
+      case 'lanIpv4': return check.status === 'pass' ? check.detail : t.noLanIpv4;
+      case 'port': return check.status === 'pass' ? t.portReady : t.portUnavailable;
+      case 'downloads': return check.status === 'pass' ? t.downloadsWritable : t.downloadsUnavailable;
+      case 'space': { const bytes = /^(\d+) bytes available$/u.exec(check.detail)?.[1]; return bytes ? `${bytes} ${t.bytesAvailable}` : t.unknownStatus; }
+    }
+  };
+  return <section className='diagnostics-card'><h2 className='settings-subtitle'>{t.quickSelfCheck}</h2>
+    <button className='secondary-button' disabled={running} onClick={() => { setRunning(true); setStatus(undefined); void runQuickSelfCheck(state).then(setReport).catch(() => { setReport(sanitizeSelfCheck({})); setStatus('checkUnavailable'); }).finally(() => setRunning(false)); }}>{running ? t.checking : t.runSelfCheck}</button>
+    {report && <><ul>{report.checks.map((check) => <li key={check.key}><span>{labels[check.key]}</span> <span className={`status-badge ${check.status === 'pass' ? 'status-complete' : 'status-interrupted'}`}>{check.status === 'pass' ? t.pass : t.warn}</span><p dir='auto' className='bidi-isolate'>{detail(check)}</p></li>)}</ul><p className='muted settings-empty'>{t.selfCheckHint}</p><button className='quiet-button' onClick={() => { void copyText(selfCheckPayload(report)).then(() => setStatus('copied')).catch(() => setStatus('copyFailed')); }}>{t.copyDiagnostics}</button></>}
+    <p role='status' aria-live='polite'>{status && t[status]}</p>
   </section>;
 }

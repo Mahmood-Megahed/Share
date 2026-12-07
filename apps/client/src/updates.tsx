@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { Language } from './preferences';
+import { words, type Language } from './preferences';
 import clientPackage from '../package.json';
 
 export const APP_VERSION = clientPackage.version;
@@ -53,6 +53,6 @@ export async function checkForUpdates(current: string, fetcher: typeof fetch = g
 export function UpdateSettings({ language }: { language: Language }) {
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<UpdateResult>();
-  const ar = language === 'ar';
-  return <section><h2 className='settings-subtitle'>{ar ? 'التحديثات' : 'Updates'}</h2><p className='muted settings-empty'>{ar ? 'فحص يدوي فقط عبر GitHub. لا يوجد فحص أو تنزيل تلقائي.' : 'Manual GitHub check only. No background checks or automatic downloads.'}</p><button className='secondary-button' disabled={checking} onClick={() => { setChecking(true); void checkForUpdates(APP_VERSION).then(setResult).finally(() => setChecking(false)); }}>{ar ? 'التحقق من التحديثات' : 'Check for Updates'}</button><p role='status'>{checking ? (ar ? 'جارٍ التحقق…' : 'Checking…') : result?.status === 'error' ? (ar ? 'تعذر التحقق. تحقق من اتصالك وحاول مجددًا.' : 'Could not check for updates. Check your connection and try again.') : result?.status === 'newer' ? <>{ar ? 'إصدار جديد متاح' : 'New version available'}: <bdi dir='ltr' className='bidi-isolate'>{result.version}</bdi></> : result ? (ar ? 'التطبيق محدّث.' : 'LanShare is up to date.') : ''}</p>{result?.status === 'newer' && <a className='quiet-button' href='https://github.com/Mahmood-Megahed/Share/releases/latest' target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer'>{ar ? 'عرض الإصدار' : 'View release'}</a>}</section>;
+  const t = words[language];
+  return <section><h2 className='settings-subtitle'>{t.updates}</h2><p className='muted settings-empty'>{t.updatesHint}</p><button className='secondary-button' disabled={checking} onClick={() => { setChecking(true); void checkForUpdates(APP_VERSION).then(setResult).finally(() => setChecking(false)); }}>{t.checkUpdates}</button><p role='status'>{checking ? t.checking : result?.status === 'error' ? t.updateFailed : result?.status === 'newer' ? <>{t.newVersion}: <bdi dir='ltr' className='bidi-isolate'>{result.version}</bdi></> : result ? t.upToDate : ''}</p>{result?.status === 'newer' && <a className='quiet-button' href='https://github.com/Mahmood-Megahed/Share/releases/latest' target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer'>{t.viewRelease}</a>}</section>;
 }

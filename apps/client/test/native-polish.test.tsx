@@ -57,9 +57,9 @@ describe('sanitized quick self-check', () => {
     const copyText = vi.fn(async () => {}); const runQuickSelfCheck = vi.fn(async () => ({ health: true, portReady: true, lanIpv4: ['10.0.0.2'], downloadsWritable: false, freeBytes: '1', path: 'personal-secret.pdf' }));
     window.lanternDesktop = { runQuickSelfCheck, copyText } as unknown as NonNullable<Window['lanternDesktop']>;
     render(<QuickSelfCheck state={{ serverUrl: '' } as ClientSnapshot} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Run Quick Self-Check / فحص سريع للاتصال' }));
-    const button = await screen.findByRole('button', { name: 'Copy Sanitized Report / نسخ تقرير الفحص' });
-    expect(screen.getAllByText('Pass / ناجح')).toHaveLength(3); expect(screen.getAllByText('Warn / تنبيه')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Run Quick Self-Check' }));
+    const button = await screen.findByRole('button', { name: 'Copy Diagnostic Report' });
+    expect(screen.getAllByText('Pass')).toHaveLength(3); expect(screen.getAllByText('Warn')).toHaveLength(2);
     fireEvent.click(button); await waitFor(() => expect(copyText).toHaveBeenCalledOnce());
     expect(JSON.stringify(copyText.mock.calls)).not.toContain('personal-secret.pdf');
     expect(screen.queryByText('personal-secret.pdf')).toBeNull();
@@ -71,10 +71,10 @@ it('refreshes Android battery status on resume and removes its listener on teard
   const remove = vi.fn(async () => {}); let resume: (() => void) | undefined;
   vi.mocked(LanternNativeUi.addListener).mockImplementation(async (_event, callback) => { resume = callback; return { remove }; });
   const view = render(<AndroidBackgroundSettings />);
-  expect(await screen.findByText('Restricted / مقيّد')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Optimize for Background Transfers / تحسين النقل في الخلفية' }));
+  expect(await screen.findByText('Restricted')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Optimize for Background Transfers' }));
   await waitFor(() => expect(LanternStorage.requestBatteryOptimizationExemption).toHaveBeenCalledOnce());
   vi.mocked(LanternStorage.getBatteryOptimizationStatus).mockResolvedValue({ ignoring: true }); resume?.();
-  expect(await screen.findByText('Exempt / مستثنى')).toBeTruthy(); view.unmount();
+  expect(await screen.findByText('Exempt')).toBeTruthy(); view.unmount();
   await waitFor(() => expect(remove).toHaveBeenCalledOnce());
 });
