@@ -53,6 +53,11 @@ export function lanStreamUrl(offer: LanStreamOffer, endpoint: string): string {
     const url = new URL(value);
     return url.protocol === 'http:' && !url.username && !url.password && url.pathname === `/api/lan-stream/${offer.token}` && (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/u.test(url.hostname));
   });
+  const connected = new URL(endpoint);
+  if (connected.protocol === 'ws:' && (['localhost', '127.0.0.1', '[::1]'].includes(host) || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/u.test(host))) {
+    connected.protocol = 'http:'; connected.port = valid[0] ? new URL(valid[0]).port : connected.port; connected.pathname = `/api/lan-stream/${offer.token}`; connected.search = ''; connected.hash = '';
+    if (!connected.username && !connected.password && /^[A-Za-z0-9_-]{32}$/u.test(offer.token)) return connected.href;
+  }
   const preferred = valid.find((value) => new URL(value).hostname === host) ?? valid.find((value) => !['localhost', '127.0.0.1', '[::1]'].includes(new URL(value).hostname));
   if (!preferred) throw new Error('No reachable direct LAN HTTP endpoint');
   return preferred;

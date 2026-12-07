@@ -26,11 +26,84 @@ function setup(overrides: Partial<ClientSnapshot> = {}, android = false) {
 }
 beforeEach(() => {
   localStorage.clear();
+  vi.stubGlobal('PointerEvent', MouseEvent);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); this.dispatchEvent(new Event('close')); };
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+describe('composer gestures and background links', () => {
+  it('isolates the UTF-8 byte counter in Arabic without a target dropdown', () => {
+    localStorage.setItem('lantern.language', 'ar'); setup();
+    fireEvent.click(screen.getByRole('button', { name: 'إرسال نص' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '1234567890123456789012345' } });
+    const counter = screen.getByText('25 / 65,536 B');
+    expect(counter.getAttribute('dir')).toBe('ltr');
+    expect(within(screen.getByRole('dialog')).queryByRole('combobox')).toBeNull();
+  });
+  it('removes the background pill when the link expires', async () => {
+    const stop = vi.fn(async () => {});
+    vi.mocked(createGuestDrop).mockResolvedValue({ token: 'expiring', urls: ['http://192.168.1.2/drop/expiring'], expiresAt: Date.now() + 2000, status: async () => ({ running: true }), stop });
+    setup({ connectionMode: 'lan', connectionRoute: 'lan' });
+    fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['hello'], 'hello.txt')] } });
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Share via Direct Link' })); });
+    const qr = screen.getByRole('dialog', { name: 'Share via Direct Link' });
+    fireEvent.click(within(qr).getByRole('button', { name: 'Close' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.queryByRole('button', { name: 'Active Share Link' })).toBeNull();
+    expect(stop).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
+  it('has no target dropdown and sends files on a single tap', () => {
+    const model = setup();
+    fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['hello'], 'hello.txt')] } });
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).queryByRole('combobox')).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: /Studio/u }));
+    expect(model.runtime.send).toHaveBeenCalledWith(expect.anything(), peer);
+  });
+  it('long-press selects once, suppresses the following click and cancels on scroll slop', () => {
+    setup({ devices: [peer, { ...peer, id: 'second', name: 'Phone' }] });
+    fireEvent.click(screen.getByRole('button', { name: 'Send Text' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello' } });
+    const card = within(screen.getByRole('dialog')).getByRole('button', { name: /Studio/u });
+    vi.useFakeTimers();
+    fireEvent.pointerDown(card, { button: 0, pointerId: 1, clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(card, { pointerId: 1, clientX: 10, clientY: 35 });
+    act(() => vi.advanceTimersByTime(450));
+    expect(screen.queryByRole('button', { name: 'Send to 1 devices' })).toBeNull();
+    fireEvent.pointerUp(card, { pointerId: 1 });
+    fireEvent.pointerDown(card, { button: 0, pointerId: 2, clientX: 10, clientY: 10 });
+    act(() => vi.advanceTimersByTime(400));
+    fireEvent.pointerUp(card, { pointerId: 2 }); fireEvent.click(card);
+    expect(screen.getByRole('button', { name: 'Send to 1 devices' })).toBeTruthy();
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Phone/u }));
+    expect(screen.getByRole('button', { name: 'Send to 2 devices' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('button', { name: /Send to \d devices/u })).toBeNull();
+    vi.useRealTimers();
+  });
+  it('dismisses QR with X, reopens the same token from the pill and stops only explicitly', async () => {
+    const stop = vi.fn(async () => {});
+    vi.mocked(createGuestDrop).mockResolvedValue({ token: 'same-token', urls: ['http://192.168.1.2/drop/same-token'], expiresAt: Date.now() + 600000, status: async () => ({ running: true }), stop });
+    setup({ connectionMode: 'lan', connectionRoute: 'lan' });
+    fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['hello'], 'hello.txt')] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Share via Direct Link' }));
+    const qr = await screen.findByRole('dialog', { name: 'Share via Direct Link' });
+    fireEvent.click(within(qr).getByRole('button', { name: 'Close' }));
+    expect(stop).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['next'], 'next.txt')] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Active Share Link' }));
+    expect((within(screen.getByRole('dialog', { name: 'Share via Direct Link' })).getByRole('combobox') as HTMLSelectElement).value).toContain('same-token');
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Sharing' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Active Share Link' })).toBeNull());
+    expect(stop).toHaveBeenCalledOnce();
+    expect(screen.getByText('next.txt')).toBeTruthy();
+  });
+});
 
 describe('Android LIFO Back navigation', () => {
   it('dismisses sheets by opening order, including a sheet opened above an incoming offer', async () => {
@@ -49,13 +122,13 @@ describe('Android LIFO Back navigation', () => {
     const model = setup({}, true);
     await waitFor(() => expect(model.ui.addListener).toHaveBeenCalled());
     fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['hello'], 'hello.txt')] } });
-    fireEvent.click(screen.getByRole('button', { name: 'Multi-Select' }));
+    fireEvent.contextMenu(within(screen.getByRole('dialog')).getByRole('button', { name: /Studio/u }));
     fireEvent.click(screen.getAllByRole('button', { name: 'Settings & privacy' })[0]!);
     model.back();
     expect(screen.queryByRole('dialog', { name: 'Settings & privacy' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Multi-Select' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button', { name: 'Send to 1 devices' })).toBeTruthy();
     model.back();
-    expect(screen.getByRole('button', { name: 'Multi-Select' }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.queryByRole('button', { name: 'Send to 1 devices' })).toBeNull();
     expect(screen.getByText('hello.txt')).toBeTruthy();
     model.back();
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -66,7 +139,7 @@ describe('Android LIFO Back navigation', () => {
     const model = setup({}, true);
     fireEvent.click(screen.getByRole('button', { name: 'Send Text' }));
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'keep this draft' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Multi-Select' }));
+    fireEvent.contextMenu(within(screen.getByRole('dialog')).getByRole('button', { name: /Studio/u }));
     await waitFor(() => expect(model.ui.addListener).toHaveBeenCalled());
     model.back();
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -88,7 +161,7 @@ describe('Android LIFO Back navigation', () => {
     model.update({ active: null });
     expect(model.ui.setBackHandlerEnabled).toHaveBeenLastCalledWith({ enabled: false });
   });
-  it('closes Guest Drop before clearing the underlying staged file on the next Back', async () => {
+  it('dismisses Guest Drop with Back and keeps its token active', async () => {
     const stop = vi.fn(async () => {});
     vi.mocked(createGuestDrop).mockResolvedValue({ token: 'drop', ownerToken: 'owner', urls: ['http://192.168.1.2/drop/test'], expiresAt: Date.now() + 600000, status: async () => ({ running: true, downloads: 0 }), stop });
     const model = setup({ connectionMode: 'lan', connectionRoute: 'lan' }, true);
@@ -96,9 +169,8 @@ describe('Android LIFO Back navigation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Share via Direct Link' }));
     await screen.findByRole('dialog', { name: 'Share via Direct Link' });
     model.back();
-    await screen.findByRole('dialog', { name: 'Send to a device' });
-    expect(stop).toHaveBeenCalledOnce(); expect(screen.getByText('keep.txt')).toBeTruthy();
-    model.back(); expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(stop).not.toHaveBeenCalled(); expect(screen.getByRole('button', { name: 'Active Share Link' })).toBeTruthy();
   });
   it('also protects queued work at root', async () => {
     const model = setup({ queue: [{ id: 'queued', peer, name: 'next.txt' }] }, true);

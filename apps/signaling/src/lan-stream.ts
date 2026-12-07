@@ -68,6 +68,15 @@ export class LanStreamManager {
       return sha256;
     } finally { file.uploading = false; }
   }
+  diskSource(value: string, senderId: string, receiverId: string, fileIndex: number, sha256: string): boolean {
+    const url = new URL(value);
+    const token = url.pathname.split('/').at(-1) ?? '';
+    const session = this.sessions.get(token); const file = session?.files.get(fileIndex);
+    return baseUrls(this.config, this.bound).includes(url.origin) && privateIpv4(url.hostname) && !url.username && !url.password && !url.hash &&
+      url.pathname === `/api/lan-stream/${token}` && session?.senderId === senderId && session.receiverId === receiverId &&
+      url.searchParams.get('sessionId') === session.sessionId && url.searchParams.get('peer') === receiverId && url.searchParams.get('fileIndex') === String(fileIndex) &&
+      session.accepted?.has(fileIndex) === true && file?.external === true && file.sha256 === sha256 && session.expiresAt > Date.now();
+  }
   savedFile(token: string, fileIndex: number, sha256: string): string | undefined {
     const file = this.sessions.get(token)?.files.get(fileIndex);
     return file?.sha256 === sha256 ? file.savedPath : undefined;

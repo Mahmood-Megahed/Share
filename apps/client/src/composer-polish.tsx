@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, File as FileIcon, Folder, X } from 'lucide-react';
 import type { SourceTree, ReadableSource } from '@lantern/transfer-core';
 import type { Device } from '@lantern/client-sdk';
@@ -72,9 +72,21 @@ export function DiagnosticsCard({ state, runtime, language, copy }: { state: Cli
   return <details className='diagnostics-card'><summary>{t.diagnostics}</summary><dl><dt>{t.connectionMode}</dt><dd>{summary.route}</dd><dt>{t.transferStatus}</dt><dd>{t[state.status]}</dd><dt>WebSocket</dt><dd dir='ltr' className='bidi-isolate'>{summary.websocket || '—'}</dd><dt>{t.localIPs}</dt><dd dir='ltr' className='bidi-isolate'>{summary.localIPs.join(', ') || '—'}</dd><dt>{t.devices}</dt><dd>{summary.peers}</dd><dt>WebRTC</dt><dd>{summary.webRtc ? t.available : t.webRtcUnavailable}</dd><dt>{t.lanTcpCapability}</dt><dd>{summary.lanRelayAvailable ? t.available : t.unavailable}</dd><dt>{t.activeTransport}</dt><dd dir='ltr' className='bidi-isolate'>{summary.transport}</dd><dt>{t.lastTransportError}</dt><dd dir='auto'>{summary.lastTransportError || '—'}</dd></dl>{(state.status !== 'online' || !summary.peers) && <p className='settings-empty'>{t.networkHints}</p>}<div className='diagnostic-actions'><button className='quiet-button' disabled={state.discovering || !!state.active && !['complete', 'failed', 'cancelled', 'declined', 'interrupted', 'partial-failure'].includes(state.active.state)} onClick={() => { runtime.rescanLan?.(); setRefresh((value) => value + 1); }}>{t.rescanLan}</button><button className='quiet-button' onClick={() => copyValue(diagnosticsPayload(summary))}>{t.copyDiagnostics}</button><button className='quiet-button' disabled={!summary.lanUrls.length} onClick={() => copyValue(summary.lanUrls[0] ?? '')}>{t.copyLanUrl}</button></div><p className='copy-status' role='status'>{status}</p></details>;
 }
 
-export function PeerSelection({ peers, selected, toggle }: { peers: readonly Device[]; selected: readonly string[]; toggle: (id: string) => void }) {
-  return <div className='target-list peer-selection'>{peers.map((peer) => {
-    const checked = selected.includes(peer.id);
-    return <label className={`device-card selectable-peer${checked ? ' peer-checked' : ''}`} key={peer.id}><input type='checkbox' aria-label={peer.name} checked={checked} onChange={() => toggle(peer.id)} /><span className='peer-check' aria-hidden='true'>{checked && <Check size={17} />}</span><span className='device-copy'><strong dir='auto'>{peer.name}</strong><small>{peer.os}</small></span></label>;
-  })}</div>;
+function PeerTarget({ peer, multi, checked, disabled, tap, group, focus }: { peer: Device; multi: boolean; checked: boolean; disabled: boolean; tap: () => void; group: () => void; focus: () => void }) {
+  const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null);
+  const suppressClick = useRef(false);
+  const cancel = () => { if (press.current) clearTimeout(press.current.timer); press.current = null; };
+  useEffect(() => { const scrolling = () => { if (press.current) { cancel(); suppressClick.current = true; } }; document.addEventListener('scroll', scrolling, true); return () => { cancel(); document.removeEventListener('scroll', scrolling, true); }; }, []);
+  const enter = () => { cancel(); suppressClick.current = true; group(); navigator.vibrate?.(20); };
+  return <button className={`device-card selectable-peer${checked ? ' peer-checked' : ''}`} disabled={disabled} aria-pressed={multi ? checked : undefined} onFocus={focus}
+    onPointerDown={(event) => { if (event.button !== 0 || event.isPrimary === false) return; cancel(); suppressClick.current = false; press.current = { x: event.clientX, y: event.clientY, timer: setTimeout(enter, 400) }; }}
+    onPointerMove={(event) => { const start = press.current; if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10) { cancel(); suppressClick.current = true; } }}
+    onPointerUp={cancel} onPointerCancel={() => { cancel(); suppressClick.current = true; }} onPointerLeave={cancel} onLostPointerCapture={cancel}
+    onContextMenu={(event) => { event.preventDefault(); if (!multi) enter(); }}
+    onClick={() => { if (suppressClick.current) { suppressClick.current = false; return; } tap(); }}>
+    {multi && <span className='peer-check' aria-hidden='true'>{checked && <Check size={17} />}</span>}<span className='device-copy'><strong dir='auto'>{peer.name}</strong><small>{peer.os}</small></span>
+  </button>;
+}
+export function PeerTargets({ peers, selected, multi, disabled, tap, group, focus }: { peers: readonly Device[]; selected: readonly string[]; multi: boolean; disabled: boolean; tap: (peer: Device) => void; group: (id: string) => void; focus: (id: string) => void }) {
+  return <div className='target-list peer-selection'>{peers.map((peer) => <PeerTarget key={peer.id} peer={peer} multi={multi} checked={multi && selected.includes(peer.id)} disabled={disabled} tap={() => tap(peer)} group={() => group(peer.id)} focus={() => focus(peer.id)} />)}</div>;
 }

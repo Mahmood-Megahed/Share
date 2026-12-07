@@ -16,7 +16,7 @@ async function reachable(host: string, port: number): Promise<boolean> {
   });
 }
 export async function getDesktopDiagnostics(addresses = rankedLanIpv4(), port = 8787): Promise<DesktopDiagnostics> {
-  return { version: '1.8.0', port, remoteReachability: 'not-tested', addresses: await Promise.all(addresses.map(async (address) => ({ address, url: `http://${address}:${port}`, reachable: await reachable(address, port) }))) };
+  return { version: '1.8.1', port, remoteReachability: 'not-tested', addresses: await Promise.all(addresses.map(async (address) => ({ address, url: `http://${address}:${port}`, reachable: await reachable(address, port) }))) };
 }
 export async function startWithRecovery<T>(start: () => Promise<T>, recover: (port: number) => Promise<'retry' | 'exit'>, log: (value: Record<string, unknown>) => void = (value) => { process.stderr.write(`${JSON.stringify(value)}\n`); }, port = 8787): Promise<T | undefined> {
   for (;;) {

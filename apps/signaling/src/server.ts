@@ -98,7 +98,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     try { address = clientAddress(request, config); } catch { reject(socket, 400); return; }
     if (!admission.take(address)) { reject(socket, 429); return; }
     if (hub.size >= config.maxConnections || hub.countAddress(address) >= config.maxConnectionsPerIp) { reject(socket, 503); return; }
-    sockets.handleUpgrade(request, socket, head, (websocket) => { hub.attach(websocket, address); });
+    sockets.handleUpgrade(request, socket, head, (websocket) => { hub.attach(websocket, address, request.socket.localAddress); });
   });
   http.on('clientError', (_error, socket) => { if (socket.writable) reject(socket, 400); else socket.destroy(); });
 

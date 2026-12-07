@@ -80,7 +80,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
             require(files.isNotEmpty() && files.size <= 4096)
             val session = Session(id, transferId, sender, receiver, token, directory, files)
             sessions[token] = session
-            val urls = JSONArray((listOf("127.0.0.1") + addresses()).distinct().take(16).map { "http://$it:${server.localPort}/api/lan-stream/$token" })
+            val urls = JSONArray(addresses().distinct().take(16).map { "http://$it:${server.localPort}/api/lan-stream/$token" })
             return JSONObject().put("token", token).put("urls", urls)
         } catch (error: Exception) { directory.deleteRecursively(); throw error }
     }

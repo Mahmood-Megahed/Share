@@ -1,5 +1,5 @@
 import { mkdtemp, mkdir, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HttpPauseController, type ProgressSnapshot } from '@lantern/transfer-core';
@@ -12,10 +12,10 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { WebSocket } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
-import { MemoryTrustedPeerStore, SignalingClient, type SocketLike } from '@lantern/client-sdk';
+import { MemoryTrustedPeerStore, SignalingClient, type SocketLike, type ServerMessage } from '@lantern/client-sdk';
 import { createSignalingServer } from '../../signaling/src/server';
 import { loadConfig } from '../../signaling/src/config';
-import { attachmentUrl, receiveLanHttp, sendLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from '../src/lan-stream';
+import { attachmentUrl, lanStreamUrl, receiveLanHttp, sendLanHttp, streamManifest, type HttpDownload, type LanStreamOffer } from '../src/lan-stream';
 import { selectFiles } from '../src/sources';
 
 class HttpXhr {
@@ -51,8 +51,8 @@ const directories: string[] = [];
 const clients: SignalingClient[] = [];
 const servers: ReturnType<typeof createSignalingServer>[] = [];
 afterEach(async () => { for (const client of clients.splice(0)) client.stop(); await Promise.all(servers.splice(0).map((server) => server.close())); await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true }))); HttpXhr.slow = false; HttpXhr.chunk = undefined; HttpXhr.uploads = []; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
-async function register(endpoint: string, name: string, count: (binary: boolean) => void) {
-  const client = new SignalingClient({ endpoint, device: { name, type: 'desktop', os: 'Test' }, store: new MemoryTrustedPeerStore(), socketFactory: (url) => {
+async function register(endpoint: string, name: string, count: (binary: boolean) => void, os = 'Test') {
+  const client = new SignalingClient({ endpoint, device: { name, type: 'desktop', os }, store: new MemoryTrustedPeerStore(), socketFactory: (url) => {
     const socket = new WebSocket(url, { origin: url.replace(/^ws/u, 'http').replace(/\/ws$/u, '') });
     const send = socket.send.bind(socket);
     socket.send = ((data: Parameters<WebSocket['send']>[0]) => { count(typeof data !== 'string'); send(data); }) as WebSocket['send'];
@@ -63,6 +63,56 @@ async function register(endpoint: string, name: string, count: (binary: boolean)
   const online = new Promise<void>((resolve) => { const off = client.onStatus((status) => { if (status === 'online') { off(); resolve(); } }); });
   await client.start(); await online; return client;
 }
+it('resolves a stream against the connected signaling origin before ranked or stale interfaces', () => {
+  const token = 'a'.repeat(32);
+  const offer = { token, urls: [`http://127.0.0.1:8787/api/lan-stream/${token}`, `http://10.8.0.2:8787/api/lan-stream/${token}`] } as LanStreamOffer;
+  expect(lanStreamUrl(offer, 'ws://192.168.1.4:8787/ws')).toBe(`http://192.168.1.4:8787/api/lan-stream/${token}`);
+  expect(lanStreamUrl({ ...offer, urls: [`http://127.0.0.1:49152/api/lan-stream/${token}`] }, 'ws://192.168.1.4:8787/ws')).toBe(`http://192.168.1.4:49152/api/lan-stream/${token}`);
+});
+
+it('publishes a registered Windows disk stream to a LAN Android peer and verifies the downloaded SHA-256', async () => {
+  const host = Object.values(networkInterfaces()).flat().find((item) => item?.family === 'IPv4' && !item.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/u.test(item.address))?.address;
+  if (!host) throw new Error('LAN IPv4 required for the remote-peer regression');
+  const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '0.0.0.0', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' })); servers.push(server);
+  const endpoint = (await server.listen()).url;
+  const remote = endpoint.replace('127.0.0.1', host).replace('0.0.0.0', host);
+  const sender = await register(endpoint.replace('0.0.0.0', '127.0.0.1'), 'Windows Desktop', () => {}, 'Windows');
+  const receiver = await register(remote, 'Realme Android', () => {}, 'Android');
+  const senderId = sender.currentDevice!.id, receiverId = receiver.currentDevice!.id;
+  await vi.waitFor(() => expect(sender.currentDevices.some((peer) => peer.id === receiverId)).toBe(true));
+  const directory = await mkdtemp(join(tmpdir(), 'desktop-lan-regression-')); directories.push(directory);
+  const bytes = Buffer.alloc(3_290_000, 37), sha256 = createHash('sha256').update(bytes).digest('hex');
+  const { writeFile } = await import('node:fs/promises'); const path = join(directory, 'disk.bin'); await writeFile(path, bytes);
+  const tree = selectFiles([new File([bytes], 'disk.bin')]);
+  const sessionId = randomUUID(), transferId = randomUUID();
+  const offers: LanStreamOffer[] = [];
+  for (const client of [sender, receiver]) client.onMessage((message) => { if (message.type === 'lan-stream.offer') offers.push(message); });
+  sender.createLanStream(receiverId, sessionId, transferId, [...tree.manifest.entries], tree.manifest.hash);
+  await vi.waitFor(() => expect(offers).toHaveLength(2));
+  const remoteOffer = offers.find((offer) => offer.from === senderId)!;
+  expect.soft(remoteOffer.urls.every((url) => !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname))).toBe(true);
+  receiver.respondLanStream(senderId, sessionId, transferId, true, [0]);
+  const sourceSession = randomUUID();
+  const source = await server.streams.prepare(senderId, receiverId, sourceSession, sessionId, [{ fileIndex: 0, path: 'disk.bin', size: String(bytes.length), mime: 'application/octet-stream' }]);
+  server.streams.respond(sourceSession, receiverId, sessionId, [0]);
+  await server.streams.registerDisk(source.token, sourceSession, senderId, 0, path);
+  const sourceUrl = attachmentUrl(`http://${host}:${new URL(endpoint).port}/api/lan-stream/${source.token}`, sourceSession, receiverId, 0);
+  const complete = new Promise<Extract<ServerMessage, { type: 'lan-stream.complete' }>>((resolve) => receiver.onMessage((message) => { if (message.type === 'lan-stream.complete') resolve(message); }));
+  const forbidden = [sourceUrl.replace(receiverId, senderId), sourceUrl.replace(source.token, 'z'.repeat(32)), sourceUrl.replace(host, '127.0.0.1')];
+  for (const invalid of forbidden) {
+    const rejected = new Promise<void>((resolve) => { const off = sender.onMessage((message) => { if (message.type === 'error' && message.code === 'SESSION_UNAVAILABLE') { off(); resolve(); } }); });
+    sender.publishLanStream(receiverId, sessionId, transferId, 0, sha256, invalid); await rejected;
+  }
+  sender.publishLanStream(receiverId, sessionId, transferId, 0, sha256, sourceUrl);
+  const published = await complete;
+  expect(published.sourceUrl).toBe(sourceUrl);
+  const downloaded = await fetch(published.sourceUrl!);
+  expect(downloaded.status).toBe(200);
+  expect(createHash('sha256').update(new Uint8Array(await downloaded.arrayBuffer())).digest('hex')).toBe(sha256);
+  receiver.confirmLanStream(senderId, sessionId, transferId, 0, sha256);
+  await tree.close();
+});
+
 it('streams 6 MiB through raw HTTP with selective consent, exact SHA-256, attachments and zero WebSocket binary frames', async () => {
   vi.stubGlobal('XMLHttpRequest', HttpXhr);
   const server = createSignalingServer(loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', LOG_LEVEL: 'silent', DISABLE_MDNS: 'true' })); servers.push(server);

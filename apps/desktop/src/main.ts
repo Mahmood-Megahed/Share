@@ -229,6 +229,7 @@ else {
     void (server?.close() ?? Promise.resolve()).finally(() => { tray?.destroy(); app.quit(); });
   });
   void app.whenReady().then(async () => {
+    Menu.setApplicationMenu(null);
     app.setAppUserModelId('com.lantern.desktop');
     await settings();
     sendTo = new WindowsSendTo(app.getPath('appData'), stableExe, shell);
@@ -246,7 +247,7 @@ else {
     if (!server) { app.quit(); return; }
     stopWake = watchWake(powerMonitor, () => server?.refreshNetwork(), () => window?.webContents.send('desktop:network-refreshed'));
     installBridge(bundled.getDesktopDiagnostics, bundled.FIREWALL_FIX_COMMAND);
-    window = new BrowserWindow({ width: 1120, height: 800, minWidth: 720, minHeight: 560, title: 'LanShare', webPreferences: { preload: join(here, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    window = new BrowserWindow({ width: 1120, height: 800, minWidth: 720, minHeight: 560, title: 'LanShare', autoHideMenuBar: true, webPreferences: { preload: join(here, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event, url) => { if (new URL(url).origin !== origin) event.preventDefault(); });
     window.on('close', (event) => { if (!quitting) { event.preventDefault(); window?.hide(); } });

@@ -236,7 +236,15 @@ class LanternStoragePlugin : Plugin() {
         try {
             io.execute {
                 try { task.check(); operation(task) }
-                catch (error: Exception) { call.reject("Direct LAN HTTP failed", error) }
+                catch (error: Exception) {
+                    val host = runCatching { java.net.URL(call.getString("url")).let { "${it.host}:${if (it.port > 0) it.port else 80}" } }.getOrDefault("LAN host")
+                    val reason = when (error) {
+                        is java.net.SocketTimeoutException -> "Timed out reaching $host. Check Wi-Fi and firewall."
+                        is java.net.ConnectException, is java.net.NoRouteToHostException, is java.net.UnknownHostException -> "Cannot reach $host. Allow LanShare through the host firewall."
+                        else -> "${error.message ?: "Request failed"} ($host)"
+                    }
+                    call.reject(reason, error)
+                }
                 finally { try { task.progress?.close(); task.cancel() } finally { httpTasks.remove(id, task) } }
             }
         } catch (error: RejectedExecutionException) { httpTasks.remove(id, task); task.cancel(); call.reject("HTTP worker closed", error) }
@@ -321,7 +329,7 @@ class LanternStoragePlugin : Plugin() {
                     task.check()
                     val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
                     if (connection != null) {
-                        if (connection.responseCode != 201) throw java.io.IOException("HTTP upload rejected")
+                        if (connection.responseCode != 201) throw java.io.IOException("HTTP ${connection.responseCode}: upload rejected")
                         val receipt = connection.inputStream.use { stream ->
                             val bytes = ByteArray(4097); var count = 0
                             while (count < bytes.size) { val read = stream.read(bytes, count, bytes.size - count); if (read < 0) break; count += read }
@@ -365,7 +373,7 @@ class LanternStoragePlugin : Plugin() {
                         if (received > 0) connection.setRequestProperty("Range", "bytes=$received-")
                         if (!(connection.responseCode == (if (received > 0) 206 else 200) &&
                             connection.getHeaderField("Content-Length")?.toLongOrNull() == size - received &&
-                            (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size"))) throw java.io.IOException("HTTP download rejected")
+                            (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size"))) throw java.io.IOException("HTTP ${connection.responseCode}: download rejected or invalid range")
                         val input = connection.inputStream; task.input = input
                         input.use { stream ->
                             val buffer = ByteArray(64 * 1024)

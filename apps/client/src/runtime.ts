@@ -563,7 +563,7 @@ export class ClientRuntime implements ClientModel {
         if (generation === this.generation) this.active({ state: 'complete', verified: true, httpDownloads: downloads, ...(published ? { publishedUri: published.uri, mimeType: published.mime } : {}) });
       }, pause);
       void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
-    } catch (error) { if (generation === this.generation && !controller.signal.aborted) { if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); this.fail(); } }
+    } catch (error) { if (generation === this.generation && !controller.signal.aborted) { this.active({ detail: error instanceof Error ? error.message.slice(0, 240) : 'LAN host unreachable. Check Wi-Fi and firewall access to port 8787.' }); this.patch({ lastTransportError: sanitizeTransportError(error) }); this.fail(); } }
     finally { if (generation === this.generation) this.release(); }
   }
   private summary(manifest: Manifest | undefined, acceptedFileIndices?: readonly number[]): TransferSummary {
@@ -613,7 +613,7 @@ export class ClientRuntime implements ClientModel {
     };
     this.storage = storage;
     const peer = await connectTransferPeer({ signaling: client, peerId: device.id, initiator, sessionId, ...(offer ? { offer } : {}), signal: controller.signal, timeoutMs: 25_000,
-      preferLocalTcp: incoming?.type === 'relay.open' || !window.isSecureContext || typeof RTCPeerConnection === 'undefined' || this.snapshot.preferLocalTcp === true || this.localTcpPeers.has(device.id),
+      preferLocalTcp: (client.lanRelayAvailable && this.snapshot.connectionRoute === 'lan' && this.snapshot.connectionMode !== 'cloud' && this.snapshot.active?.kind === 'text') || incoming?.type === 'relay.open' || !window.isSecureContext || typeof RTCPeerConnection === 'undefined' || this.snapshot.preferLocalTcp === true || this.localTcpPeers.has(device.id),
       onTransportError: (reason) => {
         if (token !== this.generation) return;
         if (client.lanRelayAvailable) this.localTcpPeers.add(device.id);
@@ -706,7 +706,7 @@ export class ClientRuntime implements ClientModel {
       else if (event.type === 'error') {
         const code = 'code' in event.error ? event.error.code : '';
         if (!textMode && (code === 'LINK_INTERRUPTED' || code === 'IO_TIMEOUT')) { this.interrupted(); return; }
-        this.active({ state: 'failed' }); this.patch({ problem: 'failed' }); this.release();
+        this.active({ state: 'failed', detail: event.error.message.slice(0, 240) }); this.patch({ problem: 'failed' }); this.release();
       }
     });
     return peer;
@@ -776,7 +776,7 @@ export class ClientRuntime implements ClientModel {
       }
       if (token === this.generation) this.active({ state: 'complete', verified: true });
       void this.transferService?.stop().catch(() => undefined);
-    } catch { if (token === this.generation && !this.snapshot.active?.resumable) this.fail(); }
+    } catch (error) { if (token === this.generation && !this.snapshot.active?.resumable) { this.active({ detail: error instanceof Error ? error.message.slice(0, 240) : 'LAN host unreachable. Check Wi-Fi and firewall access to port 8787.' }); this.patch({ lastTransportError: sanitizeTransportError(error) }); this.fail(); } }
     finally {
       if (this.snapshot.active?.id === id && this.snapshot.active.resumable) {
         await new Promise<void>((resolve) => { const unsubscribe = this.subscribe(() => { if (!this.snapshot.active?.resumable) { unsubscribe(); resolve(); } }); });

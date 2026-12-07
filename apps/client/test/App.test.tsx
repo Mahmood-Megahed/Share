@@ -38,7 +38,7 @@ describe('transport settings and indicator', () => {
     expect(toggle.checked).toBe(false);
     fireEvent.click(toggle);
     expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(true);
-    expect(screen.getByText('LanShare v1.8.0')).toBeTruthy();
+    expect(screen.getByText('LanShare v1.8.1')).toBeTruthy();
   });
 
   it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {
@@ -238,7 +238,7 @@ describe('composer keyboard controls', () => {
     fireEvent.change(input, { target: { files: [new File(['abc'], 'first.txt')] } });
     fireEvent.change(input, { target: { files: [new File(['12345'], 'second.txt')] } });
     expect(screen.getByText('8 B')).toBeTruthy();
-    fireEvent.change(screen.getByRole('combobox', { name: 'Send to a device' }), { target: { value: device.id } });
+    screen.getByRole('dialog').querySelector<HTMLButtonElement>('button.device-card')?.focus();
     fireEvent.keyDown(document, { key: 'Enter', ctrlKey: true });
     expect(runtime.send).toHaveBeenCalledOnce();
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -248,7 +248,7 @@ describe('composer keyboard controls', () => {
     render(<App runtime={runtime} />);
     await userEvent.click(screen.getByRole('button', { name: 'Send Text' }));
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello' } });
-    fireEvent.change(screen.getByRole('combobox', { name: 'Send to a device' }), { target: { value: device.id } });
+    screen.getByRole('dialog').querySelector<HTMLButtonElement>('button.device-card')?.focus();
     fireEvent.keyDown(document, { key: 'Enter', metaKey: true });
     expect(runtime.sendText).toHaveBeenCalledWith('hello', device);
     fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['a'], 'a.txt')] } });
@@ -268,14 +268,13 @@ describe('composer keyboard controls', () => {
     const queue = new TransferQueue(async (_tree, peer) => { executed.push(peer.id); }, () => false, () => {});
     runtime.sendMany = vi.fn((tree, peers) => queue.enqueue(tree, peers)); render(<App runtime={runtime} />);
     fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['new'], 'new.txt')] } });
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: device.id } });
-    await userEvent.click(screen.getByRole('button', { name: language === 'ar' ? 'تحديد عدة أجهزة' : 'Multi-Select' }));
-    await userEvent.click(screen.getByRole('checkbox', { name: 'Studio laptop' }));
-    await userEvent.click(screen.getByRole('checkbox', { name: 'Phone' }));
+    const first = screen.getByRole('dialog').querySelector<HTMLButtonElement>('button.device-card')!;
+    fireEvent.contextMenu(first);
+    await userEvent.click(screen.getByRole('button', { name: /Phone/u }));
     for (const metaKey of [true, false]) fireEvent.keyDown(document, { key: 'Enter', ctrlKey: !metaKey, metaKey });
     expect(runtime.send).not.toHaveBeenCalled(); expect(runtime.sendMany).not.toHaveBeenCalled();
-    expect((screen.getByRole('checkbox', { name: 'Studio laptop' }) as HTMLInputElement).checked).toBe(true);
-    expect(screen.getByRole('checkbox', { name: 'Phone' }).closest('label')?.classList.contains('peer-checked')).toBe(true);
+    expect(screen.getByRole('button', { name: /Studio laptop/u }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button', { name: /Phone/u }).classList.contains('peer-checked')).toBe(true);
     await userEvent.click(screen.getByRole('button', { name: language === 'ar' ? 'إرسال إلى 2 أجهزة' : 'Send to 2 devices' }));
     expect(runtime.sendMany).toHaveBeenCalledWith(expect.objectContaining({ manifest: expect.objectContaining({ fileCount: 1 }) }), runtime.getSnapshot().devices);
     expect(runtime.send).not.toHaveBeenCalled();

@@ -368,8 +368,12 @@ class LanternLocalSignalingServer(context: android.content.Context, port: Int, c
                 "lan-stream.publish" -> {
                     val session = sessions[id] ?: error("Unknown stream")
                     val source = URI(json.getString("sourceUrl"))
-                    check(session.initiator == peer.id && session.receiver == to && session.streamTransferId == transferId && peer.device?.optString("os") == "Android" && other.device?.optString("os") == "Android")
-                    check(source.scheme == "http" && source.userInfo == null && privateIpv4(source.host.orEmpty()) && source.path.matches(Regex("/drop/[A-Za-z0-9_-]{32}")))
+                    check(session.initiator == peer.id && session.receiver == to && session.streamTransferId == transferId)
+                    val nativeDrop = peer.device?.optString("os") == "Android" && other.device?.optString("os") == "Android" && source.path.matches(Regex("/drop/[A-Za-z0-9_-]{32}"))
+                    val parameters = source.rawQuery.orEmpty().split('&').map { it.split('=', limit = 2) }.filter { it.size == 2 }.associate { it[0] to it[1] }
+                    val diskSource = source.path.matches(Regex("/api/lan-stream/[A-Za-z0-9_-]{32}")) && source.host == peer.socket.remoteSocketAddress?.address?.hostAddress &&
+                        parameters["peer"] == to && parameters["fileIndex"] == json.getInt("fileIndex").toString() && parameters["sessionId"]?.matches(Regex("[0-9a-f-]{36}")) == true
+                    check(source.scheme == "http" && source.userInfo == null && source.fragment == null && privateIpv4(source.host.orEmpty()) && (nativeDrop || diskSource))
                     check(streams.publish(id, peer.id, transferId, json.getInt("fileIndex"), json.getString("sha256")))
                     send(other, envelope("lan-stream.complete").put("from", peer.id).put("sessionId", id).put("transferId", transferId).put("fileIndex", json.getInt("fileIndex")).put("sha256", json.getString("sha256")).put("sourceUrl", json.getString("sourceUrl")))
                     session.updatedAt = System.currentTimeMillis()
