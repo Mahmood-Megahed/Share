@@ -29,6 +29,6 @@ it('reports the desktop release version through healthz', async () => {
     if (!address || typeof address === 'string') throw new Error('Missing server address');
     const response = await fetch(`http://127.0.0.1:${address.port}/healthz`);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: 'ok', version: '1.8.3', guestReceive: true });
+    expect(await response.json()).toEqual({ status: 'ok', version: '1.9.0', guestReceive: true });
   } finally { await server.close(); }
 });

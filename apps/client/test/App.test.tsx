@@ -38,7 +38,7 @@ describe('transport settings and indicator', () => {
     expect(toggle.checked).toBe(true);
     fireEvent.click(toggle);
     expect(runtime.setPreferLocalTcp).toHaveBeenCalledExactlyOnceWith(false);
-    expect(screen.getByText('LanShare v1.8.3')).toBeTruthy();
+    expect(screen.getByText('LanShare v1.9.0')).toBeTruthy();
   });
 
   it('makes manual LAN TCP resume clickable after automatic reconnect expires', async () => {
