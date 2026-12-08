@@ -208,7 +208,7 @@ export class LanStreamManager {
       if (offset) for await (const chunk of createReadStream(file.pathOnDisk, { highWaterMark: 256 * 1024, signal: session.controller.signal })) hash.update(chunk as Buffer);
       watchdog = this.watch(session, () => request.destroy(new Error('LAN upload stalled')));
       const digestHash = hash; let size = offset; let lastProgress = 0;
-      const digest = new Transform({ highWaterMark: 256 * 1024, transform: (chunk: Buffer, _encoding, callback) => {
+      const digest = new Transform({ highWaterMark: 256 * 1024, writableHighWaterMark: 256 * 1024, readableHighWaterMark: 256 * 1024, transform: (chunk: Buffer, _encoding, callback) => {
         size += BigInt(chunk.length);
         if (size > BigInt(file.size)) { callback(new Error('Upload exceeds declared size')); return; }
         watchdog?.progress(Number(size - offset));

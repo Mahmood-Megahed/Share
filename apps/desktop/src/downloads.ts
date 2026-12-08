@@ -11,8 +11,17 @@ export interface DesktopDownload { operationId: string; url: string; path: strin
 export function validateStreamUrl(value: string): URL {
   const url = new URL(value);
   const host = url.hostname;
-  if (url.protocol !== 'http:' || url.username || url.password || url.hash || !/^\/(api\/lan-stream|drop)\/[A-Za-z0-9_-]{32}$/u.test(url.pathname) || !(host === '127.0.0.1' || isIPv4(host) && /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/u.test(host))) throw new Error('Only token-protected LAN streams are allowed');
+  if (url.protocol !== 'http:' || url.username || url.password || url.hash || !/^\/(?:api\/lan-stream|drop)\/[A-Za-z0-9_-]{32}$/u.test(url.pathname) || !(host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || isIPv4(host) && /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/u.test(host))) throw new Error('Only token-protected LAN streams are allowed');
   return url;
+}
+export function reusableLocalFile(url: URL, activePort: number, lanIpv4: readonly string[], sha256: string, lookup: (token: string, fileIndex: number, sha256: string) => string | undefined): string | undefined {
+  const host = url.hostname;
+  const port = Number(url.port || 80);
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(host) || lanIpv4.includes(host);
+  const token = url.pathname.match(/^\/api\/lan-stream\/([A-Za-z0-9_-]{32})$/u)?.[1];
+  const index = Number(url.searchParams.get('fileIndex'));
+  if (!local || port !== activePort || !token || !Number.isSafeInteger(index) || index < 0 || !/^[0-9a-f]{64}$/u.test(sha256)) return undefined;
+  return lookup(token, index, sha256);
 }
 export async function downloadToDisk(input: DesktopDownload, directory: string, signal: AbortSignal, progress: (bytes: number) => void = () => {}, layout?: DownloadLayout, pause = new HttpPauseController(), policy: DuplicatePolicy = 'auto-rename', reconnecting: (value: boolean) => void = () => {}, options: { stallMs?: number; bytesPerSecond?: number; pacer?: BytePacer } = {}): Promise<string> {
   const url = validateStreamUrl(input.url);

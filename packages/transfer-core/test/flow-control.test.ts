@@ -35,13 +35,25 @@ describe('flow control', () => {
     expect(sizer.nextSize(300_000n)).toBe(10_000);
   });
 
-  it('stays below the safe frame cap and reduces under pressure', () => {
+  it('stays below the safe frame cap and reduces only under sustained high pressure', () => {
     const sizer = new AdaptiveChunkSizer(65_488);
     expect(sizer.nextSize(300_000n)).toBe(65_488);
     for (let i = 0; i < 8; i++) sizer.observe({ bufferedAmount: 1, waitedMs: 0 });
     expect(sizer.nextSize(300_000n)).toBe(65_488);
-    sizer.observe({ bufferedAmount: 900_000, waitedMs: 100 });
+    sizer.observe({ bufferedAmount: 900_000, waitedMs: 10 });
+    expect(sizer.nextSize(300_000n)).toBe(65_488);
+    sizer.observe({ bufferedAmount: 1_900_000, waitedMs: 100 });
     expect(sizer.nextSize(300_000n)).toBe(32_744);
+  });
+
+  it('uses a 2 MiB send ceiling and 512 KiB low-water threshold by default', async () => {
+    const dc = channel();
+    dc.bufferedAmount = 2 * 1024 * 1024;
+    const waiting = waitForCapacity(dc, 100, { timeoutMs: 300 });
+    expect(dc.bufferedAmountLowThreshold).toBe(512 * 1024);
+    dc.bufferedAmount = 0;
+    dc.dispatchEvent(new Event('bufferedamountlow'));
+    await expect(waiting).resolves.toBeGreaterThanOrEqual(0);
   });
 
   it('never emits a nonfinal chunk below 1 KiB and waits for insufficient credit', () => {
@@ -61,7 +73,7 @@ describe('flow control', () => {
     expect(dc.send).toHaveBeenCalledOnce();
 
     const controller = new AbortController();
-    dc.bufferedAmount = 1_048_576;
+    dc.bufferedAmount = 2 * 1024 * 1024;
     const waiting = waitForCapacity(dc, 100, { signal: controller.signal, timeoutMs: 300 });
     controller.abort();
     await expect(waiting).rejects.toThrow();

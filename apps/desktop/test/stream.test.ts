@@ -9,7 +9,7 @@ import { loadConfig } from '../../signaling/src/config';
 import { createDownloadPart, hashDiskFile, isInsideDirectory, publishDownload, safeDownloadName } from '../../signaling/src/disk-storage';
 import { rankedLanIpv4 } from '../../signaling/src/lan-addresses';
 import { LanStreamManager } from '../../signaling/src/lan-stream';
-import { downloadToDisk, validateStreamUrl } from '../src/downloads';
+import { downloadToDisk, reusableLocalFile, validateStreamUrl } from '../src/downloads';
 
 const directories: string[] = [];
 const servers: Server[] = [];
@@ -103,4 +103,19 @@ it('ranks physical private IPv4 and filters virtual, VPN, loopback, public and A
   const info = (address: string, internal = false): NetworkInterfaceInfo => ({ address, internal, family: 'IPv4', netmask: '255.255.255.0', cidr: `${address}/24`, mac: '00:11:22:33:44:55' });
   expect(rankedLanIpv4({ 'Wi-Fi': [info('192.168.1.9')], Ethernet: [info('10.0.0.8')], 'vEthernet (WSL)': [info('172.20.0.1')], 'Hyper-V': [info('192.168.99.1')], VirtualBox: [info('192.168.56.1')], 'Work VPN': [info('10.8.0.1')], Tailscale: [info('10.1.1.1')], other: [info('169.254.1.2'), info('8.8.8.8'), info('127.0.0.1', true)] })).toEqual(['192.168.1.9', '10.0.0.8']);
 });
+it('reuses received files across loopback, localhost, IPv6 loopback and active LAN hosts only', () => {
+  const token = 'a'.repeat(32);
+  const hash = 'b'.repeat(64);
+  const saved = 'C:/Downloads/already-received.bin';
+  const lookup = vi.fn(() => saved);
+  for (const host of ['127.0.0.1', 'localhost', '[::1]', '192.168.1.9']) {
+    const url = new URL(`http://${host}:8787/api/lan-stream/${token}?sessionId=session&peer=peer&fileIndex=3`);
+    expect(reusableLocalFile(url, 8787, ['192.168.1.9'], hash, lookup)).toBe(saved);
+  }
+  expect(lookup).toHaveBeenCalledTimes(4);
+  expect(reusableLocalFile(new URL(`http://127.0.0.1:8788/api/lan-stream/${token}?fileIndex=3`), 8787, ['192.168.1.9'], hash, lookup)).toBeUndefined();
+  expect(reusableLocalFile(new URL(`http://192.168.1.10:8787/api/lan-stream/${token}?fileIndex=3`), 8787, ['192.168.1.9'], hash, lookup)).toBeUndefined();
+  expect(lookup).toHaveBeenCalledTimes(4);
+});
+
 it.each(['https://192.168.1.2/drop/', 'http://8.8.8.8/drop/', 'http://user:pass@192.168.1.2/drop/', 'file:///drop/'])('rejects unsafe desktop source URL %s', (base) => { expect(() => validateStreamUrl(base + 'a'.repeat(32))).toThrow(); });

@@ -16,8 +16,8 @@ import type {
 const KiB = 1024;
 const CONTROL_HIGH_WATER = 32 * KiB;
 const CONTROL_LOW_WATER = 8 * KiB;
-const DATA_HIGH_WATER = 512 * KiB;
-const DATA_LOW_WATER = 128 * KiB;
+const DATA_HIGH_WATER = 2 * 1024 * KiB;
+const DATA_LOW_WATER = 512 * KiB;
 const DEFAULT_WINDOW = 256 * KiB;
 const MIN_WINDOW = 64 * KiB;
 const MAX_WINDOW = 2 * 1024 * KiB;

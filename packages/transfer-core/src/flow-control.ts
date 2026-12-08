@@ -38,7 +38,7 @@ export class AdaptiveChunkSizer {
   }
 
   observe(sample: { bufferedAmount: number; waitedMs: number; creditStalled?: boolean }): void {
-    const pressure = sample.creditStalled === true || sample.waitedMs >= 100 || sample.bufferedAmount >= 256 * 1024;
+    const pressure = sample.creditStalled === true || sample.waitedMs >= 100 || sample.bufferedAmount >= 1_500 * 1024;
     if (pressure) {
       this.target = Math.max(Math.min(16_384, this.maximum), Math.floor(this.target / 2));
       this.target = Math.min(this.target, this.maximum);
@@ -65,8 +65,8 @@ export interface CapacityWaitOptions {
 
 export async function waitForCapacity(channel: TransferChannel, frameBytes: number, options: CapacityWaitOptions = {}): Promise<number> {
   if (!Number.isSafeInteger(frameBytes) || frameBytes < 0) throw new RangeError('Frame size must be a nonnegative safe integer');
-  const high = options.highWaterMark ?? 1_048_576;
-  const low = options.lowWaterMark ?? 262_144;
+    const high = options.highWaterMark ?? 2 * 1024 * 1024;
+    const low = options.lowWaterMark ?? 512 * 1024;
   const timeout = options.timeoutMs ?? 30_000;
   if (!Number.isSafeInteger(high) || !Number.isSafeInteger(low) || low < 0 || high <= low || frameBytes > high) throw new RangeError('Invalid backpressure watermarks or frame size');
   if (!Number.isFinite(timeout) || timeout <= 0) throw new RangeError('Wait timeout must be positive');

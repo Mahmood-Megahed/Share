@@ -18,7 +18,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { DownloadLayout, isInsideDirectory, identicalDownload, receiveOrganization, type ReceiveOrganization, type DuplicatePolicy } from '../../signaling/src/disk-storage.js';
-import { downloadToDisk, validateStreamUrl, type DesktopDownload } from './downloads.js';
+import { downloadToDisk, reusableLocalFile, validateStreamUrl, type DesktopDownload } from './downloads.js';
+import { rankedLanIpv4 } from '../../signaling/src/lan-addresses.js';
 
 const quitGuard = new TransferQuitGuard();
 let progressTimer: ReturnType<typeof setTimeout> | undefined;
@@ -231,7 +232,9 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const request: DesktopDownload = { operationId: string(args['operationId'], 200), url: string(args['url']), path: string(args['path']), size: string(args['size'], 20), sha256: string(args['sha256'], 64) };
     if (operations.size >= 4 || operations.has(request.operationId)) throw new Error('Download operation unavailable');
     const url = validateStreamUrl(request.url);
-    const local = url.hostname === '127.0.0.1' && url.port === '8787' ? server?.streams.savedFile(url.pathname.split('/').at(-1) ?? '', Number(url.searchParams.get('fileIndex')), request.sha256) : undefined;
+    const address = server?.http.address();
+    const activePort = address && typeof address !== 'string' ? address.port : 0;
+    const local = reusableLocalFile(url, activePort, rankedLanIpv4(), request.sha256, (token, fileIndex, hash) => server?.streams.savedFile(token, fileIndex, hash));
     if (local && isInsideDirectory(downloads, local)) return { savedPath: local, folderPath: dirname(local), skipped: server?.streams.wasSkipped(url.pathname.split('/').at(-1) ?? '', Number(url.searchParams.get('fileIndex'))) };
     const batchPaths = args['batchPaths'];
     if (batchPaths !== undefined && (!Array.isArray(batchPaths) || batchPaths.length > 4096 || batchPaths.some((path) => typeof path !== 'string'))) throw new Error('Invalid batch paths');

@@ -105,7 +105,6 @@ async function upload(client: SignalingClient, tree: SourceTree, file: FileEntry
     const listener = await LanternStorage.addListener?.('httpProgress', (event) => {
       if (event.operationId !== operationId) return;
       if (event.reconnecting !== undefined) reconnecting(event.reconnecting);
-      if (/^(0|[1-9][0-9]*)$/u.test(event.bytes) && BigInt(event.bytes) <= BigInt(file.size)) progress(BigInt(event.bytes));
     });
     const unpause = pause.subscribe((paused) => { void LanternStorage.setHttpPaused({ operationId, paused }).catch(() => undefined); });
     await pause.wait(signal);
@@ -231,7 +230,7 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
         } else if (nativeSourceHandle(tree.sources[file.fileIndex]!) && client.currentDevices.find((peer) => peer.id === peerId)?.os === 'Android') {
           const source = tree.sources[file.fileIndex]!;
           const single: SourceTree = { manifest: buildManifest([...tree.manifest.entries.filter((entry) => entry.kind === 'directory' && file.path.startsWith(entry.path + '/')), { ...file, fileIndex: 0 }]), sources: [source], close: async () => {} };
-          drop = await createGuestDrop(single, true, false); signal.throwIfAborted();
+          drop = await createGuestDrop(single, true); signal.throwIfAborted();
           if (!drop.sha256 || !/^[0-9a-f]{64}$/u.test(drop.sha256) || !drop.urls[0]) throw new Error('Missing direct-pull SHA-256');
           sha256 = drop.sha256;
           const sourceUrl = drop.urls[0];

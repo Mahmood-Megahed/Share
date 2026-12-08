@@ -12,6 +12,7 @@ import { RateLimiter } from './rate-limit.js';
 import { hasClient, serveClient } from './static.js';
 import { GuestDrops } from './drops.js';
 import { GuestReceives } from './guest-receive.js';
+import { LanSpeedTest } from './lan-speedtest.js';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import { LanStreamManager } from './lan-stream.js';
 import type { DuplicatePolicy, ReceiveOrganization } from './disk-storage.js';
@@ -28,13 +29,14 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
   let closed: Promise<void> | undefined;
   const drops: GuestDrops = new GuestDrops(config, () => http.address());
   const receives = new GuestReceives(config, () => http.address(), options);
+  const speedTest = new LanSpeedTest(config, () => http.address(), (credential, remote) => hub.hasActiveLanSpeedTestCredential(credential, remote));
   const http = createServer({ maxHeaderSize: 8192, requestTimeout: 0, headersTimeout: 15_000 }, (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('X-Frame-Options', 'DENY');
     response.setHeader('Referrer-Policy', 'no-referrer');
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
-    if (receives.handle(request, response) || streams.handle(request, response) || drops.handle(request, response)) return;
+    if (speedTest.handle(request, response) || receives.handle(request, response) || streams.handle(request, response) || drops.handle(request, response)) return;
     const staticRequest = (request.headers.accept ?? '').includes('text/html') || extname(request.url?.split('?')[0] ?? '') !== '';
     if (staticAvailable && staticRequest && request.url !== '/healthz' && request.url !== '/readyz' && request.url !== '/ws' && request.url?.split('?')[0] !== '/api/lan-info' && ['GET', 'HEAD'].includes(request.method ?? '')) {
       void serveClient(request, response); return;

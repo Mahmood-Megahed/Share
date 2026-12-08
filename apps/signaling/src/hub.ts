@@ -1,4 +1,4 @@
-import { randomBytes, randomInt, randomUUID, createHash } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { WebSocket, type RawData } from 'ws';
 import {
@@ -14,7 +14,7 @@ import type { LanStreamManager, StreamEvent } from './lan-stream.js';
 
 type ErrorCode = Extract<ServerMessage, { type: 'error' }>['code'];
 interface Peer {
-  id: string; socket: WebSocket; address: string; localAddress: string; joinedAt: number; lastSeen: number;
+  id: string; socket: WebSocket; address: string; localAddress: string; joinedAt: number; lastSeen: number; lanSpeedTestHash: string;
   device: Device | undefined; room: string | undefined; links: Set<string>; trustHashes: Set<string>; visibility: 'network' | 'trusted';
   visibleIds: Set<string>;
   limiter: RateLimiter; violations: number; awaitingPong: boolean; lastPing: number;
@@ -49,6 +49,15 @@ export class SignalingHub {
     return this.config.discoveryMode === 'lan' && isLocalAddress(peer.address) && (new URL(this.config.publicWsUrl).hostname === 'localhost' || isLocalAddress(new URL(this.config.publicWsUrl).hostname.replace(/^\[|\]$/gu, '')));
   }
 
+  hasActiveLanSpeedTestCredential(value: string, address: string): boolean {
+    if (!/^[A-Za-z0-9_-]{43}$/u.test(value)) return false;
+    const supplied = Buffer.from(tokenHash(value), 'hex');
+    return [...this.peers.values()].some((peer) => {
+      if (!peer.device || peer.address !== address || !peer.lanSpeedTestHash) return false;
+      return timingSafeEqual(supplied, Buffer.from(peer.lanSpeedTestHash, 'hex'));
+    });
+  }
+
   get size(): number { return this.peers.size; }
 
   countAddress(address: string): number {
@@ -60,7 +69,7 @@ export class SignalingHub {
   attach(socket: WebSocket, address: string, localAddress = ''): void {
     const now = Date.now();
     const peer: Peer = {
-      id: randomUUID(), socket, address, localAddress: localAddress.replace(/^::ffff:/u, ''), joinedAt: now, lastSeen: now, device: undefined, room: undefined,
+      id: randomUUID(), socket, address, localAddress: localAddress.replace(/^::ffff:/u, ''), joinedAt: now, lastSeen: now, lanSpeedTestHash: '', device: undefined, room: undefined,
       links: new Set(), trustHashes: new Set(), visibleIds: new Set(), visibility: 'network', limiter: new RateLimiter(80, 1000, 1), violations: 0, awaitingPong: false, lastPing: now,
       relayPendingBytes: 0, relaySources: new Set(), relayBlockedBy: new Set(),
     };
@@ -179,6 +188,8 @@ export class SignalingHub {
     peer.room = room;
     peer.visibility = message.visibility ?? 'network';
     peer.trustHashes = new Set((message.trustedTokens ?? []).map(tokenHash));
+    const lanSpeedTestCredential = randomBytes(32).toString('base64url');
+    peer.lanSpeedTestHash = tokenHash(lanSpeedTestCredential);
     peer.lastSeen = Date.now();
     if (room !== undefined && peer.visibility === 'network') {
       let members = this.rooms.get(room);
@@ -186,7 +197,7 @@ export class SignalingHub {
       members.add(peer.id);
     }
     this.restoreTrustedLinks(peer);
-    this.send(peer, { version: 1, type: 'welcome', self: peer.device, heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS, presenceTimeoutMs: PRESENCE_TIMEOUT_MS, lanRelay: this.relayAllowed(peer), lanStream: !!this.streams && this.relayAllowed(peer) });
+    this.send(peer, { version: 1, type: 'welcome', self: peer.device, heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS, presenceTimeoutMs: PRESENCE_TIMEOUT_MS, lanRelay: this.relayAllowed(peer), lanStream: !!this.streams && this.relayAllowed(peer), lanSpeedTestCredential });
     const devices = this.visible(peer).flatMap((entry) => entry.device === undefined ? [] : [entry.device]);
     this.sendPresence(peer, devices);
     this.broadcastDevice(peer);

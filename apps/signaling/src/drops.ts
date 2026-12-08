@@ -5,7 +5,7 @@ import { ServerResponse, type IncomingMessage } from 'node:http';
 import { isIPv4, type AddressInfo } from 'node:net';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import { byteRange } from './http-range.js';
-import { join } from 'node:path';
+import { join, extname } from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import type { Config } from './config.js';
@@ -23,7 +23,7 @@ function localHost(host: string): boolean {
 }
 interface Drop {
   token: string; ownerToken: string; filename: string; directory: string; path: string; size: number;
-  expiresAt: number; oneTime: boolean; downloads: number; running: number; available: boolean; streams: Set<Readable | ServerResponse>;
+  expiresAt: number; downloads: number; running: number; available: boolean; streams: Set<Readable | ServerResponse>;
 }
 class TooLarge extends Error {}
 
@@ -84,7 +84,7 @@ export class GuestDrops {
     response.end(JSON.stringify(value));
   }
   private status(drop: Drop) {
-    return { token: drop.token, expiresAt: drop.expiresAt, oneTime: drop.oneTime, downloads: drop.downloads, running: drop.available, activeDownloads: drop.running };
+    return { token: drop.token, expiresAt: drop.expiresAt, downloads: drop.downloads, running: drop.available, activeDownloads: drop.running };
   }
   private async remove(drop: Drop): Promise<void> {
     drop.available = false;
@@ -120,7 +120,7 @@ export class GuestDrops {
     if (!download && request.method === 'DELETE') {
       this.entries.delete(token); await this.remove(drop); this.json(response, 200, { revoked: true }); return;
     }
-    if (download && request.method === 'GET') { await this.download(drop, request, response); return; }
+    if (download && ['GET', 'HEAD'].includes(request.method ?? '')) { await this.download(drop, request, response); return; }
     response.setHeader('Allow', download ? 'GET' : 'GET, DELETE');
     this.json(response, 405, { error: 'method_not_allowed' });
   }
@@ -136,8 +136,7 @@ export class GuestDrops {
       if (filename.includes('/') || filename.includes(String.fromCharCode(92))) throw new Error();
       filename = safeDownloadName(filename);
     } catch { this.json(response, 400, { error: 'invalid_filename' }); return; }
-    const once = request.headers['x-one-time'];
-    if (once !== undefined && once !== 'true' && once !== 'false' || request.headers['content-type'] !== 'application/octet-stream') {
+    if (request.headers['content-type'] !== 'application/octet-stream') {
       this.json(response, 400, { error: 'invalid_upload' }); return;
     }
     const max = this.options.maxBytes ?? MAX_DROP_BYTES;
@@ -161,7 +160,7 @@ export class GuestDrops {
       if (this.stopped) throw new Error('Stopped');
       const token = randomBytes(24).toString('base64url');
       const drop: Drop = { token, ownerToken: randomBytes(24).toString('base64url'), filename, directory, path, size, expiresAt: this.now() + DROP_TTL_MS,
-        oneTime: once === 'true', downloads: 0, running: 0, available: true, streams: new Set() };
+        downloads: 0, running: 0, available: true, streams: new Set() };
       this.entries.set(token, drop);
       this.json(response, 201, { ...this.status(drop), ownerToken: drop.ownerToken, url: `${urls[0]}/drop/${token}`, urls: urls.map((url) => `${url}/drop/${token}`) });
     } catch (error) {
@@ -171,27 +170,25 @@ export class GuestDrops {
     } finally { request.off('aborted', aborted); this.active.delete(request); this.active.delete(limiter); }
   }
   private async download(drop: Drop, request: IncomingMessage, response: ServerResponse): Promise<void> {
-    if (!drop.available || drop.oneTime && drop.running > 0) { this.json(response, 404, { error: 'not_found' }); return; }
+    if (!drop.available) { this.json(response, 404, { error: 'not_found' }); return; }
+    request.socket.setNoDelay(true);
     const range = byteRange(request.headers.range, drop.size);
     if (range === null) { response.writeHead(416, { 'Content-Range': `bytes */${drop.size}`, 'Content-Length': '0', 'Accept-Ranges': 'bytes' }); response.end(); return; }
-    drop.running += 1;
-    const source = createReadStream(drop.path, range ? { start: range.start, end: range.end } : {});
-    this.active.add(source); this.active.add(response); drop.streams.add(source); drop.streams.add(response);
     const fallback = drop.filename.replace(/[^\x20-\x7e]|["\\;]/gu, '_');
     const encoded = encodeURIComponent(drop.filename).replace(/['()*]/gu, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
-    response.writeHead(range ? 206 : 200, { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${range.start}-${range.end}/${drop.size}` } : {}), 'Content-Type': 'application/octet-stream', 'Content-Length': range ? range.end - range.start + 1 : drop.size,
+    const length = range ? range.end - range.start + 1 : drop.size;
+    response.writeHead(range ? 206 : 200, { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${range.start}-${range.end}/${drop.size}` } : {}), 'Content-Type': extname(drop.filename).toLowerCase() === '.apk' ? 'application/vnd.android.package-archive' : 'application/octet-stream', 'Content-Length': length,
       'Content-Disposition': `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`,
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' });
-    const length = range ? range.end - range.start + 1 : drop.size;
-    let sent = 0, released = false, completed = false;
+    if (request.method === 'HEAD') { response.end(); return; }
+    drop.running += 1;
+    const source = createReadStream(drop.path, { ...(range ? { start: range.start, end: range.end } : {}), highWaterMark: 256 * 1024 });
+    this.active.add(source); this.active.add(response); drop.streams.add(source); drop.streams.add(response);
+    let sent = 0, released = false;
     const release = () => {
       if (released) return;
       released = true; drop.running -= 1;
-      completed = response.writableFinished && sent === length;
-      if (completed && (!range || range.end === drop.size - 1)) {
-        drop.downloads += 1;
-        if (drop.oneTime) drop.available = false;
-      }
+      if (response.writableFinished && sent === length && (!range || range.end === drop.size - 1)) drop.downloads += 1;
       this.active.delete(response); drop.streams.delete(response);
       source.unpipe(response); source.destroy();
     };
@@ -199,17 +196,14 @@ export class GuestDrops {
     response.once('finish', release); response.once('close', release); source.once('error', failed);
     try {
       const done = finished(response);
-      // pipe installs its write listener first, preserving backpressure before this byte counter.
       source.pipe(response);
       source.on('data', (chunk) => {
         sent += Buffer.byteLength(chunk);
-        // Clients may reuse the socket as soon as Content-Length arrives, before file EOF.
         if (sent === length) response.end();
       });
       if (length === 0) response.end();
       await done;
-      if (completed && drop.oneTime && !drop.available) await this.remove(drop);
-    } catch { /* Aborted downloads do not consume a one-time link. */ }
+    } catch { /* An aborted GET leaves the link available until its TTL expires. */ }
     finally {
       release();
       await Promise.allSettled([finished(source)]);

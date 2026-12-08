@@ -160,6 +160,7 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
     presenceTimeoutMs: PositiveIntegerSchema,
     lanRelay: z.boolean().optional(),
     lanStream: z.boolean().optional(),
+    lanSpeedTestCredential: z.string().length(43).regex(/^[A-Za-z0-9_-]{43}$/u).optional(),
   }),
   z.strictObject({
     ...envelope,

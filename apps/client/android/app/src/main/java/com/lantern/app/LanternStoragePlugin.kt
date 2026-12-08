@@ -401,7 +401,6 @@ class LanternStoragePlugin : Plugin() {
                                     if (count < 0) error("Source ended early"); if (count == 0) continue
                                     task.pace(count)
                                     digest.update(buffer, 0, count); sink.write(buffer, 0, count); position += count; task.advanced()
-                                    task.progress?.update(position)
                                 }
                                 sink.flush()
                             }
@@ -551,7 +550,7 @@ class LanternStoragePlugin : Plugin() {
                 guestDrop = null
                 val name = source.name ?: metadata(source.uri).name
                 val rate = call.getInt("bytesPerSecond")?.toLong()?.takeIf { it == 10_000_000L || it == 25_000_000L } ?: 0L
-                val server = LanternGuestDropServer(context, context.contentResolver, source.uri, name, source.size, call.getBoolean("oneTime") == true, rate)
+                val server = LanternGuestDropServer(context, context.contentResolver, source.uri, name, source.size, rate)
                 synchronized(guestLock) {
                     if (destroyed) { server.close(); throw IllegalStateException("Plugin destroyed") }
                     guestDrop = server

@@ -111,6 +111,8 @@ export class SignalingClient implements SignalingPort {
   private self: Device | undefined;
   private relayEnabled = false;
   private streamEnabled = false;
+  private speedTestToken: string | undefined;
+  get lanSpeedTestCredential(): string | undefined { return this.status === 'online' ? this.speedTestToken : undefined; }
   get lanStreamAvailable(): boolean { return this.streamEnabled && this.status === 'online'; }
   private readonly binarySubscribers = new Set<Callback<ArrayBuffer>>();
   get lanRelayAvailable(): boolean { return this.relayEnabled && this.status === 'online'; }
@@ -162,7 +164,7 @@ export class SignalingClient implements SignalingPort {
     this.clearTimers();
     this.detach();
     const socket = this.socket; this.socket = undefined;
-    this.self = undefined; this.retryAfterMs = 0;
+    this.self = undefined; this.speedTestToken = undefined; this.retryAfterMs = 0;
     if (socket && socket.readyState < 2) this.closeSocket(socket, 1000, 'Client stopped');
     this.devices.clear(); this.setStatus('stopped'); this.publishDevices();
   }
@@ -263,6 +265,7 @@ export class SignalingClient implements SignalingPort {
       const host = new URL(this.endpoint).hostname;
       this.relayEnabled = message.lanRelay === true && (isLocalhost(host) || isPrivateLanIp(host));
       this.streamEnabled = message.lanStream === true && (isLocalhost(host) || isPrivateLanIp(host));
+      this.speedTestToken = message.lanSpeedTestCredential;
       this.self = message.self; this.profile = { name: message.self.name, type: message.self.type, os: message.self.os }; this.attempts = 0;
       clearTimeout(this.registrationTimer); this.registrationTimer = undefined;
       // Trust may have changed while the registration reply was in flight.

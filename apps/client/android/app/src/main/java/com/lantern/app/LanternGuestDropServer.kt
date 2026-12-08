@@ -18,8 +18,9 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -30,7 +31,6 @@ class LanternGuestDropServer(
     private val uri: Uri,
     name: String,
     private val size: Long,
-    private val oneTime: Boolean,
     private val bytesPerSecond: Long = 0L,
     private val stallMs: Long = 12_000L,
 ) : Closeable {
@@ -39,12 +39,11 @@ class LanternGuestDropServer(
     }
     private val expiresAt = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)
     private val stopped = AtomicBoolean(false)
-    private val downloading = AtomicBoolean(false)
     private val pacingWake = java.util.concurrent.CountDownLatch(1)
     private val downloads = AtomicInteger(0)
     private val connections = ConcurrentHashMap.newKeySet<Socket>()
     private val streams = ConcurrentHashMap.newKeySet<InputStream>()
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = ThreadPoolExecutor(4, 4, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(4), { task -> Thread(task, "LanShare-guest-drop") }, ThreadPoolExecutor.AbortPolicy())
     private val expiry = java.util.concurrent.ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     private val filename = name.filterNot { Character.isISOControl(it) }.replace('/', '_').replace('\\', '_').take(180).ifBlank { "download" }
     private val addresses = wifiAddresses()
@@ -79,16 +78,25 @@ class LanternGuestDropServer(
         while (!stopped.get()) {
             try {
                 val socket = server.accept()
+                socket.tcpNoDelay = true
                 connections.add(socket)
                 if (stopped.get()) { connections.remove(socket); socket.close(); break }
-                socket.use { serve(it) }
-                connections.remove(socket)
+                try {
+                    worker.execute {
+                        try { socket.use { serve(it) } }
+                        finally { connections.remove(socket) }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    connections.remove(socket); socket.close()
+                }
             } catch (_: java.net.SocketTimeoutException) { /* Check stop between accepts. */ }
             catch (_: Exception) { if (stopped.get()) break }
         }
     }
 
     private fun serve(socket: Socket) {
+        var transferLocks: LanternTransferLocks? = null
+        var progress: LanternHttpProgress? = null
         try {
             socket.soTimeout = 5000
             val input = socket.getInputStream()
@@ -98,84 +106,87 @@ class LanternGuestDropServer(
                 if (value < 0) return
                 request.append(value.toChar())
             }
-            val first = request.toString().substringBefore("\r\n").split(' ')
+            val lines = request.toString().split("\r\n")
+            val first = lines.firstOrNull()?.split(' ') ?: emptyList()
+            val method = first.getOrNull(0)
             val remote = socket.inetAddress
             val local = remote is Inet4Address && privateIpv4(remote.hostAddress ?: "")
-            if (!local || !request.endsWith("\r\n\r\n") || first.size != 3 || first[0] != "GET" || first[1] != "/drop/$token" || stopped.get() || System.currentTimeMillis() >= expiresAt || !downloading.compareAndSet(false, true)) {
+            if (!local || !request.endsWith("\r\n\r\n") || first.size != 3 || method !in setOf("GET", "HEAD") || first[1] != "/drop/$token" || stopped.get() || System.currentTimeMillis() >= expiresAt) {
                 socket.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 return
             }
-            var transferLocks: LanternTransferLocks? = null
-            var progress: LanternHttpProgress? = null
+            val ranges = lines.drop(1).filter { it.substringBefore(':').equals("Range", ignoreCase = true) }
+            val rawRange = ranges.singleOrNull()?.substringAfter(':')?.trim()
+            val range = rawRange?.takeUnless { size == 0L && it == "bytes=0-" }
+            val match = range?.let { Regex("bytes=([0-9]*)-([0-9]*)").matchEntire(it) }
+            val start = match?.groupValues?.get(1)?.takeIf { it.isNotEmpty() }
+            val last = match?.groupValues?.get(2)?.takeIf { it.isNotEmpty() }
+            val suffix = if (start == null) last?.toLongOrNull() else null
+            val offset = if (range == null) 0L else if (start != null) start.toLongOrNull() else suffix?.takeIf { it > 0 }?.let { maxOf(0L, size - it) }
+            val end = if (size == 0L) -1L else if (range == null || start == null || last == null) size - 1 else last.toLongOrNull()?.let { minOf(it, size - 1) }
+            if (offset == null || end == null || ranges.size > 1 || range != null && (offset >= size || end < offset)) {
+                socket.getOutputStream().write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                return
+            }
+            val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20").replace("*", "%2A")
+            val fallback = filename.map { if (it.code in 32..126 && it !in "\"\\;") it else '_' }.joinToString("")
+            val status = if (range == null) "200 OK" else "206 Partial Content"
+            val rangeHeader = if (range == null) "" else "Content-Range: bytes $offset-$end/$size\r\n"
+            val mime = if (filename.endsWith(".apk", ignoreCase = true)) "application/vnd.android.package-archive" else "application/octet-stream"
+            val length = if (size == 0L) 0L else end - offset + 1
+            val header = "HTTP/1.1 $status\r\nAccept-Ranges: bytes\r\nX-LanShare-SHA256: $sha256\r\n${rangeHeader}Content-Type: $mime\r\nContent-Length: $length\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+            val output = socket.getOutputStream()
+            output.write(header.toByteArray(Charsets.US_ASCII))
+            if (method == "HEAD") return
+            transferLocks = LanternTransferLocks(context)
+            progress = LanternHttpProgress(context, filename, size, { close() })
+            val source = resolver.openInputStream(uri) ?: return
+            streams.add(source)
             try {
-                val ranges = request.toString().split("\r\n").drop(1).filter { it.substringBefore(':').equals("Range", ignoreCase = true) }
-                val rawRange = ranges.singleOrNull()?.substringAfter(':')?.trim()
-                val range = rawRange?.takeUnless { size == 0L && it == "bytes=0-" }
-                val match = range?.let { Regex("bytes=([0-9]*)-([0-9]*)").matchEntire(it) }
-                val first = match?.groupValues?.get(1)?.takeIf { it.isNotEmpty() }
-                val last = match?.groupValues?.get(2)?.takeIf { it.isNotEmpty() }
-                val suffix = if (first == null) last?.toLongOrNull() else null
-                val offset = if (range == null) 0L else if (first != null) first.toLongOrNull() else suffix?.takeIf { it > 0 }?.let { maxOf(0L, size - it) }
-                val end = if (range == null || first == null || last == null) size - 1 else last.toLongOrNull()?.let { minOf(it, size - 1) }
-                if (offset == null || end == null || ranges.size > 1 || range != null && (offset >= size || end < offset)) {
-                    socket.getOutputStream().write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                    return
-                }
-                transferLocks = LanternTransferLocks(context)
-                progress = LanternHttpProgress(context, filename, size, { close() })
-                val source = resolver.openInputStream(uri) ?: return
-                streams.add(source)
-                try {
-                    source.use { stream ->
-                        if (stopped.get()) return
-                        val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20").replace("*", "%2A")
-                        val fallback = filename.map { if (it.code in 32..126 && it !in "\"\\;") it else '_' }.joinToString("")
-                        val status = if (range == null) "200 OK" else "206 Partial Content"
-                        val rangeHeader = if (range == null) "" else "Content-Range: bytes $offset-$end/$size\r\n"
-                        val header = "HTTP/1.1 $status\r\nAccept-Ranges: bytes\r\nX-LanShare-SHA256: $sha256\r\n${rangeHeader}Content-Type: application/octet-stream\r\nContent-Length: ${if (size == 0L) 0L else end - offset + 1}\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
-                        val output = socket.getOutputStream()
-                        output.write(header.toByteArray(Charsets.US_ASCII))
-                        val buffer = ByteArray(64 * 1024)
-                        val digest = MessageDigest.getInstance("SHA-256")
-                        var skipped = 0L
-                        while (skipped < offset) {
-                            check(!stopped.get())
-                            val count = stream.read(buffer, 0, minOf(offset - skipped, buffer.size.toLong()).toInt())
-                            check(count >= 0) { "Source ended early" }; if (count == 0) continue
-                            digest.update(buffer, 0, count); skipped += count
-                        }
-                        val progressedAt = java.util.concurrent.atomic.AtomicLong(SystemClock.elapsedRealtime())
-                        val watchdog = expiry.scheduleAtFixedRate({
-                            if (SystemClock.elapsedRealtime() - progressedAt.get() >= stallMs) runCatching { socket.close() }
-                        }, stallMs, minOf(stallMs, 250L), TimeUnit.MILLISECONDS)
-                        var availableAt = 0L
-                        try {
-                            var remaining = if (size == 0L) 0L else end - offset + 1
-                            while (remaining > 0 && !stopped.get()) {
-                                val count = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
-                                if (count < 0) return
-                                if (count == 0) continue
-                                digest.update(buffer, 0, count)
-                                if (bytesPerSecond > 0) {
-                                    val now = SystemClock.elapsedRealtimeNanos()
-                                    availableAt = maxOf(now, availableAt) + count.toLong() * 1_000_000_000L / bytesPerSecond
-                                    pacingWake.await(maxOf(0L, availableAt - now), TimeUnit.NANOSECONDS)
-                                    check(!stopped.get())
-                                }
-                                output.write(buffer, 0, count); progressedAt.set(SystemClock.elapsedRealtime())
-                                remaining -= count
-                                progress?.update(end + 1 - remaining)
-                            }
-                            if (remaining == 0L && end == size - 1 && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
-                                output.flush()
-                                downloads.incrementAndGet()
-                                if (oneTime) close()
-                            }
-                        } finally { watchdog.cancel(false) }
+                source.use { stream ->
+                    if (stopped.get()) return
+                    val buffer = ByteArray(256 * 1024)
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var skipped = 0L
+                    while (skipped < offset) {
+                        check(!stopped.get())
+                        val count = stream.read(buffer, 0, minOf(offset - skipped, buffer.size.toLong()).toInt())
+                        check(count >= 0) { "Source ended early" }; if (count == 0) continue
+                        digest.update(buffer, 0, count); skipped += count
                     }
-                } finally { streams.remove(source) }
-            } finally { try { progress?.close(); transferLocks?.close() } finally { downloading.set(false) } }
-        } finally { connections.remove(socket) }
+                    val progressedAt = java.util.concurrent.atomic.AtomicLong(SystemClock.elapsedRealtime())
+                    val watchdog = expiry.scheduleAtFixedRate({
+                        if (SystemClock.elapsedRealtime() - progressedAt.get() >= stallMs) runCatching { socket.close() }
+                    }, stallMs, minOf(stallMs, 250L), TimeUnit.MILLISECONDS)
+                    var availableAt = 0L
+                    try {
+                        var remaining = length
+                        while (remaining > 0 && !stopped.get()) {
+                            val count = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                            if (count < 0) return
+                            if (count == 0) continue
+                            digest.update(buffer, 0, count)
+                            if (bytesPerSecond > 0) {
+                                val now = SystemClock.elapsedRealtimeNanos()
+                                availableAt = maxOf(now, availableAt) + count.toLong() * 1_000_000_000L / bytesPerSecond
+                                pacingWake.await(maxOf(0L, availableAt - now), TimeUnit.NANOSECONDS)
+                                check(!stopped.get())
+                            }
+                            output.write(buffer, 0, count); progressedAt.set(SystemClock.elapsedRealtime())
+                            remaining -= count
+                            progress?.update(offset + length - remaining)
+                        }
+                        if (remaining == 0L && range == null && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
+                            output.flush()
+                            downloads.incrementAndGet()
+                        }
+                    } finally { watchdog.cancel(false) }
+                }
+            } finally { streams.remove(source) }
+        } finally {
+            try { progress?.close() } finally { transferLocks?.close() }
+            connections.remove(socket)
+        }
     }
 
     override fun close() {

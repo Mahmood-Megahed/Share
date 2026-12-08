@@ -1,6 +1,7 @@
 import type * as OsModule from 'node:os';
 import type * as FsModule from 'node:fs';
 import type * as FsPromisesModule from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { createServer, request, type IncomingHttpHeaders } from 'node:http';
 import { access, mkdtemp } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
@@ -81,25 +82,24 @@ describe('LAN guest drops', () => {
     }
     await expect.poll(async () => (await send(`/api/drops/${upload.json.token}`, 'GET')).json.downloads).toBe(2);
   });
-  it('consumes one-time links on completion and retains status until expiry', async () => {
-    const { send } = await setup(); const upload = await send(undefined, undefined, 'abcd', { 'X-One-Time': 'true' });
-    const dirs = await directories(); const token = upload.json.token;
+  it('keeps links reusable after successful downloads and through their TTL', async () => {
+    const { send } = await setup(); const upload = await send(undefined, undefined, 'abcd');
+    const token = upload.json.token;
     expect((await send(`/drop/${token}`, 'GET')).status).toBe(200);
     await expect.poll(async () => (await send(`/api/drops/${token}`, 'GET')).json.activeDownloads).toBe(0);
-    expect((await send(`/api/drops/${token}`, 'GET')).json).toMatchObject({ downloads: 1, running: false, activeDownloads: 0, oneTime: true });
-    expect((await send(`/drop/${token}`, 'GET')).status).toBe(404); await absent(dirs);
+    expect((await send(`/api/drops/${token}`, 'GET')).json).toMatchObject({ downloads: 1, running: true, activeDownloads: 0 });
+    expect((await send(`/drop/${token}`, 'GET')).status).toBe(200);
   });
-  it('does not consume an interrupted download and excludes concurrent one-time downloads', async () => {
-    const { send, port } = await setup(); const upload = await send(undefined, undefined, 'abcd', { 'X-One-Time': 'true' });
+  it('keeps links available through interrupted and concurrent downloads', async () => {
+    const { send, port } = await setup(); const upload = await send(undefined, undefined, 'abcd');
     const source = new PassThrough();
     vi.mocked(createReadStream).mockReturnValueOnce(source as unknown as ReturnType<typeof createReadStream>);
     const req = request({ host: '127.0.0.1', port, path: `/drop/${upload.json.token}` });
     req.on('error', () => undefined); req.end();
     await expect.poll(async () => (await send(`/api/drops/${upload.json.token}`, 'GET')).json.activeDownloads).toBe(1);
-    expect((await send(`/drop/${upload.json.token}`, 'GET')).status).toBe(404);
+    expect((await send(`/drop/${upload.json.token}`, 'GET')).status).toBe(200);
     req.destroy();
     await expect.poll(async () => (await send(`/api/drops/${upload.json.token}`, 'GET')).json.activeDownloads).toBe(0);
-    expect((await send(`/api/drops/${upload.json.token}`, 'GET')).json.downloads).toBe(0);
     expect(source.destroyed).toBe(true);
     expect((await send(`/drop/${upload.json.token}`, 'GET')).status).toBe(200);
   });
@@ -132,7 +132,7 @@ describe('LAN guest drops', () => {
   });
   it('rejects malformed metadata and DNS rebinding hosts', async () => {
     const { send } = await setup();
-    for (const headers of [{ 'X-Filename': '%' }, { 'X-One-Time': 'yes' }, { 'Content-Type': 'text/plain' }]) expect((await send(undefined, undefined, '', headers)).status).toBe(400);
+    for (const headers of [{ 'X-Filename': '%' }, { 'Content-Type': 'text/plain' }]) expect((await send(undefined, undefined, '', headers)).status).toBe(400);
     expect((await send(undefined, undefined, '', { Host: 'evil.example' })).status).toBe(403);
     expect((await send(undefined, 'GET')).status).toBe(405);
     expect((await send(undefined, undefined, '', { Origin: 'http://localhost:5173' })).status).toBe(201);
@@ -166,6 +166,35 @@ describe('LAN guest drops', () => {
     const result = await fetch(`http://127.0.0.1:${bound.port}/api/drops`, { method: 'POST', headers: { Origin: `http://127.0.0.1:${bound.port}` } });
     expect(result.status).toBe(503); await result.text();
   });
+});
+
+it('supports Brave download-manager probes, aborted handoff, complete APK download, and ranges', async () => {
+  const { send, port } = await setup();
+  const bytes = Buffer.from('brave-handoff-content');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const upload = await send(undefined, undefined, bytes, { 'X-Filename': 'lantern.apk' });
+  const path = `/drop/${upload.json.token}`;
+  const head = await send(path, 'HEAD', '', { Origin: undefined });
+  expect(head.status).toBe(200);
+  expect(head.headers['content-length']).toBe(String(bytes.length));
+  expect(head.headers['accept-ranges']).toBe('bytes');
+  expect(head.headers['content-type']).toBe('application/vnd.android.package-archive');
+  expect(head.headers['content-disposition']).toContain("filename*=UTF-8''lantern.apk");
+  const source = new PassThrough();
+  vi.mocked(createReadStream).mockReturnValueOnce(source as unknown as ReturnType<typeof createReadStream>);
+  const aborted = request({ host: '127.0.0.1', port, path });
+  aborted.on('error', () => undefined); aborted.end();
+  await expect.poll(async () => (await send(`/api/drops/${upload.json.token}`, 'GET')).json.activeDownloads).toBe(1);
+  aborted.destroy();
+  await expect.poll(async () => (await send(`/api/drops/${upload.json.token}`, 'GET')).json.activeDownloads).toBe(0);
+  expect((await send(path, 'GET', '', { Origin: undefined })).body).toEqual(bytes);
+  const range = await send(path, 'GET', '', { Origin: undefined, Range: 'bytes=6-12' });
+  expect(range.status).toBe(206);
+  expect(range.body).toEqual(bytes.subarray(6, 13));
+  expect(range.headers['content-range']).toBe(`bytes 6-12/${bytes.length}`);
+  expect(range.headers['content-length']).toBe('7');
+  expect(createHash('sha256').update(bytes).digest('hex')).toBe(digest);
+  expect((await send(path, 'GET', '', { Origin: undefined })).status).toBe(200);
 });
 
 it.each([
@@ -232,26 +261,8 @@ it('revokes a download after Content-Length bytes arrive before the file emits E
   expect((await send(`/api/drops/${uploaded.json.token}`, 'DELETE')).status).toBe(200);
   expect(source.destroyed).toBe(true);
 });
-it('releases a one-time preview at response completion before delayed file EOF', async () => {
-  const { send } = await setup(); const uploaded = await send(undefined, undefined, 'abcdefgh', { 'X-One-Time': 'true' });
-  const source = new PassThrough(); source.write('abc');
-  vi.mocked(createReadStream).mockReturnValueOnce(source as unknown as ReturnType<typeof createReadStream>);
-  expect((await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: 'bytes=0-2' })).body.toString()).toBe('abc');
-  expect((await send(`/api/drops/${uploaded.json.token}`, 'GET')).json).toMatchObject({ activeDownloads: 0, running: true, downloads: 0 });
-  expect((await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: 'bytes=3-' })).body.toString()).toBe('defgh');
-});
 it('does not advertise virtual adapters even when they precede physical Wi-Fi', async () => {
   const { rankedLanIpv4 } = await import('../src/lan-addresses.js');
   const nic = (address: string) => [{ address, family: 'IPv4', internal: false }] as OsModule.NetworkInterfaceInfo[];
   expect(rankedLanIpv4({ 'vEthernet (WSL)': nic('172.20.0.1'), 'Hyper-V': nic('192.168.50.1'), 'VPN adapter': nic('10.0.0.1'), WireGuard: nic('10.1.0.1'), 'Wi-Fi': nic('192.168.1.10'), Ethernet: nic('10.2.0.5') })).toEqual(['192.168.1.10', '10.2.0.5']);
-});
-
-it('retains a one-time guest drop after a bounded preview and revokes after the resumed tail', async () => {
-  const { send } = await setup(); const uploaded = await send(undefined, undefined, 'abcdefgh', { 'X-One-Time': 'true' });
-  expect((await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: 'bytes=0-2' })).body.toString()).toBe('abc');
-  expect((await send(`/api/drops/${uploaded.json.token}`, 'GET')).json).toMatchObject({ running: true, downloads: 0 });
-  expect((await send(`/drop/${uploaded.json.token}`, 'GET', '', { Range: 'bytes=3-' })).body.toString()).toBe('defgh');
-  await expect.poll(async () => (await send(`/drop/${uploaded.json.token}`, 'GET')).status).toBe(404);
-  await expect.poll(async () => (await send(`/api/drops/${uploaded.json.token}`, 'GET')).json.activeDownloads).toBe(0);
-  await absent(await directories());
 });

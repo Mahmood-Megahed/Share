@@ -59,7 +59,7 @@ export interface ClientModel {
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
   setDeviceTrusted?(deviceId: string, trusted: boolean): void;
   setPreferLocalTcp?(value: boolean): void;
-  setConnectionMode?(value: ConnectionMode): void; recoverLan?(): void; rescanLan?(): void; hostOfflineRoom?(): void;
+  setConnectionMode?(value: ConnectionMode): void; recoverLan?(): void; rescanLan?(): void; hostOfflineRoom?(): void; testLanSpeed?(): Promise<{ megabytesPerSecond: number; latencyMs: number }>;
   setVisibility(value: 'network' | 'trusted'): void; setServerUrl(value: string): boolean; forgetTrusted(token: string): void; clearHistory(): void;
 }
 export interface PlatformAdapter {
@@ -369,6 +369,29 @@ export class ClientRuntime implements ClientModel {
       this.selection = undefined;
       if (endpoint && endpoint !== this.endpoint && !this.busy()) { this.stop(); this.connectSignaling(endpoint); }
     }).catch(() => { if (this.selection === selection) this.selection = undefined; });
+  }
+  async testLanSpeed(): Promise<{ megabytesPerSecond: number; latencyMs: number }> {
+    const credential = this.client?.lanSpeedTestCredential;
+    if (!credential || this.snapshot.connectionRoute !== 'lan' || this.busy()) throw new Error('LAN speed test unavailable');
+    const url = new URL('/api/lan-speedtest', this.snapshot.serverUrl.replace(/^ws/u, 'http'));
+    const signal = AbortSignal.timeout(30_000);
+    const request = async (bytes: number): Promise<number> => {
+      url.searchParams.set('bytes', String(bytes));
+      const response = await fetch(url, { cache: 'no-store', credentials: 'omit', headers: { 'X-LanShare-Credential': credential }, signal });
+      if (!response.ok || !response.body) throw new Error('LAN speed test failed');
+      const reader = response.body.getReader();
+      let received = 0;
+      try { for (;;) { const chunk = await reader.read(); if (chunk.done) break; received += chunk.value.byteLength; } }
+      finally { reader.releaseLock(); }
+      if (received !== bytes) throw new Error('Incomplete LAN speed test');
+      return received;
+    };
+    const pingStart = performance.now();
+    await request(0);
+    const latencyMs = performance.now() - pingStart;
+    const started = performance.now();
+    const bytes = await request(8 * 1024 * 1024);
+    return { megabytesPerSecond: bytes / 1_000_000 / (Math.max(0.001, performance.now() - started) / 1000), latencyMs };
   }
   rescanLan(): void { if (this.client?.connectionStatus === 'online') return; if (this.busy()) { this.patch({ problem: 'busy' }); return; } this.stop(); this.start(); }
   rename(value: string): void {
