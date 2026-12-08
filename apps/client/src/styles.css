@@ -30,3 +30,47 @@
 
 .queue-copy{flex:1;display:grid;gap:6px}.queue-peer{font-size:11px;color:var(--muted)}.queue-label{display:flex;align-items:center;gap:10px;min-inline-size:0}.queue-label>bdi{flex:1}.min-w-0{min-inline-size:0}.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.shrink-0{flex-shrink:0}.queue-label .status-badge{white-space:nowrap}
 .transfer-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-block-start:18px;flex-wrap:nowrap}.transfer-actions button{white-space:nowrap;min-block-size:44px;padding-inline:18px;flex:none}.file-counter{flex:none;background:var(--surface-2);border:1px solid var(--line);border-radius:7px;padding:5px 8px;color:var(--text);font-variant-numeric:tabular-nums}.current-file>span{min-inline-size:0}.current-file>svg{flex:none}.completed-file-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-block-start:14px}.completed-file-actions button{min-block-size:44px;padding-inline:14px;font-size:12px}.completed-file-list{max-block-size:260px;overflow-y:auto;overscroll-behavior:contain}.completed-file-list .received-file>.primary-button{flex:none;min-block-size:40px;padding-inline:16px;font-size:12px}.completed-file-list bdi{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.shortcut-list{list-style:none;padding:0;display:grid;gap:9px;margin-block:14px 0;font-size:11px}.shortcut-list li{display:flex;align-items:baseline;gap:14px;justify-content:space-between}.shortcut-list kbd{flex:none;font-family:inherit;color:var(--text)}.shortcut-list span{color:var(--muted);text-align:end;overflow-wrap:anywhere}.clipboard-send-bar{display:flex;margin-block:12px}.clipboard-send-bar button{inline-size:100%;overflow-wrap:anywhere}.transfer-panel>div:first-child>div{min-inline-size:0}.transfer-panel h3{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:root{--ease-spring:cubic-bezier(.22,1,.36,1);--ease-snappy:cubic-bezier(.2,.8,.2,1);--dur-fast:150ms;--dur-base:220ms;--dur-slow:320ms}
+button,a,.device-card,.history-item,.queue-label .status-badge,.panel-tabs button,.visibility-toggle input,.visibility-toggle input::after,.progress-track>div{transition-duration:var(--dur-base);transition-timing-function:var(--ease-snappy)}
+button:active:not(:disabled),.device-card:active{transform:scale(.985)}
+button.device-card{transition:transform var(--dur-fast) var(--ease-spring),border-color var(--dur-base) var(--ease-snappy),box-shadow var(--dur-base) var(--ease-snappy),background-color var(--dur-base) var(--ease-snappy)}
+@media(hover:hover){button.device-card:hover,.selectable-peer:hover{transform:translateY(-2px);box-shadow:0 8px 22px color-mix(in srgb,var(--accent) 12%,transparent)}}
+.device-grid>div{animation:device-enter var(--dur-slow) var(--ease-spring) both}
+.device-grid>div:nth-child(2){animation-delay:45ms}.device-grid>div:nth-child(3){animation-delay:90ms}.device-grid>div:nth-child(4){animation-delay:135ms}
+.transfer-panel,.history-item,.device-card{transition:transform var(--dur-base) var(--ease-spring),opacity var(--dur-base) var(--ease-snappy),border-color var(--dur-base) var(--ease-snappy),background-color var(--dur-base) var(--ease-snappy)}
+.transfer-panel{animation:card-enter var(--dur-slow) var(--ease-spring) both}
+.progress-track>div{transform-origin:left center;transition:transform var(--dur-base) var(--ease-snappy)}
+[dir='rtl'] .progress-track>div{transform-origin:right center}
+.progress-active>div::after{opacity:.65;filter:blur(1px)}
+.transfer-complete .transfer-icon{animation:check-ring var(--dur-slow) var(--ease-spring) both}
+.panel-tabs button{transition:background-color var(--dur-base) var(--ease-snappy),color var(--dur-base) var(--ease-snappy),box-shadow var(--dur-base) var(--ease-snappy),transform var(--dur-fast) var(--ease-spring)}
+[role='tabpanel']>.pair-display{animation:tab-enter var(--dur-base) var(--ease-spring) both}
+.diagnostics-card>summary{transition:color var(--dur-fast) var(--ease-snappy)}
+.diagnostics-card[open]>:not(summary){animation:accordion-enter var(--dur-base) var(--ease-spring) both}
+.completed-file-list{animation:accordion-enter var(--dur-base) var(--ease-spring) both}
+.drop-overlay{animation:drop-frame 1.4s ease-in-out infinite alternate}
+.drop-overlay svg{animation:float-icon 1.8s var(--ease-spring) infinite alternate}
+.live-dot{animation:live-pulse 1.8s ease-out infinite}
+.completion-toast{animation:toast-enter var(--dur-base) var(--ease-spring) both}
+.motion-presence-exit .completion-toast{animation:toast-exit var(--dur-fast) var(--ease-snappy) both}
+dialog[open] .sheet-content{animation:sheet-enter var(--dur-slow) var(--ease-spring) both}
+dialog[data-closing='true'] .sheet-content{animation:sheet-exit var(--dur-fast) var(--ease-snappy) both}
+dialog[open]::backdrop{animation:backdrop-enter var(--dur-base) var(--ease-snappy) both}
+dialog[data-closing='true']::backdrop{animation:backdrop-exit var(--dur-fast) var(--ease-snappy) both}
+.motion-presence-exit dialog[open] .sheet-content{animation:sheet-exit var(--dur-fast) var(--ease-snappy) both}
+.motion-presence-exit dialog[open]::backdrop{animation:backdrop-exit var(--dur-fast) var(--ease-snappy) both}
+@keyframes sheet-enter{from{opacity:0;transform:translateY(14px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes sheet-exit{to{opacity:0;transform:translateY(8px) scale(.985)}}
+@keyframes backdrop-enter{from{opacity:0;backdrop-filter:blur(0)}to{opacity:1;backdrop-filter:blur(7px)}}
+@keyframes backdrop-exit{to{opacity:0;backdrop-filter:blur(0)}}
+@keyframes toast-enter{from{opacity:0;transform:translate3d(0,12px,0) scale(.98)}to{opacity:1;transform:translate3d(0,0,0) scale(1)}}
+@keyframes toast-exit{to{opacity:0;transform:translate3d(0,8px,0) scale(.98)}}
+@keyframes device-enter{from{opacity:0;transform:translate3d(0,10px,0)}to{opacity:1;transform:translate3d(0,0,0)}}
+@keyframes card-enter{from{opacity:0;transform:translate3d(0,8px,0) scale(.99)}to{opacity:1;transform:translate3d(0,0,0) scale(1)}}
+@keyframes tab-enter{from{opacity:0;transform:translate3d(0,6px,0)}to{opacity:1;transform:translate3d(0,0,0)}}
+@keyframes accordion-enter{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+@keyframes drop-frame{from{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 16%,transparent)}to{box-shadow:0 0 0 9px color-mix(in srgb,var(--accent) 0%,transparent)}}
+@keyframes float-icon{to{transform:translateY(-6px)}}
+@keyframes live-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 28%,transparent)}50%{box-shadow:0 0 0 5px color-mix(in srgb,var(--accent) 0%,transparent)}}
+@keyframes check-ring{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 35%,transparent);transform:scale(.92)}70%{box-shadow:0 0 0 8px transparent;transform:scale(1.04)}100%{box-shadow:0 0 0 0 transparent;transform:scale(1)}}
+@media(prefers-reduced-motion:reduce){:root{--dur-fast:0ms;--dur-base:0ms;--dur-slow:0ms}*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}

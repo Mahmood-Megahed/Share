@@ -16,6 +16,7 @@ import { createGuestDrop, type DropSession } from './guest-drop';
 import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BackNavigationStack } from './back-navigation';
+import { useAnimatedPresence } from './use-animated-presence';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import { ArrowUpRight, Check, File as FileIcon, Folder, Globe, Laptop, LoaderCircle, Monitor, Moon, Pencil, Radio, Settings2, ShieldCheck, Smartphone, Sun, Tablet, Wifi, X } from 'lucide-react';
 import type { Device } from '@lantern/client-sdk';
@@ -42,16 +43,31 @@ export function DeviceIcon({ type, size = 26 }: { type: Device['type']; size?: n
   return <Icon size={size} strokeWidth={1.5} aria-hidden='true' />;
 }
 const SheetStack = createContext<BackNavigationStack | null>(null);
+function AnimatedPresence({ open, children }: { open: boolean; children: ReactNode }) {
+  const { present, phase } = useAnimatedPresence(open);
+  const [lastChildren, setLastChildren] = useState(children);
+  useEffect(() => { if (open) setLastChildren(children); }, [children, open]);
+  return present ? <div className={`motion-presence motion-presence-${phase}`}>{lastChildren}</div> : null;
+}
 function Sheet({ title, children, onClose, staging = false }: { title: string; children: ReactNode; onClose: () => void; staging?: boolean }) {
   const stack = useContext(SheetStack);
   const ref = useRef<HTMLDialogElement>(null);
   const suppressClose = useRef(false);
+  const closeTimer = useRef<number | undefined>(undefined);
+  const [closing, setClosing] = useState(false);
+  const dismiss = () => {
+    if (closeTimer.current !== undefined) return;
+    const instant = navigator.userAgent.includes('jsdom') || !('onanimationend' in window) || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (instant) { ref.current?.close(); return; }
+    setClosing(true);
+    closeTimer.current = window.setTimeout(() => ref.current?.close(), 220);
+  };
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       const dialogs = document.querySelectorAll('dialog[open]');
       if ((stack?.dropTarget ?? dialogs[dialogs.length - 1]) !== ref.current) return;
-      event.preventDefault(); event.stopImmediatePropagation(); ref.current?.close();
+      event.preventDefault(); event.stopImmediatePropagation(); dismiss();
     };
     document.addEventListener('keydown', escape, true);
     return () => document.removeEventListener('keydown', escape, true);
@@ -62,17 +78,17 @@ function Sheet({ title, children, onClose, staging = false }: { title: string; c
     if (!dialog) return;
     suppressClose.current = false; dialog.showModal();
     const unregister = stack?.register(dialog, staging);
-    return () => { unregister?.(); if (dialog.open) { suppressClose.current = true; dialog.close(); } };
+    return () => { window.clearTimeout(closeTimer.current); unregister?.(); if (dialog.open) { suppressClose.current = true; dialog.close(); } };
   }, [stack, staging]);
-  return <dialog ref={ref} aria-labelledby={id} onClick={(event) => {
+  return <dialog ref={ref} data-closing={closing || undefined} aria-labelledby={id} onClick={(event) => {
     if (event.target !== event.currentTarget) return;
     const rect = event.currentTarget.getBoundingClientRect();
     if (event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom) return;
     const dialogs = document.querySelectorAll('dialog[open]');
-    if ((stack?.dropTarget ?? dialogs[dialogs.length - 1]) === ref.current) ref.current?.close();
-  }} onCancel={(event) => { event.preventDefault(); ref.current?.close(); }} onClose={() => { if (!suppressClose.current) onClose(); }}>
+    if ((stack?.dropTarget ?? dialogs[dialogs.length - 1]) === ref.current) dismiss();
+  }} onCancel={(event) => { event.preventDefault(); dismiss(); }} onClose={() => { setClosing(false); if (!suppressClose.current) onClose(); }}>
     <div className='sheet-content'>
-      <header className='sheet-header'><div className='sheet-grip' /><div className='flex items-center gap-4'><h1 id={id} className='sheet-title'>{title}</h1><button className='icon-button ms-auto' onClick={() => ref.current?.close()} aria-label={words[document.documentElement.lang === 'ar' ? 'ar' : 'en'].close}><X size={24} /></button></div></header>
+      <header className='sheet-header'><div className='sheet-grip' /><div className='flex items-center gap-4'><h1 id={id} className='sheet-title'>{title}</h1><button className='icon-button ms-auto' onClick={dismiss} aria-label={words[document.documentElement.lang === 'ar' ? 'ar' : 'en'].close}><X size={24} /></button></div></header>
       <div className='sheet-body'>{children}</div>
     </div>
   </dialog>;
@@ -700,12 +716,12 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     <header className='site-header'><a tabIndex={-1} className='wordmark' href='/' aria-label='LanShare'><span className='logo-mark'><Radio size={23} /></span>LanShare<span className='brand-dot'>.</span></a><div className='header-actions'><button className='language-button' onClick={() => setLanguage(language === 'en' ? 'ar' : 'en')}><Globe size={16} /><span>{t.language}</span></button><span className='header-divider' /><button className='icon-button' aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Settings2 size={19} /></button><button className='icon-button' aria-label={t.theme} onClick={() => { const next = dark ? 'light' : 'dark'; setTheme(next); savePreference('theme', next); }}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button></div></header>
     <main>
       <AnimatePresence>{(state.problem || localError || textError) && <motion.div className='notice' role='alert' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><span>{textError ? t.textLimit : localError ? t.countLimit : t[state.problem!]}</span><button className='icon-button' aria-label={t.dismiss} onClick={() => { runtime.dismiss(); setLocalError(false); setTextError(false); }}><X size={18} /></button></motion.div>}</AnimatePresence>
-      {clipboardMessage && <div className='completion-toast' role='status'>{t[clipboardMessage]}</div>}
+      <AnimatedPresence open={!!clipboardMessage}><div className='completion-toast' role='status'>{clipboardMessage ? t[clipboardMessage] : ''}</div></AnimatedPresence>
       {receive.session && <button className='network-pill active-share-pill' onClick={() => { setQrTab('receive'); setGuestOpen(true); }}><span className='live-dot' />{t.activeReceive}</button>}
       {receive.offers.filter((offer) => ['approved', 'uploading', 'completed', 'failed'].includes(offer.state)).map((offer) => {
         const percent = offer.state === 'completed' ? 100 : offer.totalBytes ? Math.floor(offer.receivedBytes / offer.totalBytes * 100) : 0;
         const label = offer.state === 'completed' ? t.receiveCompleted : offer.state === 'failed' ? t.failed : t.receiveUploading;
-        return <section key={offer.offerId} className='transfer-panel' aria-label={label}><h3 dir='auto'>{offer.senderLabel || t.guestBrowser}</h3><p role='status'>{label} · {t.receiveFileCount.replace('{count}', String(offer.files.length))} · {formatBytes(offer.receivedBytes)}</p><div className='progress-track' role='progressbar' aria-label={t.receiveUploading} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}><div style={{ width: `${percent}%` }} /></div></section>;
+        return <section key={offer.offerId} className='transfer-panel' aria-label={label}><h3 dir='auto'>{offer.senderLabel || t.guestBrowser}</h3><p role='status'>{label} · {t.receiveFileCount.replace('{count}', String(offer.files.length))} · {formatBytes(offer.receivedBytes)}</p><div className='progress-track' role='progressbar' aria-label={t.receiveUploading} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}><div style={{ transform: `scaleX(${percent / 100})` }} /></div></section>;
       })}
       {guestDrop && <button className='network-pill active-share-pill' onClick={() => { setQrTab('send'); setGuestOpen(true); }}><span className='live-dot' />{language === 'ar' ? 'رابط مباشر نشط' : 'Active Share Link'}</button>}
       <section className='hero'><span className='network-pill'><span className={state.status === 'online' ? 'live-dot' : 'status-dot'} />{state.discovering ? t.scanningLan : state.status === 'online' && state.connectionRoute ? state.hostingOffline ? t.hostingOffline : state.connectionRoute === 'lan' ? t.lanLocal : t.cloudSignaling : t[state.status]}</span>{(state.status !== 'online' || state.hostingOffline) && <button className='quiet-button' disabled={state.discovering || busy} onClick={() => runtime.rescanLan?.()}>{state.discovering ? t.scanningLan : t.rescanLan}</button>}<h1>{t.nearby}</h1><p className='hero-intro'>{t.intro}</p><p className='hero-description'>{t.description}</p>
@@ -751,7 +767,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     {state.pairRequest && <PairRequestSheet request={state.pairRequest} runtime={runtime} t={t} now={now} />}
     {historyOpen && <Sheet title={t.recentTransfers} onClose={() => setHistoryOpen(false)}><HistorySection history={state.history} runtime={runtime} t={t} language={language} adapter={platformAdapter} android={nativeAndroid} busy={busy} onForward={forward} /></Sheet>}
     {settings && <SettingsSheet android={nativeAndroid} state={state} runtime={runtime} t={t} onClose={() => setSettings(false)} />}
-    {incoming && <IncomingConsent key={incoming.offer.transferId} incoming={incoming} runtime={runtime} t={t} now={now} />}
+    <AnimatedPresence open={!!incoming}>{incoming && <IncomingConsent key={incoming.offer.transferId} incoming={incoming} runtime={runtime} t={t} now={now} />}</AnimatedPresence>
     {renaming && !selection && !incoming && <Sheet title={t.rename} onClose={() => setRenaming(false)}><form onSubmit={(event) => { event.preventDefault(); runtime.rename(draft); setRenaming(false); }}><label className='input-label' htmlFor='device-name'>{t.thisDevice}</label><input autoFocus id='device-name' className='name-input' value={draft} maxLength={48} required onChange={(event) => setDraft(event.target.value)} /><button className='primary-button w-full' type='submit'>{t.save}</button></form></Sheet>}
     {transferGuard && <Sheet title={language === 'ar' ? 'يوجد نقل قيد التنفيذ' : 'Transfer in progress'} onClose={() => setTransferGuard(false)}><p className='sheet-description'>{language === 'ar' ? 'أبقِ التطبيق مفتوحًا حتى ينتهي النقل. يمكنك استخدام زر الشاشة الرئيسية للمتابعة في الخلفية.' : 'Keep LanShare open until the transfer finishes. Use Home to continue in the background.'}</p><button autoFocus className='primary-button' onClick={() => setTransferGuard(false)}>{language === 'ar' ? 'متابعة النقل' : 'Keep transferring'}</button></Sheet>}
     {createPortal(<AnimatePresence>{dragging && <motion.div className='drop-overlay' role='status' initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><div><ArrowUpRight size={48} /><h2>{t.dropTitle}</h2><p>{t.dropHint}</p></div></motion.div>}</AnimatePresence>, backStack.current.dropTarget)}
