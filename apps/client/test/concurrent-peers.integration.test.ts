@@ -69,6 +69,35 @@ it('delivers both offers before consent, transfers concurrently, and cancels one
   await Promise.resolve(); expect(sending.getSnapshot().incoming).toBeNull(); expect(sending.getSnapshot().active?.direction).toBe('send');
 }, 15000);
 
+it('delivers consecutive queued batches to the same peer with special filenames, exact SHA-256 and no session-ended errors', async () => {
+  const errors = await fixture();
+  const sending = runtimes[0]!, receiving = runtimes[1]!, peer = clients[1]!.currentDevice!;
+  const names = ['first batch.bin', 'Head & neck revision 2025.pptx', 'مراجعة #100%.pptx'];
+  const payloads = names.map((name, index) => new File([new Uint8Array(131073 + index).fill(37 + index)], name));
+  const details: string[] = [];
+  const downloads: NonNullable<ClientSnapshot['active']>['httpDownloads'][] = [];
+  receiving.subscribe(() => {
+    const active = receiving.getSnapshot().active;
+    if (active?.detail) details.push(active.detail);
+    if (receiving.getSnapshot().incoming) void receiving.accept();
+    if (active?.httpDownloads && !downloads.includes(active.httpDownloads)) downloads.push(active.httpDownloads);
+  });
+  sending.subscribe(() => { for (const view of sending.getSnapshot().transfers ?? []) if (view.detail) details.push(view.detail); });
+  for (const file of payloads) sending.sendMany(selectFiles([file]), [peer]);
+  await vi.waitFor(() => expect(sending.getSnapshot().queueOutcomes?.map((outcome) => outcome.status)).toEqual(['complete', 'complete', 'complete']), { timeout: 10000 });
+  expect(downloads).toHaveLength(3);
+  for (let index = 0; index < payloads.length; index++) {
+    const file = payloads[index]!, download = downloads[index]![0]!;
+    const expected = createHash('sha256').update(new Uint8Array(await file.arrayBuffer())).digest('hex');
+    expect(download.name).toBe(file.name); expect(download.sha256).toBe(expected);
+    const response = await fetch(download.url);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-disposition')).toContain(`filename*=UTF-8''${encodeURIComponent(file.name)}`);
+    expect(createHash('sha256').update(new Uint8Array(await response.arrayBuffer())).digest('hex')).toBe(expected);
+  }
+  expect(details).toEqual([]); expect(errors).toEqual([]);
+}, 15000);
+
 async function fixture(): Promise<ServerMessage[]> {
   const preferences = new Map<string, string>();
   vi.stubGlobal('localStorage', { getItem: (key: string) => preferences.get(key) ?? null, setItem: (key: string, value: string) => preferences.set(key, value) });

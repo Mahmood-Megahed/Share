@@ -17,14 +17,14 @@ class LanternTransferLocks(context: Context) : Closeable {
             val app = context.applicationContext
             val power = app.getSystemService(PowerManager::class.java) ?: error("Power manager unavailable")
             wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "${app.packageName}:LanShareHttp")
-                .also { wakeLock = it; it.setReferenceCounted(false); it.acquire(TimeUnit.MINUTES.toMillis(30)) }
+                .also { wakeLock = it; it.setReferenceCounted(true); it.acquire(TimeUnit.MINUTES.toMillis(30)) }
             val wifi = app.getSystemService(WifiManager::class.java) ?: error("Wi-Fi manager unavailable")
             @Suppress("DEPRECATION")
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
             @Suppress("DEPRECATION")
             val lock = wifi.createWifiLock(mode, "${app.packageName}:LanShareHttpWifi")
             wifiLock = lock
-            lock.setReferenceCounted(false)
+            lock.setReferenceCounted(true)
             lock.acquire()
         } catch (error: Exception) { close(); throw error }
     }

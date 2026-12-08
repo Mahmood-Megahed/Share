@@ -62,6 +62,34 @@ it('rejects missing or invalid credentials, untrusted Host/Origin and malformed 
   }
 });
 
+it.each(['https://localhost', 'http://localhost', 'capacitor://localhost'])('allows credentialed Capacitor %s requests and preflight', async (origin) => {
+  const { url } = await startServer({ DISABLE_MDNS: 'true' });
+  const { client } = await registered(url, 'Android speed test');
+  const welcome = client.messages.find((message) => message.type === 'welcome');
+  const credential = welcome?.type === 'welcome' ? welcome.lanSpeedTestCredential ?? '' : '';
+  const endpoint = `${url.replace(/^ws/u, 'http').replace(/\/ws$/u, '')}/api/lan-speedtest?bytes=262145`;
+  const preflight = await fetch(endpoint, { method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'x-lanshare-credential' } });
+  expect(preflight.status).toBe(204);
+  expect(preflight.headers.get('access-control-allow-origin')).toBe(origin);
+  expect(preflight.headers.get('access-control-allow-headers')?.toLowerCase()).toContain('x-lanshare-credential');
+  const response = await fetch(endpoint, { headers: { Origin: origin, 'X-LanShare-Credential': credential } });
+  expect(response.status).toBe(200);
+  expect(response.headers.get('access-control-allow-origin')).toBe(origin);
+  expect((await response.arrayBuffer()).byteLength).toBe(262145);
+  const unauthorized = await fetch(endpoint, { headers: { Origin: origin } });
+  expect(unauthorized.status).toBe(401);
+  expect(unauthorized.headers.get('access-control-allow-origin')).toBe(origin);
+  client.socket.close(); await client.closed;
+  expect((await fetch(endpoint, { headers: { Origin: origin, 'X-LanShare-Credential': credential } })).status).toBe(401);
+});
+
+it.each(['https://localhost.attacker.example', 'capacitor://localhost.attacker.example', 'capacitor://localhost:8787', 'null'])('denies lookalike WebView origin %s without CORS headers', async (origin) => {
+  const { url } = await startServer({ DISABLE_MDNS: 'true' });
+  const response = await fetch(`${url.replace(/^ws/u, 'http').replace(/\/ws$/u, '')}/api/lan-speedtest?bytes=1`, { method: 'OPTIONS', headers: { Origin: origin } });
+  expect(response.status).toBe(403);
+  expect(response.headers.get('access-control-allow-origin')).toBeNull();
+});
+
 it.each(['203.0.113.10', '8.8.8.8', '::ffff:203.0.113.10'])('rejects non-LAN remote %s before checking credentials', (address) => {
   const socket = new Socket();
   Object.defineProperty(socket, 'remoteAddress', { value: address });

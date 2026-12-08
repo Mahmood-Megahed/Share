@@ -79,6 +79,8 @@ class LanternGuestDropServer(
             try {
                 val socket = server.accept()
                 socket.tcpNoDelay = true
+                socket.receiveBufferSize = 512 * 1024
+                socket.sendBufferSize = 512 * 1024
                 connections.add(socket)
                 if (stopped.get()) { connections.remove(socket); socket.close(); break }
                 try {
@@ -135,9 +137,9 @@ class LanternGuestDropServer(
             val mime = if (filename.endsWith(".apk", ignoreCase = true)) "application/vnd.android.package-archive" else "application/octet-stream"
             val length = if (size == 0L) 0L else end - offset + 1
             val header = "HTTP/1.1 $status\r\nAccept-Ranges: bytes\r\nX-LanShare-SHA256: $sha256\r\n${rangeHeader}Content-Type: $mime\r\nContent-Length: $length\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
-            val output = socket.getOutputStream()
+            val output = socket.getOutputStream().buffered(256 * 1024)
             output.write(header.toByteArray(Charsets.US_ASCII))
-            if (method == "HEAD") return
+            if (method == "HEAD") { output.flush(); return }
             transferLocks = LanternTransferLocks(context)
             progress = LanternHttpProgress(context, filename, size, { close() })
             val source = resolver.openInputStream(uri) ?: return
@@ -176,8 +178,8 @@ class LanternGuestDropServer(
                             remaining -= count
                             progress?.update(offset + length - remaining)
                         }
+                        if (remaining == 0L) output.flush()
                         if (remaining == 0L && range == null && !stopped.get() && digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) } == sha256) {
-                            output.flush()
                             downloads.incrementAndGet()
                         }
                     } finally { watchdog.cancel(false) }

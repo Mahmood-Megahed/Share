@@ -8,6 +8,8 @@ export { shouldAutoAcceptTrusted } from './trusted-devices';
 import { HttpBatchError, sendLanHttp, receiveLanHttp, streamManifest, type HttpBatchResult, type HttpDownload, type LanStreamOffer } from './lan-stream';
 import type { ReceivedFile } from './storage';
 import { PeerPresence } from './peer-presence';
+import { measureLanSpeed, LanSpeedTestError, type LanSpeedResult } from './lan-speedtest';
+import { desktopBridge } from './desktop-bridge';
 import { leaseSourceTree, TransferQueue, type QueuedTransfer, type QueueOutcome, type QueueResult } from './transfer-queue';
 import { readLanSavings, recordCompletedLanTransfer, resetLanSavings } from './history';
 import { ClientResumeJournal } from './resume-journal';
@@ -60,7 +62,7 @@ export interface ClientModel {
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
   setDeviceTrusted?(deviceId: string, trusted: boolean): void;
   setPreferLocalTcp?(value: boolean): void;
-  setConnectionMode?(value: ConnectionMode): void; recoverLan?(): void; rescanLan?(): void; hostOfflineRoom?(): void; testLanSpeed?(): Promise<{ megabytesPerSecond: number; latencyMs: number }>;
+  setConnectionMode?(value: ConnectionMode): void; recoverLan?(): void; rescanLan?(): void; hostOfflineRoom?(): void; testLanSpeed?(): Promise<LanSpeedResult>;
   setVisibility(value: 'network' | 'trusted'): void; setServerUrl(value: string): boolean; forgetTrusted(token: string): void; clearHistory(): void;
 }
 export interface PlatformAdapter {
@@ -389,28 +391,15 @@ export class ClientRuntime implements ClientModel {
       if (endpoint && endpoint !== this.endpoint && !this.busy()) { this.stop(); this.connectSignaling(endpoint); }
     }).catch(() => { if (this.selection === selection) this.selection = undefined; });
   }
-  async testLanSpeed(): Promise<{ megabytesPerSecond: number; latencyMs: number }> {
+  async testLanSpeed(): Promise<LanSpeedResult> {
     const credential = this.client?.lanSpeedTestCredential;
-    if (!credential || this.snapshot.connectionRoute !== 'lan' || this.busy()) throw new Error('LAN speed test unavailable');
-    const url = new URL('/api/lan-speedtest', this.snapshot.serverUrl.replace(/^ws/u, 'http'));
-    const signal = AbortSignal.timeout(30_000);
-    const request = async (bytes: number): Promise<number> => {
-      url.searchParams.set('bytes', String(bytes));
-      const response = await fetch(url, { cache: 'no-store', credentials: 'omit', headers: { 'X-LanShare-Credential': credential }, signal });
-      if (!response.ok || !response.body) throw new Error('LAN speed test failed');
-      const reader = response.body.getReader();
-      let received = 0;
-      try { for (;;) { const chunk = await reader.read(); if (chunk.done) break; received += chunk.value.byteLength; } }
-      finally { reader.releaseLock(); }
-      if (received !== bytes) throw new Error('Incomplete LAN speed test');
-      return received;
-    };
-    const pingStart = performance.now();
-    await request(0);
-    const latencyMs = performance.now() - pingStart;
-    const started = performance.now();
-    const bytes = await request(8 * 1024 * 1024);
-    return { megabytesPerSecond: bytes / 1_000_000 / (Math.max(0.001, performance.now() - started) / 1000), latencyMs };
+    if (!credential || this.snapshot.status !== 'online' || this.snapshot.connectionRoute !== 'lan') throw new LanSpeedTestError('notConnected');
+    if (this.busy() || this.queue.executing) throw new LanSpeedTestError('busy');
+    const endpoint = this.snapshot.serverUrl;
+    const hostname = new URL(endpoint).hostname;
+    const diagnostics = await desktopBridge()?.getDiagnostics?.().catch(() => undefined);
+    const local = this.snapshot.hostingOffline || diagnostics?.addresses.some((entry) => entry.address === hostname) || false;
+    return measureLanSpeed(endpoint, credential, local);
   }
   rescanLan(): void { if (this.client?.connectionStatus === 'online') return; if (this.busy()) { this.patch({ problem: 'busy' }); return; } this.stop(); this.start(); }
   rename(value: string): void {
@@ -641,7 +630,7 @@ export class ClientRuntime implements ClientModel {
       }, (downloads, published) => {
         if (generation === this.generation) this.active({ state: this.snapshot.active?.batch?.failed.length ? 'partial-failure' : 'complete', verified: !this.snapshot.active?.batch?.failed.length, httpDownloads: downloads, ...(published ? { publishedUri: published.uri, mimeType: published.mime } : {}) });
       }, pause, (lastTransferTiming) => { this.patch({ lastTransferTiming }); }, (reconnecting) => { if (generation === this.generation) this.active({ reconnecting }); }, (batch) => { if (generation === this.generation) this.active({ batch }); });
-      void this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
+      if (generation === this.generation && this.httpSession?.sessionId === message.sessionId) await this.transferService?.complete(this.snapshot.active?.fileCount ?? 0, this.snapshot.active?.primaryName ?? '').catch(() => undefined);
     } catch (error) { if (generation === this.generation && !controller.signal.aborted) { this.active({ state: error instanceof HttpBatchError && error.result.completed.length ? 'partial-failure' : 'failed', verified: false, reconnecting: false, detail: error instanceof Error ? error.message.slice(0, 240) : 'Direct LAN HTTP failed' }); this.patch({ lastTransportError: sanitizeTransportError(error), problem: 'connectionFailed' }); } }
     finally { if (generation === this.generation) this.release(); }
   }

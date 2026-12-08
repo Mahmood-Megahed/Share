@@ -75,7 +75,7 @@ class LanternTransferServicePlugin : Plugin() {
     @PluginMethod
     fun stop(call: PluginCall) {
         try {
-            context.stopService(Intent(context, LanternTransferService::class.java).setAction(LanternTransferService.ACTION_STOP))
+            if (LanternTransferService.isActive()) context.startService(Intent(context, LanternTransferService::class.java).setAction(LanternTransferService.ACTION_STOP))
             call.resolve()
         } catch (error: Exception) { call.reject("Could not stop transfer service", error) }
         finally { LanternNativeUiPlugin.clearTransferActive() }

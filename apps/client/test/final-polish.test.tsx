@@ -3,8 +3,8 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { buildManifest, type SourceTree } from '@lantern/transfer-core';
 import { App } from '../src/App';
-import { StagingPreview } from '../src/composer-polish';
-import { formatBytes, formatSpeed } from '../src/preferences';
+import { DiagnosticsCard, StagingPreview } from '../src/composer-polish';
+import { formatBytes, formatSpeed, words } from '../src/preferences';
 import { sourcePreview, selectFiles } from '../src/sources';
 import type { ClientModel, ClientSnapshot, TransferView } from '../src/runtime';
 
@@ -61,6 +61,32 @@ it('isolates offer filenames and selected sizes before accepting in Arabic', () 
   render(<App runtime={model({ incoming: { peer, expiresAt: Date.now() + 60000, offer: { transferId: 'incoming', manifest, peerIdentity: peer.id, resume: false, signal: new AbortController().signal } } })} />);
   isolated(screen.getByText('مسار افتتاحية.mp4'));
   for (const size of screen.getAllByText(formatBytes(1234n))) isolated(size);
+});
+
+it.each(['en', 'ar'] as const)('keeps queued filename and status in spaced flex elements in %s', (language) => {
+  localStorage.setItem('lantern.language', language);
+  render(<App runtime={model({ queue: [{ id: 'queued', peer, name: 'Head & neck revision 2025.pptx' }] })} />);
+  const name = screen.getByText('Head & neck revision 2025.pptx');
+  const status = screen.getByText(language === 'ar' ? 'في الانتظار' : 'Queued');
+  expect(name.parentElement).toBe(status.parentElement);
+  expect(name.classList.contains('truncate')).toBe(true);
+  expect(name.classList.contains('min-w-0')).toBe(true);
+  expect(status.classList.contains('shrink-0')).toBe(true);
+  expect(status.classList.contains('status-badge')).toBe(true);
+  expect(status.parentElement?.classList.contains('queue-label')).toBe(true);
+  expect(status.parentElement?.textContent).toBe(`Head & neck revision 2025.pptx ${status.textContent}`);
+});
+
+it.each(['en', 'ar'] as const)('shows an HTTP speed-test reason and local-host caveat in %s', async (language) => {
+  const runtime = model({ connectionRoute: 'lan' });
+  runtime.testLanSpeed = vi.fn(async () => { throw Object.assign(new Error('HTTP 403'), { reason: 'http', status: 403 }); });
+  const { rerender } = render(<DiagnosticsCard state={runtime.getSnapshot()} runtime={runtime} language={language} copy={async () => {}} />);
+  fireEvent.click(screen.getByRole('button', { name: words[language].testLanSpeed }));
+  expect(await screen.findByText(/403/u)).toBeTruthy();
+  runtime.testLanSpeed = vi.fn(async () => ({ megabytesPerSecond: 600, latencyMs: 1, target: 'local' as const }));
+  rerender(<DiagnosticsCard state={runtime.getSnapshot()} runtime={runtime} language={language} copy={async () => {}} />);
+  fireEvent.click(screen.getByRole('button', { name: words[language].testLanSpeed }));
+  expect(await screen.findByText(language === 'ar' ? /الجهاز نفسه/u : /same machine/u)).toBeTruthy();
 });
 
 it('shows individual successful, cancelled and failed queue peers and retries the failed peer in one click', () => {

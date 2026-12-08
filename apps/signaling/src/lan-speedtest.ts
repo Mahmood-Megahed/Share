@@ -41,9 +41,10 @@ export class LanSpeedTest {
   private originAllowed(request: IncomingMessage): boolean {
     const origin = request.headers.origin;
     if (!origin) return request.headers['sec-fetch-site'] === 'same-origin';
+    if (['https://localhost', 'http://localhost', 'capacitor://localhost'].includes(origin)) return true;
     try {
       const parsed = new URL(origin);
-      if (parsed.origin !== origin || !['http:', 'https:', 'capacitor:'].includes(parsed.protocol)) return false;
+      if (parsed.origin !== origin || !['http:', 'https:'].includes(parsed.protocol)) return false;
       const localOrigin = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) || privateIpv4(parsed.hostname);
       return localOrigin && (origin === `http://${request.headers.host}` || origin === `https://${request.headers.host}` || this.config.allowedOrigins.has(origin));
     } catch { return false; }
@@ -57,6 +58,11 @@ export class LanSpeedTest {
     if (request.headers.origin) response.setHeader('Access-Control-Allow-Origin', request.headers.origin);
     response.setHeader('Vary', 'Origin');
     if (request.method === 'OPTIONS') {
+      const method = request.headers['access-control-request-method'];
+      const headers = request.headers['access-control-request-headers'];
+      if (method && method !== 'GET' || headers && (typeof headers !== 'string' || headers.split(',').some((header) => header.trim().toLowerCase() !== 'x-lanshare-credential'))) {
+        response.writeHead(403, { 'Cache-Control': 'no-store' }).end(); return;
+      }
       response.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, OPTIONS', 'Access-Control-Allow-Headers': 'X-LanShare-Credential', 'Cache-Control': 'no-store' }).end(); return;
     }
     const supplied = request.headers['x-lanshare-credential'];

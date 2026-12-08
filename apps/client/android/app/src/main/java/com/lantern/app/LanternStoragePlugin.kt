@@ -393,7 +393,7 @@ class LanternStoragePlugin : Plugin() {
                         }
                         if (connection != null) {
                             task.watch()
-                            val output = connection.outputStream; task.output = output
+                            val output = connection.outputStream.buffered(HTTP_BUFFER_BYTES); task.output = output
                             output.use { sink ->
                                 while (position < source.size) {
                                     task.check()
@@ -401,6 +401,7 @@ class LanternStoragePlugin : Plugin() {
                                     if (count < 0) error("Source ended early"); if (count == 0) continue
                                     task.pace(count)
                                     digest.update(buffer, 0, count); sink.write(buffer, 0, count); position += count; task.advanced()
+                                    task.progress?.update(position)
                                 }
                                 sink.flush()
                             }
@@ -478,7 +479,8 @@ class LanternStoragePlugin : Plugin() {
             var pending: DestinationHandle? = null
             var received = 0L
             try {
-                val target = task.storage { createPending(path, size, mime) }; pending = target; task.output = target.output
+                val target = task.storage { createPending(path, size, mime) }; pending = target
+                val output = target.output.buffered(HTTP_BUFFER_BYTES); task.output = output
                 val digest = MessageDigest.getInstance("SHA-256")
                 var failures = 0
                 while (true) {
@@ -505,7 +507,7 @@ class LanternStoragePlugin : Plugin() {
                                 task.advanced(); task.pace(count)
                                 // Only a completed write advances the hash and resume offset.
                                 task.storage {
-                                    try { target.output.write(buffer, 0, count) }
+                                    try { output.write(buffer, 0, count) }
                                     catch (error: java.io.IOException) { throw IllegalStateException("Destination write failed", error) }
                                     digest.update(buffer, 0, count); received += count
                                 }
@@ -524,8 +526,8 @@ class LanternStoragePlugin : Plugin() {
                 val actual = task.storage {
                     val hash = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
                     check(received == size && hash == sha256) { "Download SHA-256 mismatch" }
-                    target.output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
-                    target.output.close(); target.closed = true; task.check()
+                    output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
+                    output.close(); task.output = null; target.closed = true; task.check()
                     publishDestination(target, mime)
                     hash
                 }

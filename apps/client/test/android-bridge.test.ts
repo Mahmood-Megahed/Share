@@ -436,6 +436,31 @@ describe('Android platform bridge', () => {
     expect(plugin.abortDestination).toHaveBeenCalledWith({ handle: 'sink-1' });
   });
 
+  it.each(['stop', 'complete'] as const)('starts the next batch after delayed %s cleanup and keeps its cancellation listener', async (finish) => {
+    let release: () => void = () => {};
+    const removed = new Promise<void>((resolve) => { release = resolve; });
+    const events: string[] = [];
+    let cancel: (() => void) | undefined;
+    let listeners = 0;
+    const plugin: AndroidTransferServicePlugin = {
+      requestNotificationPermission: async () => {},
+      start: async () => { events.push('start'); },
+      stop: async () => { events.push('stop'); },
+      complete: async () => { events.push('complete'); },
+      progress: async () => {},
+      addListener: async (_event, callback) => { cancel = callback; const index = listeners++; return { remove: async () => { if (index === 0) await removed; } }; },
+    };
+    const adapter = new AndroidTransferServiceAdapter(plugin);
+    await adapter.start(() => {});
+    const closing = finish === 'stop' ? adapter.stop() : adapter.complete(1, 'first.bin');
+    const nextCancel = vi.fn();
+    const starting = adapter.start(nextCancel);
+    release(); await Promise.all([closing, starting]);
+    expect(events).toEqual(['start', finish, 'start']);
+    cancel?.(); expect(nextCancel).toHaveBeenCalledOnce();
+    await adapter.stop();
+  });
+
   it('starts the foreground service without waiting for the notification permission dialog', async () => {
     const plugin: AndroidTransferServicePlugin = {
       requestNotificationPermission: vi.fn(() => new Promise<void>(() => {})), start: vi.fn(async () => {}),

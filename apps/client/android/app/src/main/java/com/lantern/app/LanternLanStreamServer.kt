@@ -128,8 +128,11 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
     }
     private fun serve(socket: Socket) {
         socket.soTimeout = 60000
+        socket.tcpNoDelay = true
+        socket.receiveBufferSize = 512 * 1024
+        socket.sendBufferSize = 512 * 1024
         if (!local(socket.inetAddress.hostAddress.orEmpty())) { reply(socket, 403); return }
-        val input = socket.getInputStream().buffered(65536); val header = StringBuilder()
+        val input = socket.getInputStream().buffered(256 * 1024); val header = StringBuilder()
         while (header.length < 8192 && !header.endsWith("\r\n\r\n")) { val byte = input.read(); if (byte < 0) return; header.append(byte.toChar()) }
         if (!header.endsWith("\r\n\r\n")) { reply(socket, 400); return }
         val lines = header.toString().split("\r\n"); val first = lines.first().split(' ')
@@ -178,11 +181,12 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                         if (file.file.length() != offset) { reply(socket, 409, headers = cors + mapOf("Upload-Offset" to file.file.length().toString())); return }
                         if (session.directory.usableSpace < remaining + 16 * 1024 * 1024L) { reply(socket, 507, headers = cors); return }
                         if (offset > 0) file.file.inputStream().use { prefix ->
-                            val buffer = ByteArray(64 * 1024)
+                            val buffer = ByteArray(256 * 1024)
                             while (true) { check(!session.stopped.get()); val count = prefix.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
                         }
-                        java.io.FileOutputStream(file.file, offset > 0).use { output ->
-                            val buffer = ByteArray(64 * 1024)
+                        java.io.FileOutputStream(file.file, offset > 0).use { fileOutput ->
+                            val output = fileOutput.buffered(256 * 1024)
+                            val buffer = ByteArray(256 * 1024)
                             while (remaining > 0) {
                                 check(!session.stopped.get()); val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
                                 check(count >= 0) { "Upload ended early" }; if (count == 0) continue
@@ -191,7 +195,7 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                                 session.expiresAt = System.currentTimeMillis() + TTL
                                 if (System.currentTimeMillis() - lastProgress >= 250) { lastProgress = System.currentTimeMillis(); notify(session.id, session.transferId, session.sender, file.index, (file.size - remaining).toString(), null) }
                             }
-                            output.fd.sync()
+                            output.flush(); fileOutput.fd.sync()
                         }
                         check(!session.stopped.get())
                         val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
@@ -220,11 +224,11 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
                     val fallback = filename.map { if (it.code in 32..126 && it !in "\"\\;") it else '_' }.joinToString("")
                     val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20").replace("*", "%2A")
                     val extra = cors.entries.joinToString("") { "${it.key}: ${it.value}\r\n" }
-                    val output = socket.getOutputStream()
+                    val output = socket.getOutputStream().buffered(256 * 1024)
                     output.write(("HTTP/1.1 $status\r\nAccept-Ranges: bytes\r\n${rangeHeader}Content-Length: ${file.size - offset}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded\r\nX-LanShare-SHA256: $sha256\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n$extra\r\n").toByteArray(Charsets.US_ASCII))
                     java.io.RandomAccessFile(file.file, "r").use { source ->
                         source.seek(offset)
-                        val buffer = ByteArray(64 * 1024); var remaining = file.size - offset
+                        val buffer = ByteArray(256 * 1024); var remaining = file.size - offset
                         while (remaining > 0) {
                             check(!session.stopped.get()); val count = source.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
                             check(count >= 0); output.write(buffer, 0, count); remaining -= count

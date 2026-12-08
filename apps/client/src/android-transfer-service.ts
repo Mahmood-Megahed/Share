@@ -7,23 +7,32 @@ export class AndroidTransferServiceAdapter {
   private listener: PluginListenerHandle | undefined;
   private cancelTransfer: (() => void) | undefined;
   private active = false;
+  private lifecycle = Promise.resolve();
 
   constructor(private readonly plugin: AndroidTransferServicePlugin = LanternTransferService) {}
 
-  async start(onCancel: () => void): Promise<void> {
-    if (this.active) return;
-    void this.plugin.requestNotificationPermission().catch(() => undefined);
-    this.cancelTransfer = onCancel;
-    this.listener = await this.plugin.addListener('cancel', () => this.cancelTransfer?.());
-    try {
-      await this.plugin.start();
-      this.active = true;
-    } catch (error) {
-      await this.listener.remove();
-      this.listener = undefined;
-      this.cancelTransfer = undefined;
-      throw error;
-    }
+  private serialize(operation: () => Promise<void>): Promise<void> {
+    const next = this.lifecycle.then(operation);
+    this.lifecycle = next.catch(() => undefined);
+    return next;
+  }
+
+  start(onCancel: () => void): Promise<void> {
+    return this.serialize(async () => {
+      if (this.active) { this.cancelTransfer = onCancel; return; }
+      void this.plugin.requestNotificationPermission().catch(() => undefined);
+      this.cancelTransfer = onCancel;
+      this.listener = await this.plugin.addListener('cancel', () => this.cancelTransfer?.());
+      try {
+        await this.plugin.start();
+        this.active = true;
+      } catch (error) {
+        await this.listener.remove();
+        this.listener = undefined;
+        this.cancelTransfer = undefined;
+        throw error;
+      }
+    });
   }
 
   async progress(snapshot: ProgressSnapshot): Promise<void> {
@@ -36,18 +45,23 @@ export class AndroidTransferServiceAdapter {
     });
   }
 
-  async complete(fileCount: number, name: string): Promise<void> {
-    if (this.active) await this.plugin.complete({ fileCount, name });
-    if (this.listener) await this.listener.remove();
-    this.listener = undefined; this.cancelTransfer = undefined; this.active = false;
+  complete(fileCount: number, name: string): Promise<void> {
+    return this.serialize(async () => {
+      try { if (this.active) await this.plugin.complete({ fileCount, name }); }
+      finally { await this.clearListener(); }
+    });
   }
-  async stop(): Promise<void> {
-    if (this.listener) await this.listener.remove();
-    this.listener = undefined;
-    this.cancelTransfer = undefined;
-    if (!this.active) return;
-    this.active = false;
-    await this.plugin.stop();
+  stop(): Promise<void> {
+    return this.serialize(async () => {
+      const active = this.active;
+      try { await this.clearListener(); }
+      finally { if (active) await this.plugin.stop(); }
+    });
+  }
+  private async clearListener(): Promise<void> {
+    const listener = this.listener;
+    this.listener = undefined; this.cancelTransfer = undefined; this.active = false;
+    await listener?.remove();
   }
 }
 

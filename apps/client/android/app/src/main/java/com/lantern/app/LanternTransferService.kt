@@ -148,7 +148,7 @@ class LanternTransferService : Service() {
     }
 
     override fun onDestroy() {
-        LanternHttpProgress.cancelAll()
+        if (running) LanternHttpProgress.cancelAll()
         releaseTransferState()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
