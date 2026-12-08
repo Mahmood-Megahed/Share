@@ -13,7 +13,7 @@ export const selfCheckLabels = {
   space: 'Available free space',
 } as const;
 export type SelfCheckKey = keyof typeof selfCheckLabels;
-export interface SelfCheckReport { version: '1.9.1'; checks: Array<{ key: SelfCheckKey; status: 'pass' | 'warn'; detail: string }>; }
+export interface SelfCheckReport { version: '1.9.2'; checks: Array<{ key: SelfCheckKey; status: 'pass' | 'warn'; detail: string }>; }
 export function privateIpv4(value: string): boolean {
   if (!/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(value)) return false;
   const [a, b] = value.split('.').map(Number);
@@ -22,7 +22,7 @@ export function privateIpv4(value: string): boolean {
 export function sanitizeSelfCheck(input: SelfCheckInput): SelfCheckReport {
   const ips = Array.isArray(input.lanIpv4) ? [...new Set(input.lanIpv4.filter((ip) => typeof ip === 'string' && privateIpv4(ip)))].slice(0, 16) : [];
   const free = typeof input.freeBytes === 'string' && /^\d{1,30}$/u.test(input.freeBytes) ? BigInt(input.freeBytes) : undefined;
-  return { version: '1.9.1', checks: [
+  return { version: '1.9.2', checks: [
     { key: 'health', status: input.health === true ? 'pass' : 'warn', detail: input.health === true ? 'Responding' : 'Unavailable or not checked' },
     { key: 'lanIpv4', status: ips.length ? 'pass' : 'warn', detail: ips.join(', ') || 'No active LAN IPv4' },
     { key: 'port', status: input.portReady === true ? 'pass' : 'warn', detail: input.portReady === true ? '8787 ready' : '8787 unavailable or not checked' },
