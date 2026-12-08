@@ -46,8 +46,10 @@ button.device-card{transition:transform var(--dur-fast) var(--ease-spring),borde
 .panel-tabs button{transition:background-color var(--dur-base) var(--ease-snappy),color var(--dur-base) var(--ease-snappy),box-shadow var(--dur-base) var(--ease-snappy),transform var(--dur-fast) var(--ease-spring)}
 [role='tabpanel']>.pair-display{animation:tab-enter var(--dur-base) var(--ease-spring) both}
 .diagnostics-card>summary{transition:color var(--dur-fast) var(--ease-snappy)}
-.diagnostics-card[open]>:not(summary){animation:accordion-enter var(--dur-base) var(--ease-spring) both}
-.completed-file-list{animation:accordion-enter var(--dur-base) var(--ease-spring) both}
+.accordion-grid{display:grid;grid-template-rows:0fr;transition:grid-template-rows var(--dur-base) var(--ease-spring)}
+.diagnostics-card[open]>.accordion-grid,.accordion-grid.accordion-open{grid-template-rows:1fr}
+@starting-style{.accordion-grid.accordion-open{grid-template-rows:0fr}}
+.accordion-inner{min-block-size:0;overflow:hidden}
 .drop-overlay{animation:drop-frame 1.4s ease-in-out infinite alternate}
 .drop-overlay svg{animation:float-icon 1.8s var(--ease-spring) infinite alternate}
 .live-dot{animation:live-pulse 1.8s ease-out infinite}

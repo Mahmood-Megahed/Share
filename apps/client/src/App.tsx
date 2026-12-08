@@ -159,14 +159,16 @@ function CompletedFiles({ transfer, language, t }: { transfer: TransferView; lan
       <button className='secondary-button' aria-expanded={expanded} aria-controls={listId} onClick={() => setExpanded((value) => !value)}>{label}</button>
     </div>}
     {folderError && <p role='alert'>{t.fileUnavailable}</p>}
-    {(transfer.fileCount === 1 || expanded) && <>
-      {files && <ul id={listId} className='received-files completed-file-list' aria-label={label}>{files.map((file) => <li className='received-file' key={file.fileIndex}>
-        <span className='received-file-name'><bdi className='bidi-isolate' dir='ltr'>{file.name}</bdi><small className='bidi-isolate' dir='ltr'>{formatBytes(BigInt(file.size ?? transfer.files?.find((entry) => entry.path === file.name)?.size ?? '0'))}</small></span>
-        {file.skipped && <span className='muted' role='status'>{t.identicalSkipped}</span>}
-        {file.savedPath ? <DesktopSavedFile compact={transfer.fileCount > 1} path={file.savedPath} mimeType={file.mime} language={language} /> : <a className='quiet-button compact-download' href={file.url} download={file.name.split('/').at(-1)}>{t.downloadFile}</a>}
-      </li>)}</ul>}
-      {!!transfer.receivedFiles?.length && <ul id={files ? undefined : listId} className='received-files completed-file-list' aria-label={label}>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.fileCount === 1} t={t} />)}</ul>}
-    </>}
+    <div id={listId} className={`accordion-grid${transfer.fileCount === 1 || expanded ? ' accordion-open' : ''}`}><div className='accordion-inner'>
+      {(transfer.fileCount === 1 || expanded) && <>
+        {files && <ul className='received-files completed-file-list' aria-label={label}>{files.map((file) => <li className='received-file' key={file.fileIndex}>
+          <span className='received-file-name'><bdi className='bidi-isolate' dir='ltr'>{file.name}</bdi><small className='bidi-isolate' dir='ltr'>{formatBytes(BigInt(file.size ?? transfer.files?.find((entry) => entry.path === file.name)?.size ?? '0'))}</small></span>
+          {file.skipped && <span className='muted' role='status'>{t.identicalSkipped}</span>}
+          {file.savedPath ? <DesktopSavedFile compact={transfer.fileCount > 1} path={file.savedPath} mimeType={file.mime} language={language} /> : <a className='quiet-button compact-download' href={file.url} download={file.name.split('/').at(-1)}>{t.downloadFile}</a>}
+        </li>)}</ul>}
+        {!!transfer.receivedFiles?.length && <ul className='received-files completed-file-list' aria-label={label}>{transfer.receivedFiles.map((file) => <ReceivedDownload key={`${transfer.id}:${file.fileIndex}`} item={file} single={transfer.fileCount === 1} t={t} />)}</ul>}
+      </>}
+    </div></div>
     {transfer.downloadUrl && transfer.fileCount > 1 && <a className='primary-button export-button' href={transfer.downloadUrl} download='LanShare.zip'>{t.download}</a>}
   </>;
 }
@@ -349,7 +351,7 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
       void (desktopBridge()?.setReceiveOrganization?.(value) ?? Promise.resolve()).then(() => { setOrganization(value); savePreference('receiveOrganization', value); }).catch(() => setOrganizationError(true)).finally(() => setOrganizationSaving(false));
     }}><option value='off'>{t.organizeOff}</option><option value='sender'>{t.organizeSender}</option><option value='type'>{t.organizeType}</option></select>
     {organizationError && <p role='alert'>{t.organizeFailed}</p>}
-    <details className='diagnostics-card'><summary>{t.keyboardShortcuts}</summary><ul className='shortcut-list'>{([['Ctrl+O', t.shortcutFiles], ['Ctrl+Shift+O', t.shortcutFolders], ['Ctrl+T', t.shortcutText], ['Ctrl+H', t.shortcutHistory], ['Ctrl+,', t.shortcutSettings], ['Esc', t.shortcutClose]]).map(([key, label]) => <li key={key}><kbd dir='ltr'>{key}</kbd><span>{label}</span></li>)}</ul></details></>}
+    <details className='diagnostics-card'><summary>{t.keyboardShortcuts}</summary><div className='accordion-grid'><div className='accordion-inner'><ul className='shortcut-list'>{([['Ctrl+O', t.shortcutFiles], ['Ctrl+Shift+O', t.shortcutFolders], ['Ctrl+T', t.shortcutText], ['Ctrl+H', t.shortcutHistory], ['Ctrl+,', t.shortcutSettings], ['Esc', t.shortcutClose]]).map(([key, label]) => <li key={key}><kbd dir='ltr'>{key}</kbd><span>{label}</span></li>)}</ul></div></div></details></>}
     <label className='input-label' htmlFor='transfer-speed-limit'>{t.transferSpeedLimit}</label>
     <select id='transfer-speed-limit' className='name-input' value={speedLimit} disabled={speedSaving || transferBusy} onChange={(event) => {
       const value = event.target.value; setSpeedSaving(true); setSpeedError(false);
@@ -384,7 +386,7 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
     <p className='muted settings-empty' dir='auto'>{formatLanSavings(state.lanBytesSaved ?? '0', language)}</p>
     <button className='quiet-button' onClick={() => runtime.resetLanBytesSaved?.()}>{language === 'ar' ? 'إعادة تعيين العداد' : 'Reset data-saved counter'}</button>
     <UpdateSettings language={language} /><DesktopSettings language={language} />
-    <details className='diagnostics-card settings-advanced'><summary>{t.advanced}</summary>
+    <details className='diagnostics-card settings-advanced'><summary>{t.advanced}</summary><div className='accordion-grid'><div className='accordion-inner'>
     <p className='muted settings-empty'>{t.serverUrlHint}</p>
     <label className='input-label' htmlFor='server-url'>{t.serverUrl}</label>
     <input id='server-url' className='name-input bidi-isolate' type='url' dir='ltr' autoCapitalize='none' spellCheck={false} value={serverUrl} onChange={(event) => setServerUrl(event.target.value)} />
@@ -396,7 +398,7 @@ function SettingsSheet({ state, runtime, t, onClose, android }: { state: ClientS
     {serverUrlStatus && <p className='pair-notice' role='status'>{serverUrlStatus}</p>}
       <DiagnosticsCard state={state} runtime={runtime} language={language} copy={copyText} />
       <QuickSelfCheck state={state} language={language} /><DesktopDiagnostics language={language} />
-    </details>
+    </div></div></details>
     <small className='settings-version bidi-isolate' dir='ltr'>LanShare v{APP_VERSION}</small>
   </Sheet>;
 }
