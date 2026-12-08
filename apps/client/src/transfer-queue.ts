@@ -28,12 +28,11 @@ export function leaseSourceTree(tree: SourceTree): SourceTree {
 }
 export class TransferQueue {
   private jobs: Job[] = [];
-  private running = false;
-  private current: { job: Job; controller: AbortController } | undefined;
+  private readonly running = new Map<string, { job: Job; controller: AbortController }>();
   private outcomes: QueueOutcome[] = [];
   private sequence = 0;
   constructor(private readonly execute: (tree: SourceTree, peer: Device, signal: AbortSignal) => Promise<QueueResult | void>, private readonly blocked: () => boolean, private readonly changed: (jobs: readonly QueuedTransfer[]) => void, private readonly settled: (outcomes: readonly QueueOutcome[]) => void = () => {}) {}
-  get executing(): boolean { return this.running; }
+  get executing(): boolean { return this.running.size > 0; }
   enqueue(tree: SourceTree, peers: readonly Device[]): void {
     const unique = [...new Map(peers.map((peer) => [peer.id, peer])).values()];
     if (!unique.length) { void tree.close(); return; }
@@ -41,9 +40,10 @@ export class TransferQueue {
     this.publish(); this.kick();
   }
   remove(id: string): void {
-    if (this.current?.job.id === id) {
-      this.record(this.current.job, { status: 'cancelled' });
-      this.current.controller.abort(); return;
+    const current = this.running.get(id);
+    if (current) {
+      this.record(current.job, { status: 'cancelled' });
+      current.controller.abort(); return;
     }
     const removed = this.jobs.filter((job) => job.id === id);
     this.jobs = this.jobs.filter((job) => job.id !== id);
@@ -57,35 +57,38 @@ export class TransferQueue {
     });
     this.settled([...this.outcomes]);
   }
-  clear(): void {
+  clear(cancelActive = false): void {
+    if (cancelActive) for (const current of this.running.values()) current.controller.abort();
     const jobs = this.jobs; this.jobs = [];
     for (const job of jobs) void job.tree.close();
-    this.outcomes = this.outcomes.filter((outcome) => outcome.id === this.current?.job.id);
+    this.outcomes = this.outcomes.filter((outcome) => this.running.has(outcome.id));
     this.publish(); this.settled([...this.outcomes]);
   }
-  kick(): void { if (!this.running && !this.blocked() && this.jobs.length) void this.drain(); }
+  kick(): void {
+    while (this.running.size < 4 && !this.blocked()) {
+      const index = this.jobs.findIndex((job) => ![...this.running.values()].some((current) => current.job.peer.id === job.peer.id));
+      if (index < 0) break;
+      const job = this.jobs.splice(index, 1)[0]!;
+      const controller = new AbortController(); this.running.set(job.id, { job, controller });
+      this.publish(); this.record(job, { status: 'active' });
+      void this.run(job, controller);
+    }
+  }
   private publish(): void { this.changed(this.jobs.map(({ id, peer, name }) => ({ id, peer, name }))); }
   private record(job: Job, result: QueueResult): void {
     const { id, peer, name } = job;
     this.outcomes = [...this.outcomes.filter((outcome) => outcome.id !== id), { id, peer, name, ...result }].slice(-50);
     this.settled([...this.outcomes]);
   }
-  private async drain(): Promise<void> {
-    this.running = true;
-    try {
-      while (!this.blocked()) {
-        const job = this.jobs.shift(); if (!job) break;
-        const controller = new AbortController(); this.current = { job, controller };
-        this.publish(); this.record(job, { status: 'active' });
-        let result: QueueResult = { status: 'failed' };
-        try { result = await this.execute(job.tree, job.peer, controller.signal) ?? { status: 'complete' }; }
-        catch { /* A failed peer does not strand later jobs. */ }
-        finally {
-          await job.tree.close();
-          this.record(job, controller.signal.aborted ? { status: 'cancelled' } : result);
-          this.current = undefined;
-        }
-      }
-    } finally { this.running = false; }
+  private async run(job: Job, controller: AbortController): Promise<void> {
+    let result: QueueResult = { status: 'failed' };
+    try { result = await this.execute(job.tree, job.peer, controller.signal) ?? { status: 'complete' }; }
+    catch { /* A failed peer does not strand other jobs. */ }
+    finally {
+      await job.tree.close();
+      this.record(job, controller.signal.aborted ? { status: 'cancelled' } : result);
+      this.running.delete(job.id);
+      this.kick();
+    }
   }
 }

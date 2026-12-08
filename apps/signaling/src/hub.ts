@@ -37,7 +37,7 @@ export class SignalingHub {
   private readonly tokens = new Map<string, Ticket>();
   private readonly pending = new Map<string, PendingPair>();
   private readonly sessions = new Map<string, Session>();
-  private readonly closedRelays = new Map<string, { members: Set<string>; expiresAt: number }>();
+  private readonly closedSessions = new Map<string, { members: Set<string>; expiresAt: number; streamTransferId?: string }>();
   private readonly joins = new RateLimiter(5, 60000);
   private readonly creates = new RateLimiter(3, 60000);
   private stopping = false;
@@ -472,6 +472,7 @@ export class SignalingHub {
 
   private failedStream(peer: Peer, message: Extract<ClientMessage, { type: 'lan-stream.failed' }>): void {
     const session = this.sessions.get(message.sessionId); const other = this.peers.get(message.to);
+    if (!session && this.wasClosedHttpSession(peer.id, message.to, message.sessionId)) return;
     if (!session?.answered || session.streamTransferId !== message.transferId || !other || !this.canReach(peer, other) || !((session.initiator === peer.id && session.receiver === other.id) || (session.receiver === peer.id && session.initiator === other.id)) || !this.streams?.fail(session.id, peer.id, message.transferId, message.fileIndex)) { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid HTTP file failure', message.sessionId); return; }
     session.updatedAt = Date.now();
     this.send(other, { version: 1, type: 'lan-stream.failed', from: peer.id, sessionId: session.id, transferId: message.transferId, fileIndex: message.fileIndex });
@@ -541,7 +542,7 @@ export class SignalingHub {
     const session = this.sessions.get(sessionId);
     // A peer's final in-flight ACK/checkpoint may cross session.close on the
     // other TCP connection. Discard only frames from that closed relay's members.
-    const closed = this.closedRelays.get(sessionId);
+    const closed = this.closedSessions.get(sessionId);
     if (!session && closed && closed.expiresAt > Date.now() && closed.members.has(peer.id)) return;
     const other = session && this.peers.get(session.initiator === peer.id ? session.receiver : session.initiator);
     if (!session || !session.relayPeers?.has(peer.id) || session.relayPeers.size !== 2 || !other || !this.relayAllowed(other) || !this.canReach(peer, other)) { this.evict(peer, 1008, 'Unauthorized relay session'); return; }
@@ -568,25 +569,31 @@ export class SignalingHub {
     destination.relaySources.clear();
   }
 
-  private rememberClosedRelay(session: Session): void {
+  private rememberClosedSession(session: Session): void {
     const now = Date.now();
-    for (const [id, relay] of this.closedRelays) if (relay.expiresAt <= now) this.closedRelays.delete(id);
-    if (session.relayPeers?.size) {
-      this.closedRelays.set(session.id, { members: new Set(session.relayPeers), expiresAt: now + 10_000 });
-      while (this.closedRelays.size > 256) {
-        const oldest = this.closedRelays.keys().next().value;
+    for (const [id, relay] of this.closedSessions) if (relay.expiresAt <= now) this.closedSessions.delete(id);
+    if (session.relayPeers?.size || session.streamTransferId) {
+      this.closedSessions.set(session.id, { members: new Set([session.initiator, session.receiver]), expiresAt: now + 10_000, ...(session.streamTransferId ? { streamTransferId: session.streamTransferId } : {}) });
+      while (this.closedSessions.size > 256) {
+        const oldest = this.closedSessions.keys().next().value;
         if (oldest === undefined) break;
-        this.closedRelays.delete(oldest);
+        this.closedSessions.delete(oldest);
       }
     }
   }
 
+  private wasClosedHttpSession(peerId: string, otherId: string, sessionId: string): boolean {
+    const closed = this.closedSessions.get(sessionId);
+    return !!closed?.streamTransferId && closed.expiresAt > Date.now() && closed.members.has(peerId) && closed.members.has(otherId);
+  }
+
   private closeSession(peer: Peer, to: string, sessionId: string): void {
     const session = this.sessions.get(sessionId);
+    if (!session && this.wasClosedHttpSession(peer.id, to, sessionId)) return;
     if (session === undefined || !(session.initiator === peer.id && session.receiver === to || session.receiver === peer.id && session.initiator === to)) {
       this.fail(peer, 'SESSION_UNAVAILABLE', 'No matching negotiation exists', sessionId); return;
     }
-    this.rememberClosedRelay(session);
+    this.rememberClosedSession(session);
     this.sessions.delete(sessionId);
     this.streams?.cancel(sessionId, true);
     const other = this.peers.get(to);
@@ -648,7 +655,7 @@ export class SignalingHub {
     for (const session of this.sessions.values()) {
       if (session.initiator === peer.id || session.receiver === peer.id) {
         if (!this.stopping && session.streamTransferId && session.answered) { session.disconnectedAt ??= Date.now(); continue; }
-        this.rememberClosedRelay(session);
+        this.rememberClosedSession(session);
         this.sessions.delete(session.id);
         this.streams?.cancel(session.id, true);
         const other = this.peers.get(session.initiator === peer.id ? session.receiver : session.initiator);

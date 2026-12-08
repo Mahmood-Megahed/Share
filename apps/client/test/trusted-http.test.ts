@@ -43,3 +43,21 @@ describe('HTTP auto-accept uses the saved LAN identity policy', () => {
     }
   });
 });
+
+it('accepting with inline trust persists the identity and automatically accepts the next HTTP offer', async () => {
+  const runtime = new ClientRuntime(); runtimes.push(runtime);
+  Object.assign(runtime, { client: { stop: () => {}, closeSession: () => {} }, endpoint: 'ws://127.0.0.1:8787/ws', snapshot: { ...runtime.getSnapshot(), devices: [peer], connectionMode: 'lan', connectionRoute: 'lan' } satisfies ClientSnapshot });
+  const answers: Array<false | number[]> = [];
+  vi.mocked(receiveLanHttp).mockImplementation(async (_client, _offer, _manifest, _endpoint, _signal, consent, _progress, complete) => {
+    const answer = await consent(); answers.push(answer); if (answer !== false) complete([]);
+  });
+  const internal = runtime as unknown as { receiveHttp(offer: LanStreamOffer): Promise<void> };
+  const receiving = internal.receiveHttp(offer);
+  await vi.waitFor(() => expect(runtime.getSnapshot().incoming?.peer.id).toBe(peer.id));
+  expect(runtime.getSnapshot().trustedDevices).toEqual([]);
+  await runtime.accept([0], true); await receiving;
+  const restored = new ClientRuntime(); runtimes.push(restored);
+  expect(restored.getSnapshot().trustedDevices?.map((device) => device.deviceId)).toEqual([peer.id]);
+  await internal.receiveHttp({ ...offer, sessionId: '42345678-1234-4123-8123-123456789012', transferId: '52345678-1234-4123-8123-123456789012' });
+  expect(answers).toEqual([[0], [0]]); expect(runtime.getSnapshot().incoming).toBeNull(); expect(runtime.getSnapshot().active?.autoAccepted).toBe(true);
+});

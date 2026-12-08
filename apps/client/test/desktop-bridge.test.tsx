@@ -142,7 +142,7 @@ it('warns in the incoming modal and enables acceptance after selecting a subset 
   await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   const accept = screen.getByRole('button', { name: /^Accept/ });
   await waitFor(() => expect((accept as HTMLButtonElement).disabled).toBe(false));
-  fireEvent.click(accept); await waitFor(() => expect(model.accept).toHaveBeenCalledExactlyOnceWith([1]));
+  fireEvent.click(accept); await waitFor(() => expect(model.accept).toHaveBeenCalledExactlyOnceWith([1], false));
 });
 
 it('shows the Windows SendTo toggle and forwards a one-click opt-in', async () => {

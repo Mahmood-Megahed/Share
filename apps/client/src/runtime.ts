@@ -35,6 +35,7 @@ export interface IncomingView { offer: IncomingTransfer; peer: Device; expiresAt
 export interface TrustedPeer { token: string; peer: Pick<Device, 'name' | 'type' | 'os'>; }
 export interface TransferHistoryEntry extends TransferSummary { transport?: 'LAN HTTP' | 'P2P' | 'LAN TCP'; averageSpeed?: number; savedPaths?: string[]; skippedPaths?: string[]; id: string; direction: 'send' | 'receive'; peerName: string; status: HistoryStatus; verified: boolean; timestamp: number; publishedUri?: string; mimeType?: string; }
 export interface ClientSnapshot {
+  transfers?: readonly TransferView[];
   lastTransferTiming?: TransferTimingSummary;
   preferLocalTcp?: boolean; lanRelayAvailable?: boolean; lastTransportError?: string | null;
   queue?: readonly QueuedTransfer[];
@@ -51,11 +52,11 @@ export interface ClientModel {
   recordGuestReceive?(entry: TransferHistoryEntry): void;
   subscribe(listener: () => void): () => void; getSnapshot(): ClientSnapshot; start(): void; stop(): void;
   retry?(id: string): Promise<void>;
-  resetLanBytesSaved?(): void; pause?(): void; resume?(): Promise<void>; discard?(): Promise<void>;
+  resetLanBytesSaved?(): void; pause?(id?: string): void; resume?(id?: string): Promise<void>; discard?(): Promise<void>;
   sendMany?(tree: SourceTree, peers: readonly Device[]): void; sendTextMany?(text: string, peers: readonly Device[]): void; removeQueued?(id: string): void; clearQueue?(): void;
   setAutoCopyTrustedText?(value: boolean): void;
   sendText?(text: string, peer: Device): Promise<void>; setAutoAcceptTrusted?(value: boolean): void;
-  send(tree: SourceTree, peer: Device): Promise<void>; accept(acceptedFileIndices?: number[]): Promise<void>; decline(): void; cancel(): void; rename(name: string): void; dismiss(): void;
+  send(tree: SourceTree, peer: Device): Promise<void>; accept(acceptedFileIndices?: number[], alwaysTrust?: boolean): Promise<void>; decline(): void; cancel(id?: string): void; rename(name: string): void; dismiss(): void;
   createPair(): void; joinPairCode(code: string): void; joinPairQr(payload: string): void; respondPair(requestId: string, accept: boolean): void; cancelPair(): void;
   setDeviceTrusted?(deviceId: string, trusted: boolean): void;
   setPreferLocalTcp?(value: boolean): void;
@@ -122,6 +123,11 @@ export function historyEntryFromTransfer(transfer: TransferView, timestamp = Dat
   };
 }
 
+// Engines borrow readers; only the session's reference-counted tree owns cleanup.
+function borrowSourceTree(tree: SourceTree): SourceTree {
+  return { manifest: tree.manifest, sources: tree.sources.map((source) => ({ id: source.id, size: source.size, read: source.read.bind(source), async close() {} })), async close() {} };
+}
+
 export class ClientRuntime implements ClientModel {
   private snapshot: ClientSnapshot = {
     devices: [], status: 'stopped', profile: profile(), serverUrl: '', connectionMode: readConnectionMode(), connectionRoute: null, serverOverride: readServerOverride(), discovering: false, active: null, incoming: null, problem: null,
@@ -134,8 +140,13 @@ export class ClientRuntime implements ClientModel {
   };
   private cleanupBarrier: Promise<unknown> = Promise.resolve();
   private readonly queue = new TransferQueue(async (tree, peer, signal) => {
-    return await this.runSend(tree, peer, signal) ?? { status: 'failed' };
-  }, () => this.busy() || this.snapshot.active?.resumable === true || this.snapshot.status !== 'online', (queue) => this.patch({ queue }), (queueOutcomes) => this.patch({ queueOutcomes }));
+    return await this.runQueuedSend(tree, peer, signal) ?? { status: 'failed' };
+  }, () => this.receivingBusy() || this.snapshot.status !== 'online', (queue) => this.patch({ queue }), (queueOutcomes) => this.patch({ queueOutcomes }));
+  private readonly outgoing = new Map<string, ClientRuntime>();
+  private readonly outgoingViews = new Map<string, TransferView>();
+  private outgoingService: Promise<void> | undefined;
+  private outgoingCount = 0;
+  private readonly outgoingHttpSessions = new Map<string, string>();
   private listeners = new Set<() => void>();
   private readonly presence = new PeerPresence((devices) => this.patch({ devices }));
   private client: SignalingClient | undefined;
@@ -152,7 +163,8 @@ export class ClientRuntime implements ClientModel {
   private httpPause: HttpPauseController | undefined;
   private httpSession: { sessionId: string; peerId: string; incoming: boolean } | undefined;
   private storage: { destination: WritableDestination; prepare(offer: IncomingTransfer, automatic?: boolean, acceptedFileIndices?: readonly number[]): Promise<void>; cleanup(): Promise<void>; readonly text?: string | undefined; readonly downloadUrl?: string | undefined; readonly historyFile?: { uri: string; mime: string } | undefined } | undefined;
-  private readonly transferService: AndroidTransferServiceAdapter | undefined = createTransferService();
+  private readonly transferService: AndroidTransferServiceAdapter | undefined;
+  constructor(private readonly owner?: ClientRuntime) { this.transferService = owner ? undefined : createTransferService(); }
   private consent: ((accept: boolean | { acceptedFileIndices: number[] }) => void) | undefined;
   private generation = 0;
   private readonly deviceId = stableDeviceId();
@@ -189,6 +201,7 @@ export class ClientRuntime implements ClientModel {
     if (terminal.has(next.state as HistoryStatus) && (!this.historyRecorded.has(next.id) || next.verified)) this.recordHistory(next);
   }
   private recordHistory(transfer: TransferView): void {
+    if (this.owner) { this.owner.recordHistory(transfer); return; }
     const alreadyRecorded = this.historyRecorded.has(transfer.id);
     if (alreadyRecorded && !transfer.publishedUri && !transfer.verified) return;
     this.historyRecorded.add(transfer.id);
@@ -198,7 +211,8 @@ export class ClientRuntime implements ClientModel {
     this.patch({ history, lanBytesSaved: recordCompletedLanTransfer(transfer) });
     savePreference('history', JSON.stringify(history));
   }
-  private busy(): boolean { return !!this.snapshot.active && !terminal.has(this.snapshot.active.state as HistoryStatus); }
+  private receivingBusy(): boolean { return !!this.snapshot.active && this.snapshot.active.direction === 'receive' && (!terminal.has(this.snapshot.active.state as HistoryStatus) || this.snapshot.active.resumable === true); }
+  private busy(): boolean { return [...this.outgoing.values()].some((session) => session.busy() || session.snapshot.active?.resumable) || !!this.snapshot.active && !terminal.has(this.snapshot.active.state as HistoryStatus); }
 
   start(): void {
     void this.restoreResume();
@@ -329,9 +343,14 @@ export class ClientRuntime implements ClientModel {
     } catch { this.patch({ status: 'stopped', connectionRoute: null, problem: 'connectionFailed' }); }
   }
   stop(): void {
+    for (const session of this.outgoing.values()) {
+      session.clearQueue(); session.active({ state: 'cancelled', resumable: false, reconnecting: false });
+      session.release(true); void session.discard();
+    }
+    this.outgoing.clear();
     for (const payload of this.retryPayloads.values()) void payload.tree.close();
     this.retryPayloads.clear();
-    this.queue.clear(); this.presence.clear(); this.localTcpPeers.clear();
+    this.queue.clear(true); this.presence.clear(); this.localTcpPeers.clear();
     clearInterval(this.expiryTimer); clearTimeout(this.retryTimer); clearTimeout(this.resumeTimer);
     this.resumeDeadline = 0; this.resuming = false;
     if (this.snapshot.active?.resumable || this.busy()) this.active({ state: 'interrupted', resumable: true, reconnecting: false });
@@ -402,11 +421,13 @@ export class ClientRuntime implements ClientModel {
   }
   dismiss(): void {
     const id = this.snapshot.active?.id;
+    const session = id ? this.outgoing.get(id) : undefined;
+    if (session && id) { session.dismiss(); this.outgoing.delete(id); }
     if (id) { const payload = this.retryPayloads.get(id); this.retryPayloads.delete(id); void payload?.tree.close(); this.queue.markRetried(id); this.active({ retryable: false }); }
     this.patch({ problem: null });
   }
   decline(): void { this.consent?.(false); }
-  async accept(acceptedFileIndices?: number[]): Promise<void> {
+  async accept(acceptedFileIndices?: number[], alwaysTrust = false): Promise<void> {
     const incoming = this.snapshot.incoming;
     const storage = this.storage;
     const consent = this.consent;
@@ -420,12 +441,26 @@ export class ClientRuntime implements ClientModel {
       await this.beginNativeService();
       if (!incoming.offer.signal.aborted && this.consent === consent) {
         this.active({ ...this.summary(incoming.offer.manifest, indices), ...(indices ? { acceptedFileIndices: indices } : {}) });
+        if (alwaysTrust) this.setDeviceTrusted(incoming.peer.id, true);
         consent?.(indices ? { acceptedFileIndices: indices } : true);
       }
     }
     catch (error) { if (this.consent !== consent) return; consent?.(false); if (error instanceof InsufficientStorageError) this.active({ detail: error.message }); else if (!(error instanceof DOMException && error.name === 'AbortError')) this.patch({ problem: 'unsupported' }); }
   }
-  cancel(): void { void this.peer?.engine?.cancel().catch(() => undefined); this.active({ state: 'cancelled' }); this.release(); void this.discard(); }
+  cancel(id?: string): void {
+    const session = id ? this.outgoing.get(id) : this.outgoing.get(this.snapshot.active?.id ?? '');
+    if (session) { session.cancel(); return; }
+    if (id && id !== this.snapshot.active?.id) return;
+    const peer = this.peer;
+    if (peer) {
+      const controller = this.controller; this.peer = undefined; this.controller = undefined;
+      // Finish CANCEL/ACK before closing this peer, without racing engine.close().
+      this.cleanupBarrier = this.cleanupBarrier.then(async () => {
+        await peer.engine.cancel().catch(() => undefined); await peer.close();
+      }).catch(() => undefined).finally(() => controller?.abort());
+    }
+    this.active({ state: 'cancelled' }); this.release(); void this.discard();
+  }
   private armPairSafetyTimer(): void {
     clearTimeout(this.pairSafetyTimer);
     this.pairSafetyTimer = setTimeout(() => {
@@ -507,6 +542,14 @@ export class ClientRuntime implements ClientModel {
     savePreference('trustedPeers', JSON.stringify(trustedPeers));
   }
   private message(message: ServerMessage): void {
+    if (message.type === 'lan-stream.offer' && this.outgoingHttpSessions.get(message.sessionId) === message.from) return;
+    if ('sessionId' in message && message.sessionId) {
+      for (const session of this.outgoing.values()) {
+        if (session.httpSession?.sessionId === message.sessionId || session.negotiation?.sessionId === message.sessionId) {
+          session.message(message); return;
+        }
+      }
+    }
     if (message.type === 'lan-stream.control') {
       if (message.sessionId === this.httpSession?.sessionId && message.from === this.httpSession.peerId && message.transferId === this.snapshot.active?.id) this.setHttpPaused(message.paused);
       return;
@@ -544,7 +587,7 @@ export class ClientRuntime implements ClientModel {
       this.active({ state: 'connecting', reconnecting: true });
       this.armResumeDeadline();
       const token = this.generation;
-      void this.connect(peer, false, message).then((connection) => connection.engine.sendTree(tree, { transferId: pending.id, resume: true })).catch(() => { if (token === this.generation) this.interrupted(); });
+      void this.connect(peer, false, message).then((connection) => connection.engine.sendTree(borrowSourceTree(tree), { transferId: pending.id, resume: true })).catch(() => { if (token === this.generation) this.interrupted(); });
       return;
     }
     this.release(this.snapshot.active?.resumable === true);
@@ -757,11 +800,28 @@ export class ClientRuntime implements ClientModel {
   removeQueued(id: string): void { this.queue.remove(id); }
   clearQueue(): void {
     this.queue.clear();
+    for (const [id, session] of this.outgoing) {
+      if (session.snapshot.active && terminal.has(session.snapshot.active.state as HistoryStatus)) {
+        session.clearQueue(); session.dismiss(); this.outgoing.delete(id); this.outgoingViews.delete(id);
+      }
+    }
+    this.patch({ transfers: [...this.outgoingViews.values()] });
     for (const payload of this.retryPayloads.values()) void payload.tree.close();
     this.retryPayloads.clear();
     if (this.snapshot.active?.retryable) this.active({ retryable: false });
   }
   async retry(id: string): Promise<void> {
+    const session = this.outgoing.get(id);
+    const retained = session?.retryPayloads.get(id);
+    if (session && retained) {
+      const peer = this.snapshot.devices.find((device) => device.id === retained.peer.id);
+      if (!peer || this.snapshot.status !== 'online') return;
+      this.queue.markRetried(id); session.retryPayloads.delete(id); session.active({ retryable: false });
+      const view = this.outgoingViews.get(id);
+      if (view) this.outgoingViews.set(id, { ...view, retryable: false });
+      this.patch({ transfers: [...this.outgoingViews.values()] }); this.outgoing.delete(id);
+      this.queue.enqueue(retained.tree, [peer]); await retained.tree.close(); return;
+    }
     const payload = this.retryPayloads.get(id);
     if (!payload || this.snapshot.status !== 'online') return;
     const peer = this.snapshot.devices.find((device) => device.id === payload.peer.id);
@@ -771,6 +831,42 @@ export class ClientRuntime implements ClientModel {
     this.retryPayloads.delete(id); await payload.tree.close();
   }
   async send(tree: SourceTree, device: Device): Promise<void> { this.sendMany(tree, [device]); }
+  private async runQueuedSend(tree: SourceTree, device: Device, signal: AbortSignal): Promise<QueueResult | void> {
+    // Each owner has its own controllers, journal, negotiation, pause and cleanup barrier.
+    this.outgoingCount++;
+    const session = new ClientRuntime(this);
+    session.client = this.client; session.endpoint = this.endpoint;
+    const text = this.textSources.get(tree.manifest);
+    if (text !== undefined) session.textSources.set(tree.manifest, text);
+    session.snapshot = { ...this.snapshot, active: null, incoming: null, transfers: [], history: [] };
+    const publish = () => {
+      const active = session.snapshot.active;
+      if (!active) return;
+      this.outgoing.set(active.id, session); this.outgoingViews.set(active.id, active);
+      for (const [id, view] of this.outgoingViews) {
+        if (this.outgoingViews.size <= 50) break;
+        if (terminal.has(view.state as HistoryStatus) && !this.outgoing.has(id)) this.outgoingViews.delete(id);
+      }
+      const previous = this.snapshot.active;
+      const primary = previous?.direction === 'receive' ? previous : [...this.outgoingViews.values()].find((view) => !terminal.has(view.state as HistoryStatus)) ?? active;
+      this.patch({ transfers: [...this.outgoingViews.values()], active: primary, ...(session.snapshot.lastTransferTiming ? { lastTransferTiming: session.snapshot.lastTransferTiming } : {}) });
+      if (active.progress && active.state === 'transferring') void this.transferService?.progress(active.progress).catch(() => undefined);
+    };
+    const unsubscribe = session.subscribe(publish);
+    try {
+      this.outgoingService ??= this.transferService?.start(() => { for (const current of this.outgoing.values()) current.cancel(); }).catch(() => undefined) ?? Promise.resolve();
+      await this.outgoingService;
+      return await session.runSend(tree, device, signal);
+    }
+    finally {
+      publish();
+      if (!session.snapshot.active?.resumable) unsubscribe();
+      // Retry and resume retain the owner's lease until retry, dismissal or shutdown.
+      const active = session.snapshot.active;
+      if (active && !active.retryable && !active.resumable) this.outgoing.delete(active.id);
+      if (--this.outgoingCount === 0) { this.outgoingService = undefined; void this.transferService?.stop().catch(() => undefined); }
+    }
+  }
   private async runSend(tree: SourceTree, device: Device, signal: AbortSignal): Promise<QueueResult | void> {
     if (signal.aborted) return;
     if (this.busy() || this.snapshot.active?.resumable || this.snapshot.status !== 'online') { await tree.close(); this.patch({ problem: 'busy' }); return; }
@@ -799,6 +895,8 @@ export class ClientRuntime implements ClientModel {
       if (client?.lanStreamAvailable && this.endpoint && !isTextManifest(tree.manifest) && tree.manifest.fileCount) {
         const controller = new AbortController(); this.controller = controller;
         const sessionId = randomTransferId(); this.httpSession = { sessionId, peerId: device.id, incoming: false };
+        const offers = (this.owner ?? this).outgoingHttpSessions; offers.set(sessionId, device.id);
+        while (offers.size > 256) { const oldest = offers.keys().next().value; if (oldest) offers.delete(oldest); }
         const pause = new HttpPauseController(); this.httpPause = pause;
         this.active({ transportKind: 'lan-http' });
         await sendLanHttp(client, tree, device.id, id, sessionId, this.endpoint, controller.signal, {
@@ -813,7 +911,7 @@ export class ClientRuntime implements ClientModel {
         if (this.snapshot.active?.state === 'declined') return;
       } else {
         const peer = await this.connect(device, true);
-        await peer.engine.sendTree(tree, { transferId: id });
+        await peer.engine.sendTree(borrowSourceTree(tree), { transferId: id });
       }
       if (token === this.generation) this.active({ state: 'complete', verified: true });
       void this.transferService?.stop().catch(() => undefined);
@@ -928,13 +1026,19 @@ export class ClientRuntime implements ClientModel {
     if (paused) void this.transferService?.stop().catch(() => undefined);
     else void this.beginNativeService();
   }
-  pause(): void {
+  pause(id?: string): void {
+    const owner = this.outgoing.get(id ?? this.snapshot.active?.id ?? '');
+    if (owner) { owner.pause(); return; }
+    if (id && id !== this.snapshot.active?.id) return;
     const session = this.httpSession; const active = this.snapshot.active;
     if (!session || !active || active.state !== 'transferring') return;
     this.client?.controlLanStream(session.peerId, session.sessionId, active.id, true);
     this.setHttpPaused(true);
   }
-  async resume(): Promise<void> {
+  async resume(id?: string): Promise<void> {
+    const session = this.outgoing.get(id ?? this.snapshot.active?.id ?? '');
+    if (session) { await session.resume(); return; }
+    if (id && id !== this.snapshot.active?.id) return;
     if (this.httpPause?.paused && this.httpSession && this.snapshot.active) {
       this.client?.controlLanStream(this.httpSession.peerId, this.httpSession.sessionId, this.snapshot.active.id, false);
       this.setHttpPaused(false); return;
@@ -966,7 +1070,7 @@ export class ClientRuntime implements ClientModel {
       const peer = await this.connect(active.peer, true);
       await this.beginNativeService();
       if (token !== this.generation) return;
-      await peer.engine.sendTree(tree, { transferId: active.id, resume: true });
+      await peer.engine.sendTree(borrowSourceTree(tree), { transferId: active.id, resume: true });
     } catch {
       if (token !== this.generation) return;
       this.active({ state: 'interrupted', resumable: true, reconnecting: Date.now() < this.resumeDeadline });

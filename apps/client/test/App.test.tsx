@@ -181,7 +181,7 @@ describe('Phase 4B client', () => {
     expect(screen.getAllByText('2 B').length).toBeGreaterThan(0);
     expect(screen.getByText(/Request expires in/u)).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: 'Accept 1 of 1 files (2 B)' }));
-    expect(runtime.accept).toHaveBeenCalledExactlyOnceWith([0]);
+    expect(runtime.accept).toHaveBeenCalledExactlyOnceWith([0], false);
   });
 });
 describe('receive file selection and downloads', () => {
@@ -199,7 +199,7 @@ describe('receive file selection and downloads', () => {
     expect(screen.getByText(language === 'en' ? '1 of 3 files selected' : '1 من 3 ملفات محددة')).toBeTruthy();
     expect(screen.getByRole('status').textContent).toContain('4 B');
     await userEvent.click(screen.getByRole('button', { name: `${accept} 1 ${of} 3 ${files} (4 B)` }));
-    expect(runtime.accept).toHaveBeenCalledExactlyOnceWith([2]);
+    expect(runtime.accept).toHaveBeenCalledExactlyOnceWith([2], false);
   });
   it.each([['en', 'image/png', 'original.png', 'Download File'], ['ar', 'image/svg+xml', 'original.svg', 'تنزيل الملف']] as const)('offers one completed %s image with its original filename and cleans its object URL', async (language, mime, name, downloadFile) => {
     localStorage.setItem('lantern.language', language);
@@ -322,4 +322,18 @@ it.each([['en', 'Retry'], ['ar', 'إعادة المحاولة']] as const)('retr
   const active: TransferView = { id: 'retry-id', peer: device, direction: 'send', state: 'failed', retryable: true, primaryName: 'file.txt', fileCount: 1, folderCount: 0, totalBytes: '5', verified: false, progress: null };
   const runtime = model({ active }); runtime.retry = vi.fn(async () => {}); render(<App runtime={runtime} />);
   fireEvent.click(screen.getByRole('button', { name: label })); expect(runtime.retry).toHaveBeenCalledExactlyOnceWith('retry-id');
+});
+
+it('shows independent progress cards and targets pause, resume and cancel to the selected transfer', () => {
+  const base: TransferView = { id: 'first', peer: { ...device, name: 'Peer One' }, direction: 'send', state: 'transferring', primaryName: 'file.bin', fileCount: 1, folderCount: 0, totalBytes: '100', verified: false, progress: null, transportKind: 'lan-http' };
+  const runtime = model({ transfers: [base, { ...base, id: 'second', peer: { ...device, id: 'other', name: 'Peer Two' }, paused: true }] });
+  runtime.pause = vi.fn(); runtime.resume = vi.fn(async () => {});
+  render(<App runtime={runtime} />);
+  const first = screen.getByText('Peer One').closest('section')!;
+  const second = screen.getByText('Peer Two').closest('section')!;
+  expect(first.querySelector('[role="progressbar"]')).toBeTruthy(); expect(second.querySelector('[role="progressbar"]')).toBeTruthy();
+  fireEvent.click([...first.querySelectorAll('button')].find((button) => button.textContent === 'Pause')!);
+  fireEvent.click([...second.querySelectorAll('button')].find((button) => button.textContent === 'Resume')!);
+  fireEvent.click([...first.querySelectorAll('button')].find((button) => button.textContent === 'Cancel')!);
+  expect(runtime.pause).toHaveBeenCalledExactlyOnceWith('first'); expect(runtime.resume).toHaveBeenCalledExactlyOnceWith('second'); expect(runtime.cancel).toHaveBeenCalledExactlyOnceWith('first');
 });
