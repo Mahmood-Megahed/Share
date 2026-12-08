@@ -21,12 +21,15 @@ class LanternLocalHostPlugin : Plugin() {
     private var server: LanternLocalSignalingServer? = null
     private var registration: NsdManager.RegistrationListener? = null
     @Volatile private var destroyed = false
+    @Volatile private var hubId = ""
     private val nsd get() = context.getSystemService(NsdManager::class.java)
 
     @PluginMethod
     fun startLocalHost(call: PluginCall) {
         worker.execute {
             if (destroyed) { call.reject("Local host has been destroyed"); return@execute }
+            val requestedHubId = call.getString("deviceId").orEmpty()
+            hubId = requestedHubId.takeIf { it.matches(Regex("[0-9a-fA-F-]{36}")) } ?: java.util.UUID.randomUUID().toString()
             try {
                 if (server == null) {
                     val running = try { launch(8787) } catch (_: Exception) { launch(0) }
@@ -86,6 +89,8 @@ class LanternLocalHostPlugin : Plugin() {
             setPort(port)
             setAttribute("path", "/ws")
             setAttribute("hostRole", "android")
+            setAttribute("hubId", hubId)
+            setAttribute("protocolVersion", "1")
         }
         val manager = nsd ?: error("NSD is unavailable")
         manager.registerService(service, NsdManager.PROTOCOL_DNS_SD, listener)

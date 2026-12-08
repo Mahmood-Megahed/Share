@@ -33,6 +33,7 @@ class LanternDiscoveryPlugin : Plugin() {
     private class Scan(val call: PluginCall) {
         val excluded = call.getArray("excludeUrls")?.let { array -> (0 until array.length()).map { array.optString(it) }.toSet() } ?: emptySet()
         val urls = linkedSetOf<String>()
+        val hubs = linkedMapOf<String, Pair<String, String>>()
         val queue = ArrayDeque<NsdServiceInfo>()
         val seen = mutableSetOf<String>()
         val probeFound = AtomicBoolean(false)
@@ -105,7 +106,7 @@ class LanternDiscoveryPlugin : Plugin() {
             val scan = Scan(call)
             active = scan
             scan.timeout = Runnable { finish(scan) }
-            scan.timeout?.let { handler.postDelayed(it, (call.getInt("timeoutMs") ?: 3000).coerceIn(250, 3000).toLong()) }
+            scan.timeout?.let { handler.postDelayed(it, (call.getInt("timeoutMs") ?: 2200).coerceIn(250, 2500).toLong()) }
             try {
                 val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
                 scan.lock = wifi?.createMulticastLock("LanShareDiscovery")?.apply { setReferenceCounted(false); acquire() }
@@ -168,8 +169,10 @@ class LanternDiscoveryPlugin : Plugin() {
         if (path != "/ws" || service.port !in 1..65535) return
         val url = "ws://$host:${service.port}/ws"
         if (url in scan.excluded) return
-        if (scan.urls.add(url)) notifyListeners("serverDiscovered", JSObject().put("url", url).put("name", service.serviceName))
-        finish(scan)
+        val role = service.attributes["hostRole"]?.toString(Charsets.UTF_8)?.takeIf { it == "android" || it == "desktop" } ?: "desktop"
+        val deviceId = service.attributes["hubId"]?.toString(Charsets.UTF_8).orEmpty()
+        scan.hubs[url] = role to deviceId
+        if (scan.urls.add(url)) notifyListeners("serverDiscovered", JSObject().put("url", url).put("name", service.serviceName).put("role", role).put("hubId", deviceId))
     }
 
     private fun activeWifiAddress(): String? = runCatching {
@@ -203,8 +206,8 @@ class LanternDiscoveryPlugin : Plugin() {
                     handler.post {
                         if (active === scan && !scan.done) {
                             scan.urls.add(url)
-                            notifyListeners("serverDiscovered", JSObject().put("url", url).put("name", "LanShare host"))
-                            finish(scan)
+                            scan.hubs[url] = "desktop" to ""
+                            notifyListeners("serverDiscovered", JSObject().put("url", url).put("name", "LanShare host").put("role", "desktop"))
                         }
                     }
                 }
@@ -257,8 +260,13 @@ class LanternDiscoveryPlugin : Plugin() {
             scan.lock = null
         }
         val urls = JSArray()
-        scan.urls.forEach(urls::put)
-        scan.call.resolve(JSObject().put("urls", urls))
+        val hubs = JSArray()
+        scan.urls.sortedWith(compareBy<String> { if (scan.hubs[it]?.first == "android") 1 else 0 }.thenBy { scan.hubs[it]?.second.orEmpty() }.thenBy { it }).forEach { url ->
+            urls.put(url)
+            val metadata = scan.hubs[url]
+            hubs.put(JSObject().put("url", url).put("role", metadata?.first ?: "desktop").put("deviceId", metadata?.second.orEmpty()))
+        }
+        scan.call.resolve(JSObject().put("urls", urls).put("hubs", hubs))
     }
 
     override fun handleOnPause() { active?.let(::finish); super.handleOnPause() }

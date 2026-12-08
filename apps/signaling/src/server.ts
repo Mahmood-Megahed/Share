@@ -128,7 +128,7 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     const failed = (error: Error): void => { if (config.logLevel !== 'silent') process.stderr.write(JSON.stringify({ event: 'mdns_unavailable', message: error.message }) + '\n'); };
     try {
       bonjour = new Bonjour({}, failed);
-      const service = bonjour.publish({ name: `LanShare on ${hostname()}`, type: 'lantern', protocol: 'tcp', port: address.port, txt: { path: '/ws', name: hostname(), addresses: addresses.join(',') } });
+      const service = bonjour.publish({ name: `LanShare on ${hostname()}`, type: 'lantern', protocol: 'tcp', port: address.port, txt: { path: '/ws', name: hostname(), addresses: addresses.join(','), hostRole: 'desktop', hubId: hostname(), protocolVersion: '1' } });
       service.on('error', failed);
     } catch (error) { failed(error instanceof Error ? error : new Error('mDNS unavailable')); bonjour?.destroy(); bonjour = undefined; }
     return addresses;

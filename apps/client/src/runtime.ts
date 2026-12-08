@@ -20,14 +20,15 @@ import { createSourceTree, connectTransferPeer, sanitizeTransportError, randomTr
 import { createStorageAdapter } from './platform';
 import { createTransferService, type AndroidTransferServiceAdapter } from './android-transfer-service';
 import { cloudServerUrl, connectionRoute, defaultServerUrl, nativeAndroid, readConnectionMode, readServerOverride, saveServerUrl, type ConnectionMode, type ConnectionRoute } from './server-url';
-import { discoverLan } from './discovery';
+import { discoverLanHub } from './discovery';
+import { electLanHub } from './lan-hub-election';
 import { registerPlugin } from '@capacitor/core';
 import { readPreference, savePreference, type words } from './preferences';
 import type { TransferTimingSummary } from './transfer-timing';
 import { LanternNativeUi } from './android-native-plugins';
 
 interface LocalHostStatus { running: boolean; url?: string; lanUrl?: string; port?: number; addresses?: string[]; }
-export const localHost = registerPlugin<{ startLocalHost(): Promise<LocalHostStatus>; stopLocalHost(): Promise<LocalHostStatus>; getLocalHostStatus(): Promise<LocalHostStatus> }>('LanternLocalHost');
+export const localHost = registerPlugin<{ startLocalHost(options?: { deviceId?: string }): Promise<LocalHostStatus>; stopLocalHost(): Promise<LocalHostStatus>; getLocalHostStatus(): Promise<LocalHostStatus> }>('LanternLocalHost');
 
 export type ProblemKey = keyof typeof words.en;
 export type HistoryStatus = 'complete' | 'cancelled' | 'declined' | 'interrupted' | 'partial-failure' | 'failed';
@@ -42,7 +43,7 @@ export interface ClientSnapshot {
   preferLocalTcp?: boolean; lanRelayAvailable?: boolean; lastTransportError?: string | null;
   queue?: readonly QueuedTransfer[];
   queueOutcomes?: readonly QueueOutcome[];
-  devices: readonly Device[]; status: ConnectionStatus; profile: DeviceProfile; serverUrl: string; connectionMode?: ConnectionMode; connectionRoute?: ConnectionRoute | null; serverOverride?: string; discovering?: boolean; hostingOffline?: boolean; active: TransferView | null; incoming: IncomingView | null; problem: ProblemKey | null;
+  devices: readonly Device[]; status: ConnectionStatus; profile: DeviceProfile; serverUrl: string; connectionMode?: ConnectionMode; connectionRoute?: ConnectionRoute | null; hubMode?: 'desktop' | 'this-device' | 'nearby-android' | undefined; serverOverride?: string; discovering?: boolean; hostingOffline?: boolean; active: TransferView | null; incoming: IncomingView | null; problem: ProblemKey | null;
   pairTicket: { code: string; expiresAt: number; qrPayload: string } | null;
   pairRequest: { requestId: string; from: Device; expiresAt: number } | null;
   pairPending: { requestId: string; expiresAt: number } | null;
@@ -249,8 +250,8 @@ export class ClientRuntime implements ClientModel {
     }
     if (mode === 'cloud') return cloudServerUrl();
     if (nativeAndroid()) {
-      this.patch({ discovering: true }); const lan = await discoverLan(signal);
-      if (signal.aborted) return ''; if (lan) return lan;
+      this.patch({ discovering: true }); const hub = await discoverLanHub(signal);
+      if (signal.aborted) return ''; if (hub) { this.patch({ hubMode: hub.role === 'desktop' ? 'desktop' : 'nearby-android' }); return hub.url; }
       const cloud = mode === 'auto' ? cloudServerUrl() : '';
       return cloud || this.startLocalHost(signal);
     }
@@ -260,11 +261,11 @@ export class ClientRuntime implements ClientModel {
   }
   private async startLocalHost(signal: AbortSignal): Promise<string> {
     if (signal.aborted) return '';
-    const host = await localHost.startLocalHost();
+    const host = await localHost.startLocalHost(this.deviceId ? { deviceId: this.deviceId } : undefined);
     if (signal.aborted) return '';
     if (!host.url || !host.lanUrl) throw new Error('Local host did not return its addresses');
     this.localLanUrl = host.lanUrl;
-    this.patch({ hostingOffline: true });
+    this.patch({ hostingOffline: true, hubMode: 'this-device' });
     return validateEndpoint(host.url);
   }
   hostOfflineRoom(): void {
@@ -294,9 +295,10 @@ export class ClientRuntime implements ClientModel {
       this.stop();
       const selection = new AbortController(); this.selection = selection;
       this.patch({ status: 'connecting', discovering: true, problem: null });
-      void discoverLan(selection.signal).then(async (lan) => {
-        if (selection.signal.aborted) return '';
-        return lan || this.startLocalHost(selection.signal);
+      void discoverLanHub(selection.signal).then(async (hub) => {
+        if (selection.signal.aborted) return undefined;
+        if (hub) { this.patch({ hubMode: hub.role === 'desktop' ? 'desktop' : 'nearby-android' }); return hub.url; }
+        return this.startLocalHost(selection.signal);
       }).then((endpoint) => {
         if (selection.signal.aborted || this.selection !== selection) return;
         this.selection = undefined; this.patch({ discovering: false });
@@ -306,22 +308,23 @@ export class ClientRuntime implements ClientModel {
           this.selection = undefined; this.patch({ discovering: false, status: 'stopped', problem: 'connectionFailed' });
         }
       });
-    }, 45_000);
+    }, 2500);
   }
   private scheduleElection(client: SignalingClient): void {
     if (!this.snapshot.hostingOffline || !this.localLanUrl || this.electionTimer) return;
     this.electionTimer = setTimeout(() => {
       this.electionTimer = undefined;
       if (this.client !== client || !this.snapshot.hostingOffline || !this.localLanUrl) return;
-      if (this.client?.connectionStatus === 'online' && this.snapshot.devices.length > 0 || this.busy() || this.snapshot.pairTicket || this.snapshot.pairRequest || this.snapshot.pairPending) { this.scheduleElection(client); return; }
+      if (this.busy() || this.snapshot.pairTicket || this.snapshot.pairRequest || this.snapshot.pairPending) { this.scheduleElection(client); return; }
       const own = this.localLanUrl;
       const selection = new AbortController(); this.selection = selection;
-      void discoverLan(selection.signal, [own]).then((lan) => {
+      void discoverLanHub(selection.signal, [own]).then((hub) => {
         if (selection.signal.aborted || this.client !== client) return;
         this.selection = undefined;
-        // Stable ordering merges simultaneous elections without both hosts yielding.
-        if (this.snapshot.devices.length === 0 && !this.busy() && !this.snapshot.pairTicket && !this.snapshot.pairRequest && !this.snapshot.pairPending && lan && lan.localeCompare(own, 'en', { numeric: true }) < 0) {
-          this.stop(); this.patch({ problem: null }); this.connectSignaling(lan);
+        const currentHub = { url: own, role: 'android' as const, ...(this.deviceId ? { deviceId: this.deviceId } : {}) };
+        const winner = electLanHub(hub ? [currentHub, hub] : [currentHub], currentHub, this.busy());
+        if (winner && winner.url !== own && !this.busy() && !this.snapshot.pairTicket && !this.snapshot.pairRequest && !this.snapshot.pairPending) {
+          this.stop(); this.patch({ problem: null, hubMode: winner.role === 'desktop' ? 'desktop' : 'nearby-android' }); this.connectSignaling(winner.url);
         } else this.scheduleElection(client);
       }).catch(() => { if (this.client === client && !selection.signal.aborted) { this.selection = undefined; this.scheduleElection(client); } });
     }, 5000);
@@ -364,7 +367,7 @@ export class ClientRuntime implements ClientModel {
     this.localLanUrl = undefined;
     for (const unsubscribe of this.unsubscribers) unsubscribe(); this.unsubscribers = [];
     this.client?.stop(); this.client = undefined; this.endpoint = undefined;
-    this.patch({ status: 'stopped', devices: [], discovering: false, hostingOffline: false, connectionRoute: null, serverUrl: '', lanRelayAvailable: false, pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null });
+    this.patch({ status: 'stopped', devices: [], discovering: false, hostingOffline: false, hubMode: undefined, connectionRoute: null, serverUrl: '', lanRelayAvailable: false, pairTicket: null, pairRequest: null, pairPending: null, pairMessage: null });
   }
   setServerUrl(value: string): boolean {
     if (this.busy()) { this.patch({ problem: 'busy' }); return false; }
@@ -379,16 +382,16 @@ export class ClientRuntime implements ClientModel {
     if (this.busy() || this.selection || this.snapshot.connectionMode === 'cloud' || this.snapshot.serverOverride || this.snapshot.pairTicket || this.snapshot.pairRequest || this.snapshot.pairPending) return;
     if (this.snapshot.status !== 'online') { this.rescanLan(); return; }
     const selection = new AbortController(); this.selection = selection;
-    const discovery = nativeAndroid() ? (async () => {
-      const host = this.snapshot.hostingOffline ? await localHost.getLocalHostStatus().catch(() => undefined) : undefined;
-      if (selection.signal.aborted || this.selection !== selection) return undefined;
-      if (host?.lanUrl) this.localLanUrl = host.lanUrl;
-      return discoverLan(selection.signal, host?.lanUrl ? [host.lanUrl] : []);
-    })() : cachedLanDiscovery(selection.signal, async () => undefined);
+      const discovery = nativeAndroid() ? (async () => {
+        const host = this.snapshot.hostingOffline ? await localHost.getLocalHostStatus().catch(() => undefined) : undefined;
+        if (selection.signal.aborted || this.selection !== selection) return undefined;
+        if (host?.lanUrl) this.localLanUrl = host.lanUrl;
+        return discoverLanHub(selection.signal, host?.lanUrl ? [host.lanUrl] : []);
+      })() : cachedLanDiscovery(selection.signal, async () => undefined).then((url) => url ? { url, role: 'desktop' as const } : undefined);
     void discovery.then((endpoint) => {
       if (selection.signal.aborted || this.selection !== selection) return;
       this.selection = undefined;
-      if (endpoint && endpoint !== this.endpoint && !this.busy()) { this.stop(); this.connectSignaling(endpoint); }
+      if (endpoint?.url && endpoint.url !== this.endpoint && !this.busy()) { this.stop(); this.patch({ hubMode: endpoint.role === 'desktop' ? 'desktop' : 'nearby-android' }); this.connectSignaling(endpoint.url); }
     }).catch(() => { if (this.selection === selection) this.selection = undefined; });
   }
   async testLanSpeed(): Promise<LanSpeedResult> {
