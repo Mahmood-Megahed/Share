@@ -37,6 +37,15 @@ describe('local transfer stage timing', () => {
     expect(timing.finish('failed', 0n)).toMatchObject({ fileCount: 48, handshakeMs: 40, networkTransferMs: 0, hashAndPublishMs: 0 });
   });
 
+  it('retains actual native execution details and sums read/write worker timings', () => {
+    const timing = new TransferTiming(() => 10);
+    timing.native(0, { networkTransferMs: 80, hashAndPublishMs: 50, execution: { path: 'kotlin-range-download', streams: 4, bufferBytes: 262144, networkReadMs: 75, diskWriteMs: 20, bytesPerSecond: 0 } });
+    timing.native(1, { networkTransferMs: 100, hashAndPublishMs: 30, execution: { path: 'kotlin-range-download', streams: 4, bufferBytes: 262144, networkReadMs: 95, diskWriteMs: 10, bytesPerSecond: 0 } });
+    const summary = timing.finish('complete', 100n);
+    expect(summary.executions).toEqual([{ path: 'kotlin-range-download', streams: 4, bufferBytes: 262144, networkReadMs: 170, diskWriteMs: 30, bytesPerSecond: 0 }]);
+    expect(JSON.parse(diagnosticsPayload(diagnosticSummary({ devices: [], serverUrl: '', lastTransferTiming: summary } as unknown as ClientSnapshot, [], false))).lastTransferTiming.executions).toEqual(summary.executions);
+  });
+
   it('keeps the last result in diagnostics without filenames or persistence', () => {
     const timing = new TransferTiming(() => 0); timing.handshakeComplete(1);
     const lastTransferTiming = timing.finish('failed', 0n);

@@ -235,12 +235,12 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const address = server?.http.address();
     const activePort = address && typeof address !== 'string' ? address.port : 0;
     const local = reusableLocalFile(url, activePort, rankedLanIpv4(), request.sha256, (token, fileIndex, hash) => server?.streams.savedFile(token, fileIndex, hash));
-    if (local && isInsideDirectory(downloads, local)) return { savedPath: local, folderPath: dirname(local), skipped: server?.streams.wasSkipped(url.pathname.split('/').at(-1) ?? '', Number(url.searchParams.get('fileIndex'))) };
+    if (local && isInsideDirectory(downloads, local)) return { execution: { path: 'desktop-local-reuse', streams: 0 }, savedPath: local, folderPath: dirname(local), skipped: server?.streams.wasSkipped(url.pathname.split('/').at(-1) ?? '', Number(url.searchParams.get('fileIndex'))) };
     const batchPaths = args['batchPaths'];
     if (batchPaths !== undefined && (!Array.isArray(batchPaths) || batchPaths.length > 4096 || batchPaths.some((path) => typeof path !== 'string'))) throw new Error('Invalid batch paths');
     if (organization === 'off' && duplicatePolicy === 'skip-identical' && !(groupLooseFiles && Array.isArray(batchPaths) && batchPaths.length >= 5 && batchPaths.every((path: string) => !path.includes('/') && !path.includes('\\')))) {
       const existing = await identicalDownload(downloads, request.path, request.size, request.sha256);
-      if (existing) return { savedPath: existing, folderPath: dirname(existing), skipped: true };
+      if (existing) return { execution: { path: 'desktop-local-reuse', streams: 0 }, savedPath: existing, folderPath: dirname(existing), skipped: true };
     }
     const key = request.operationId.split(':')[0]!;
     if (!downloadLayouts.has(key)) { if (downloadLayouts.size >= 64) throw new Error('Too many download sessions'); downloadLayouts.set(key, new DownloadLayout(downloads, duplicatePolicy, { paths: batchPaths as string[] ?? [request.path], enabled: groupLooseFiles, organization, senderName: typeof args['senderName'] === 'string' ? args['senderName'].slice(0, 160) : '' })); }
@@ -248,7 +248,7 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const pause = new HttpPauseController(); pauses.set(request.operationId, pause);
     try {
       const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause, duplicatePolicy, (reconnecting) => window?.webContents.send('desktop:progress', { operationId: request.operationId, reconnecting }), { bytesPerSecond: transferSpeedLimit, ...(downloadPacer ? { pacer: downloadPacer } : {}) });
-      return { savedPath, folderPath: dirname(savedPath) };
+      return { savedPath, folderPath: dirname(savedPath), execution: { path: 'desktop-http-download', streams: 1, bufferBytes: 262144, bytesPerSecond: transferSpeedLimit } };
     } finally { operations.delete(request.operationId); pauses.delete(request.operationId); }
   });
 }

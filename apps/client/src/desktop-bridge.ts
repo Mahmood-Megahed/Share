@@ -1,3 +1,4 @@
+import type { TransferExecution } from './transfer-timing.js';
 import type { TaskbarProgress } from './taskbar-progress.js';
 import type { SelfCheckInput } from './self-check.js';
 export type ReceiveOrganization = 'off' | 'sender' | 'type';
@@ -45,7 +46,7 @@ export interface DesktopBridge {
   setTransferActive(active: boolean): Promise<void>;
   notifyIncoming(body: string): Promise<void>;
   registerSource(file: File, metadata: DesktopSourceMetadata): Promise<{ sha256: string; sourceUrl: string }>;
-  download(input: { operationId: string; url: string; path: string; size: string; sha256: string; batchPaths?: string[]; senderName?: string }): Promise<{ savedPath: string; skipped?: boolean; folderPath?: string }>;
+  download(input: { operationId: string; url: string; path: string; size: string; sha256: string; batchPaths?: string[]; senderName?: string }): Promise<{ savedPath: string; skipped?: boolean; folderPath?: string; execution?: TransferExecution }>;
   setHttpPaused(operationId: string, paused: boolean): Promise<void>;
   setTransferPaused(paused: boolean): Promise<void>;
   cancel(operationId: string): Promise<void>;

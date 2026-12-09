@@ -47,12 +47,18 @@ export async function downloadToDisk(input: DesktopDownload, directory: string, 
       const output = await open(part, created ? 'a' : 'wx', 0o600); created = true;
       const watchdog = new StallWatchdog(() => response.destroy(new HttpNetworkError('LAN stream stalled')), options.stallMs);
       try {
-        const sink = new Writable({ highWaterMark: 256 * 1024, write(chunk: Buffer, _encoding, callback) {
+        const write = (chunk: Buffer, callback: (error?: Error | null) => void) => {
           if (received + chunk.length > size) { callback(new Error('Download exceeds declared size')); return; }
           void output.writeFile(chunk).then(() => {
             received += chunk.length; watchdog.progress(received - offset); progress(received); callback();
           }, (error: Error) => callback(error));
-        } });
+        };
+        const sink = new Writable({ highWaterMark: 256 * 1024,
+          write(chunk: Buffer, _encoding, callback) { write(chunk, callback); },
+          // A highWaterMark bounds queued bytes but does not combine writes.
+          // Drain queued HTTP fragments together after the active disk write.
+          writev(chunks, callback) { write(Buffer.concat(chunks.map(({ chunk }) => chunk as Buffer)), callback); },
+        });
         const throttle = options.bytesPerSecond ? pacingTransform(options.bytesPerSecond, options.pacer) : undefined;
         if (throttle) await pipeline(response, throttle, sink, { signal: streamSignal });
         else await pipeline(response, sink, { signal: streamSignal });

@@ -47,11 +47,12 @@ describe('batch staging', () => {
 });
 describe('diagnostics privacy', () => {
   it.each(['en', 'ar'] as const)('shows the last stage breakdown and failure status in %s', (language) => {
-    const state = { status: 'online', serverUrl: '', devices: [], active: null, lastTransferTiming: { handshakeMs: 12, networkTransferMs: 234, hashAndPublishMs: 56, fileCount: 48, effectiveMBps: 7.89, transport: 'Direct LAN HTTP', status: 'failed' } } as unknown as ClientSnapshot;
+    const state = { status: 'online', serverUrl: '', devices: [], active: null, lastTransferTiming: { handshakeMs: 12, networkTransferMs: 234, hashAndPublishMs: 56, fileCount: 48, effectiveMBps: 7.89, transport: 'Direct LAN HTTP', status: 'failed', executions: [{ path: 'kotlin-range-download', streams: 4, bufferBytes: 262144, bytesPerSecond: 0, networkReadMs: 123, diskWriteMs: 45 }] } } as unknown as ClientSnapshot;
     render(<DiagnosticsCard state={state} runtime={{} as ClientModel} language={language} copy={async () => {}} />);
     fireEvent.click(screen.getByText(language === 'en' ? 'Connection Diagnostics' : 'فحص الاتصال', { selector: 'summary' }));
     const region = screen.getByRole('region', { name: language === 'en' ? 'Last LAN transfer timing' : 'توقيت آخر نقل محلي' });
     for (const text of ['12.0 ms', '234.0 ms', '56.0 ms', '7.89 MB/s', language === 'en' ? 'Transfer failed' : 'فشل النقل']) expect(region.textContent).toContain(text);
+    for (const text of ['kotlin-range-download', '4', '256 KiB', '123.0 ms', '45.0 ms']) expect(region.textContent).toContain(text);
     expect(region.textContent).not.toContain(' / ');
   });
   it('copies only allowlisted health fields and sanitized endpoints', () => {

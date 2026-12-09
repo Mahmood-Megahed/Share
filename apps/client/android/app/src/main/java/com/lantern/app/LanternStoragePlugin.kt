@@ -230,18 +230,29 @@ class LanternStoragePlugin : Plugin() {
                 retryWake.await(remaining, TimeUnit.NANOSECONDS)
             }
         }
-        private var networkNanos = 0L
-        private var storageNanos = 0L
-        fun <T> network(operation: () -> T): T {
+        private val networkNanos = java.util.concurrent.atomic.AtomicLong(0)
+        private val storageNanos = java.util.concurrent.atomic.AtomicLong(0)
+        private val networkReadNanos = java.util.concurrent.atomic.AtomicLong(0)
+        private val networkWriteNanos = java.util.concurrent.atomic.AtomicLong(0)
+        private val diskReadNanos = java.util.concurrent.atomic.AtomicLong(0)
+        private val diskWriteNanos = java.util.concurrent.atomic.AtomicLong(0)
+        var path = "kotlin-download"
+        var streams = 1
+        var bytesPerSecond = 0L
+        private fun <T> measured(counter: java.util.concurrent.atomic.AtomicLong, operation: () -> T): T {
             val started = SystemClock.elapsedRealtimeNanos()
-            try { return operation() } finally { networkNanos += SystemClock.elapsedRealtimeNanos() - started }
+            try { return operation() } finally { counter.addAndGet(SystemClock.elapsedRealtimeNanos() - started) }
         }
-        fun <T> storage(operation: () -> T): T {
-            val started = SystemClock.elapsedRealtimeNanos()
-            try { return operation() } finally { storageNanos += SystemClock.elapsedRealtimeNanos() - started }
-        }
-        fun addNetworkTime(nanos: Long) { networkNanos += nanos }
-        fun timing(): JSObject = JSObject().put("networkTransferMs", networkNanos / 1_000_000.0).put("hashAndPublishMs", storageNanos / 1_000_000.0)
+        fun <T> network(operation: () -> T): T = measured(networkNanos, operation)
+        fun <T> storage(operation: () -> T): T = measured(storageNanos, operation)
+        fun <T> networkRead(operation: () -> T): T = network { measured(networkReadNanos, operation) }
+        fun <T> networkWrite(operation: () -> T): T = network { measured(networkWriteNanos, operation) }
+        fun <T> diskRead(operation: () -> T): T = measured(diskReadNanos, operation)
+        fun <T> diskWrite(operation: () -> T): T = measured(diskWriteNanos, operation)
+        fun timing(): JSObject = JSObject().put("networkTransferMs", networkNanos.get() / 1_000_000.0).put("hashAndPublishMs", storageNanos.get() / 1_000_000.0)
+            .put("execution", JSObject().put("path", path).put("streams", streams).put("bufferBytes", HTTP_BUFFER_BYTES).put("bytesPerSecond", bytesPerSecond)
+                .put("networkReadMs", networkReadNanos.get() / 1_000_000.0).put("networkWriteMs", networkWriteNanos.get() / 1_000_000.0)
+                .put("diskReadMs", diskReadNanos.get() / 1_000_000.0).put("diskWriteMs", diskWriteNanos.get() / 1_000_000.0))
         @Volatile private var retryWake = java.util.concurrent.CountDownLatch(1)
         @Volatile var pauseRevision = 0
         @Volatile private var paused = false
@@ -310,6 +321,7 @@ class LanternStoragePlugin : Plugin() {
         val pacer = if (rate > 0) httpPacers.computeIfAbsent(rate) { HttpPacer(it) } else null
         val stallMs = call.getInt("stallMs")?.toLong()?.takeIf { it in 1L..60_000L } ?: 12_000L
         val task = HttpTask(context, pacer, stallMs) { value -> notifyListeners("httpProgress", JSObject().put("operationId", id).put("reconnecting", value)) }
+        task.bytesPerSecond = rate
         synchronized(guestLock) {
             if (destroyed || httpTasks.size >= 4 || httpTasks.putIfAbsent(id, task) != null) { call.reject("HTTP operation unavailable"); return }
         }
@@ -323,6 +335,7 @@ class LanternStoragePlugin : Plugin() {
                         is java.net.ConnectException, is java.net.NoRouteToHostException, is java.net.UnknownHostException -> "Cannot reach $host. Allow LanShare through the host firewall."
                         else -> "${error.message ?: "Request failed"} ($host)"
                     }
+                    notifyListeners("httpProgress", JSObject().put("operationId", id).put("timing", task.timing()))
                     call.reject(reason, error)
                 }
                 finally { try { task.reconnecting(false); task.progress?.close(); task.cancel() } finally { httpTasks.remove(id, task) } }
@@ -361,6 +374,7 @@ class LanternStoragePlugin : Plugin() {
         val sessionId = call.getString("sessionId") ?: return call.reject("Missing session")
         val fileIndex = call.getInt("fileIndex") ?: return call.reject("Missing file index")
         runHttp(call) { task ->
+            task.path = "kotlin-upload"
             val source = sources[handle] ?: error("Source expired")
             task.progress = httpProgress(call, task, source.name ?: metadata(source.uri).name, source.size)
             fun connect(method: String): java.net.HttpURLConnection = httpConnection(url).also { connection ->
@@ -379,7 +393,7 @@ class LanternStoragePlugin : Plugin() {
                     // Fresh files have no retained bytes; probe only on retry.
                     if (needsOffsetProbe) {
                         val head = connect("HEAD")
-                        if (head.responseCode in listOf(408, 502, 503, 504) || head.getHeaderField("Upload-In-Progress") == "true") throw java.io.IOException("HTTP upload offset temporarily unavailable")
+                        if (task.network { head.responseCode } in listOf(408, 502, 503, 504) || head.getHeaderField("Upload-In-Progress") == "true") throw java.io.IOException("HTTP upload offset temporarily unavailable")
                         check(head.responseCode == 200) { "HTTP ${head.responseCode}: upload offset rejected" }
                         offset = head.getHeaderField("Upload-Offset")?.toLongOrNull() ?: error("Missing upload offset")
                         check(offset in 0..source.size) { "Invalid upload offset" }
@@ -400,23 +414,24 @@ class LanternStoragePlugin : Plugin() {
                         // Rehash the exact retained prefix without sending it again.
                         while (position < offset) {
                             task.check()
-                            val count = try { stream.read(buffer, 0, minOf(buffer.size.toLong(), offset - position).toInt()) } catch (error: java.io.IOException) { throw IllegalStateException("Source read failed", error) }
+                            val count = try { task.storage { task.diskRead { stream.read(buffer, 0, minOf(buffer.size.toLong(), offset - position).toInt()) } } } catch (error: java.io.IOException) { throw IllegalStateException("Source read failed", error) }
                             if (count < 0) error("Source ended early"); if (count == 0) continue
-                            digest.update(buffer, 0, count); position += count
+                            task.storage { digest.update(buffer, 0, count) }; position += count
                         }
                         if (connection != null) {
                             task.watch()
-                            val output = connection.outputStream.buffered(HTTP_BUFFER_BYTES); task.output = output
+                            val output = task.network { connection.outputStream.buffered(HTTP_BUFFER_BYTES) }; task.output = output
                             output.use { sink ->
                                 while (position < source.size) {
                                     task.check()
-                                    val count = try { stream.read(buffer, 0, minOf(buffer.size.toLong(), source.size - position).toInt()) } catch (error: java.io.IOException) { throw IllegalStateException("Source read failed", error) }
+                                    val count = try { task.storage { task.diskRead { stream.read(buffer, 0, minOf(buffer.size.toLong(), source.size - position).toInt()) } } } catch (error: java.io.IOException) { throw IllegalStateException("Source read failed", error) }
                                     if (count < 0) error("Source ended early"); if (count == 0) continue
                                     task.pace(count)
-                                    digest.update(buffer, 0, count); sink.write(buffer, 0, count); position += count; task.advanced()
+                                    task.storage { digest.update(buffer, 0, count) }
+                                    task.networkWrite { sink.write(buffer, 0, count) }; position += count; task.advanced()
                                     task.progress?.update(position)
                                 }
-                                sink.flush()
+                                task.networkWrite { sink.flush() }
                             }
                             task.stopWatch(); task.output = null
                         }
@@ -425,18 +440,18 @@ class LanternStoragePlugin : Plugin() {
                     task.check()
                     val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
                     if (connection != null) {
-                        if (connection.responseCode in listOf(408, 502, 503, 504)) throw java.io.IOException("HTTP ${connection.responseCode}: host temporarily unavailable")
+                        if (task.network { connection.responseCode } in listOf(408, 502, 503, 504)) throw java.io.IOException("HTTP ${connection.responseCode}: host temporarily unavailable")
                         check(connection.responseCode == 201) { if (connection.responseCode == 507) "Not enough storage: free some space and retry" else "HTTP ${connection.responseCode}: upload rejected" }
                         val receipt = connection.inputStream.use { stream ->
                             val bytes = ByteArray(4097); var count = 0
-                            while (count < bytes.size) { val read = stream.read(bytes, count, bytes.size - count); if (read < 0) break; count += read }
+                            while (count < bytes.size) { val read = task.networkRead { stream.read(bytes, count, bytes.size - count) }; if (read < 0) break; count += read }
                             check(count < bytes.size) { "Oversized HTTP receipt" }; JSONObject(String(bytes, 0, count, Charsets.UTF_8))
                         }
                         check(receipt.optString("sha256") == sha256 && receipt.optString("size") == source.size.toString()) { "Upload SHA-256 mismatch" }
                     } else check(completedHash == sha256) { "Upload SHA-256 mismatch" }
                     task.closeConnection(reusable = true)
                     task.progress?.complete()
-                    call.resolve(JSObject().put("size", source.size.toString()).put("sha256", sha256))
+                    call.resolve(JSObject().put("size", source.size.toString()).put("sha256", sha256).put("timing", task.timing()))
                     break
                 } catch (error: java.io.IOException) {
                     needsOffsetProbe = true
@@ -493,6 +508,7 @@ class LanternStoragePlugin : Plugin() {
     }
 
     private fun downloadParallel(call: PluginCall, task: HttpTask, url: String, path: String, size: Long, sha256: String, mime: String) {
+        task.path = "kotlin-range-download"; task.streams = 4
         val endpoint = java.net.URL(url)
         val requestUri = java.net.URI(endpoint.toURI().toASCIIString())
         val requestTarget = requestUri.rawPath + (requestUri.rawQuery?.let { "?$it" } ?: "")
@@ -507,7 +523,6 @@ class LanternStoragePlugin : Plugin() {
             val finished = java.util.concurrent.CountDownLatch(4)
             val failure = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
             val progressLock = Any()
-            val networkStarted = SystemClock.elapsedRealtimeNanos()
             try {
                 repeat(4) { worker ->
                     workers.execute {
@@ -525,17 +540,17 @@ class LanternStoragePlugin : Plugin() {
                                     var socket: java.net.Socket? = null
                                     try {
                                         val active = task.rangeSocket(); socket = active
-                                        active.connect(java.net.InetSocketAddress(endpoint.host, if (endpoint.port > 0) endpoint.port else 80), 10000)
+                                        task.network { active.connect(java.net.InetSocketAddress(endpoint.host, if (endpoint.port > 0) endpoint.port else 80), 10000) }
                                         task.check()
                                         val host = endpoint.authority
                                         val request = "GET $requestTarget HTTP/1.1\r\nHost: $host\r\nRange: bytes=$position-$end\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-                                        active.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
+                                        task.networkWrite { active.getOutputStream().write(request.toByteArray(Charsets.US_ASCII)) }
                                         val input = active.getInputStream().buffered(HTTP_BUFFER_BYTES)
                                         var headerBytes = 0
                                         fun line(): String {
                                             val text = StringBuilder()
                                             while (true) {
-                                                val byte = input.read()
+                                                val byte = task.networkRead { input.read() }
                                                 if (byte < 0) throw java.io.EOFException("Range headers interrupted")
                                                 headerBytes++
                                                 check(headerBytes <= 32768 && text.length <= 8192) { "Oversized range headers" }
@@ -560,11 +575,11 @@ class LanternStoragePlugin : Plugin() {
                                             headers["x-lanshare-sha256"].let { it == null || it == sha256 }) { "Invalid range response" }
                                         while (position <= end) {
                                             task.check(); failure.get()?.let { throw it }
-                                            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), end - position + 1).toInt())
+                                            val count = task.networkRead { input.read(buffer, 0, minOf(buffer.size.toLong(), end - position + 1).toInt()) }
                                             if (count < 0) throw java.io.EOFException("Range download interrupted")
                                             if (count == 0) continue
                                             task.pace(count)
-                                            try { output.write(buffer, 0, count) }
+                                            try { task.storage { task.diskWrite { output.write(buffer, 0, count) } } }
                                             catch (error: java.io.IOException) { throw IllegalStateException("Range destination write failed", error) }
                                             position += count
                                             synchronized(progressLock) { task.progress?.update(received.addAndGet(count.toLong())) }
@@ -586,7 +601,6 @@ class LanternStoragePlugin : Plugin() {
                 }
                 finished.await()
                 failure.get()?.let { throw it }
-                task.addNetworkTime(SystemClock.elapsedRealtimeNanos() - networkStarted)
             } finally {
                 workers.shutdownNow(); task.closeRangeSockets()
                 while (!workers.awaitTermination(1, TimeUnit.SECONDS)) task.closeRangeSockets()
@@ -598,7 +612,7 @@ class LanternStoragePlugin : Plugin() {
                 temporary.inputStream().use { input ->
                     val buffer = ByteArray(HTTP_BUFFER_BYTES)
                     while (true) {
-                        task.check(); val count = input.read(buffer); if (count < 0) break
+                        task.check(); val count = task.diskRead { input.read(buffer) }; if (count < 0) break
                         digest.update(buffer, 0, count)
                     }
                 }
@@ -608,11 +622,11 @@ class LanternStoragePlugin : Plugin() {
                 temporary.inputStream().use { input ->
                     val buffer = ByteArray(HTTP_BUFFER_BYTES)
                     while (true) {
-                        task.check(); val count = input.read(buffer); if (count < 0) break
-                        output.write(buffer, 0, count)
+                        task.check(); val count = task.diskRead { input.read(buffer) }; if (count < 0) break
+                        task.diskWrite { output.write(buffer, 0, count) }
                     }
                 }
-                output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
+                task.diskWrite { output.flush(); if (target.output is FileOutputStream) target.output.fd.sync() }
                 output.close(); task.output = null; target.closed = true
                 task.check(); publishDestination(target, mime)
             }
@@ -665,13 +679,13 @@ class LanternStoragePlugin : Plugin() {
                             val buffer = ByteArray(HTTP_BUFFER_BYTES)
                             while (received < size) {
                                 task.check()
-                                val count = task.network { stream.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt()) }
+                                val count = task.networkRead { stream.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt()) }
                                 if (count < 0) throw java.io.EOFException("Download interrupted")
                                 if (count == 0) continue
                                 task.advanced(); task.pace(count)
                                 // Only a completed write advances the hash and resume offset.
                                 task.storage {
-                                    try { output.write(buffer, 0, count) }
+                                    try { task.diskWrite { output.write(buffer, 0, count) } }
                                     catch (error: java.io.IOException) { throw IllegalStateException("Destination write failed", error) }
                                     digest.update(buffer, 0, count); received += count
                                 }
@@ -690,7 +704,7 @@ class LanternStoragePlugin : Plugin() {
                 val actual = task.storage {
                     val hash = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
                     check(received == size && hash == sha256) { "Download SHA-256 mismatch" }
-                    output.flush(); if (target.output is FileOutputStream) target.output.fd.sync()
+                    task.diskWrite { output.flush(); if (target.output is FileOutputStream) target.output.fd.sync() }
                     output.close(); task.output = null; target.closed = true; task.check()
                     publishDestination(target, mime)
                     hash
