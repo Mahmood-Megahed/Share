@@ -36,6 +36,10 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
     response.setHeader('X-Frame-Options', 'DENY');
     response.setHeader('Referrer-Policy', 'no-referrer');
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const origin = request.headers.origin;
+    let sameOrigin = false;
+    try { sameOrigin = !!origin && new URL(origin).origin === origin && origin === `http://${request.headers.host}`; } catch { /* Malformed origins receive no CORS permission. */ }
+    if (origin && (sameOrigin || config.allowedOrigins.has(origin) || ['http://localhost', 'https://localhost', 'capacitor://localhost'].includes(origin))) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); }
     if (speedTest.handle(request, response) || receives.handle(request, response) || streams.handle(request, response) || drops.handle(request, response)) return;
     const staticRequest = (request.headers.accept ?? '').includes('text/html') || extname(request.url?.split('?')[0] ?? '') !== '';
     if (staticAvailable && staticRequest && request.url !== '/healthz' && request.url !== '/readyz' && request.url !== '/ws' && request.url?.split('?')[0] !== '/api/lan-info' && ['GET', 'HEAD'].includes(request.method ?? '')) {
@@ -62,8 +66,6 @@ export function createSignalingServer(config: Config, options: { downloadsDirect
       response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ urls })); return;
     }
     if (request.url !== '/healthz' && request.url !== '/readyz') { response.writeHead(404); response.end('{"error":"not_found"}'); return; }
-    const origin = request.headers.origin;
-    if (origin && (config.allowedOrigins.has(origin) || ['http://localhost', 'https://localhost', 'capacitor://localhost'].includes(origin))) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); }
     response.writeHead(stopping ? 503 : 200);
     response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ status: stopping ? 'stopping' : 'ok', version: options.healthVersion ?? 1, guestReceive: receives.enabled }));
   });

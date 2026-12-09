@@ -478,7 +478,12 @@ export class ClientRuntime implements ClientModel {
       if (uri.protocol !== 'lantern:' || uri.hostname !== 'pair' || uri.pathname !== '') throw new TypeError();
       const server = uri.searchParams.get('server');
       const token = uri.searchParams.get('token');
-      if (!server || !token || !/^[A-Za-z0-9_-]{43}$/u.test(token) || !this.endpoint || (validateEndpoint(server) !== this.endpoint && validateEndpoint(server) !== this.localLanUrl)) throw new TypeError();
+      if (!server || !token || !/^[A-Za-z0-9_-]{43}$/u.test(token) || !this.endpoint) throw new TypeError();
+      const advertised = new URL(validateEndpoint(server)); const connected = new URL(this.endpoint);
+      // Desktop hubs advertise loopback; submit the token only to the already-connected LAN hub.
+      const loopbackAlias = ['localhost', '127.0.0.1', '[::1]', '[::ffff:7f00:1]'].includes(advertised.hostname) &&
+        advertised.protocol === 'ws:' && connected.protocol === 'ws:' && advertised.port === connected.port && connectionRoute(this.endpoint) === 'lan';
+      if (advertised.href !== this.endpoint && advertised.href !== this.localLanUrl && !loopbackAlias) throw new TypeError();
       this.patch({ pairMessage: null });
       this.client?.joinPair({ token });
       this.patch({ pairPending: { requestId: '', expiresAt: Date.now() + 15_000 }, pairMessage: 'pairPending' }); this.armPairSafetyTimer();

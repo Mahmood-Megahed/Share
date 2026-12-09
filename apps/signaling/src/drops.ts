@@ -105,7 +105,12 @@ export class GuestDrops {
     const path = request.url?.split('?')[0] ?? '';
     const download = path.startsWith('/drop/');
     if (!this.localRequest(request)) { this.json(response, 403, { error: 'lan_only' }); return; }
-    if (!this.originAllowed(request, !download && request.method !== 'GET') || (!download && request.headers['sec-fetch-site'] === 'cross-site')) { this.json(response, 403, { error: 'invalid_origin' }); return; }
+    const origin = request.headers.origin;
+    if (!this.originAllowed(request, !download && request.method !== 'GET') || (!download && request.headers['sec-fetch-site'] === 'cross-site' && !this.config.allowedOrigins.has(origin ?? ''))) { this.json(response, 403, { error: 'invalid_origin' }); return; }
+    if (origin) { response.setHeader('Access-Control-Allow-Origin', origin); response.setHeader('Vary', 'Origin'); }
+    if (request.method === 'OPTIONS') {
+      response.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE', 'Access-Control-Allow-Headers': 'Content-Type, X-Filename, X-LanShare-Owner' }); response.end(); return;
+    }
     if (path === '/api/drops') {
       if (request.method === 'POST') await this.upload(request, response);
       else { response.setHeader('Allow', 'POST'); this.json(response, 405, { error: 'method_not_allowed' }); }

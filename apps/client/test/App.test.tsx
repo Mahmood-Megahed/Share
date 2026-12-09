@@ -288,11 +288,12 @@ describe('composer keyboard controls', () => {
     fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['hello'], 'hello.txt')] } });
     await userEvent.click(screen.getByRole('button', { name: 'Share via Direct Link' }));
     expect(await screen.findByRole('dialog', { name: 'Share via Direct Link' })).toBeTruthy();
-    expect(screen.getByRole('option', { name: 'http://192.168.1.2:3000/drop/token' })).toBeTruthy();
+    expect(screen.getByText('http://192.168.1.2:3000/drop/token')).toBeTruthy();
+    expect(screen.queryByRole('combobox')).toBeNull();
     expect(screen.getByText(/Ready to download/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Copy Link' })).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: 'Stop Sharing' }));
-    await waitFor(() => expect(request).toHaveBeenCalledWith('/api/drops/token', expect.objectContaining({ method: 'DELETE', headers: { 'X-LanShare-Owner': 'owner-secret' } })));
+    await waitFor(() => expect(request).toHaveBeenCalledWith('http://localhost/api/drops/token', expect.objectContaining({ method: 'DELETE', headers: { 'X-LanShare-Owner': 'owner-secret' } })));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
   it('hides Direct Link in cloud mode and exposes queue removal and clear controls', async () => {

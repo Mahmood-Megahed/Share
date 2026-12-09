@@ -16,7 +16,8 @@ export function validateServerUrl(value: string): string {
   return validateEndpoint(endpoint);
 }
 export function connectionRoute(endpoint: string): ConnectionRoute {
-  const host = new URL(endpoint).hostname;
+  const parsed = new URL(endpoint).hostname;
+  const host = parsed === '[::ffff:7f00:1]' ? '127.0.0.1' : parsed.replace(/^\[|\]$/gu, '');
   return host === 'localhost' || host === '::1' || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|169\.254\.)/u.test(host) || host.endsWith('.local') ? 'lan' : 'cloud';
 }
 export function cloudServerUrl(): string {

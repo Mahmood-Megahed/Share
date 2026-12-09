@@ -51,7 +51,7 @@ export const words = {
 
     sendText: 'Send Text', textDrop: 'Text or link', textHint: 'Paste a text snippet or a link. Sent directly over the encrypted connection.', textLimit: 'Enter text up to 64 KiB (65,536 UTF-8 bytes).', copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select and copy the text.', openLink: 'Open link', textSession: 'Text is saved locally in the last 50 history items. Clear history to remove it.',
     autoAcceptTrusted: 'Auto-accept from trusted devices', autoAcceptHint: 'Saved device IDs on local LAN only; never in Cloud mode. Unknown devices always need approval. Browser files use browser-managed storage.',
-    openPhone: 'Open on Phone', phoneHint: 'Scan with your phone camera on the same Wi-Fi to open this room.', lanSecureHint: 'Phone browsers need HTTPS for transfers. Serve this page over trusted HTTPS to transfer files or text.', lanAddress: 'LAN address',
+    openPhone: 'Open on Phone', phoneHint: 'Scan with your phone camera on the same Wi-Fi to open this room.', lanSecureHint: 'File and text transfers work over HTTP on this Wi-Fi network. Use Share via QR to send a download link or receive files with approval.', lanAddress: 'LAN address',
 
     nearby: 'Nearby, instantly.', intro: 'A little closer. A lot faster.', description: 'Send files of any size directly to your nearby devices. No accounts. No cloud. Just yours.',
     devices: 'Nearby devices', scanning: 'Looking for nearby devices', online: 'Online', connecting: 'Connecting…', reconnecting: 'Reconnecting…', registering: 'Joining network…', stopped: 'Offline',
@@ -111,7 +111,7 @@ export const words = {
 
     sendText: 'إرسال نص', textDrop: 'نص أو رابط', textHint: 'الصق نصاً أو رابطاً. يُرسل مباشرة عبر الاتصال المشفّر.', textLimit: 'أدخل نصاً حتى ٦٤ كيلوبايت (٦٥٥٣٦ بايت UTF-8).', copy: 'نسخ', copied: 'تم النسخ', copyFailed: 'تعذّر النسخ. حدّد النص وانسخه يدوياً.', openLink: 'فتح الرابط', textSession: 'يُحفظ النص محليًا ضمن آخر ٥٠ عنصرًا. امسح السجل لإزالته.',
     autoAcceptTrusted: 'القبول التلقائي من الأجهزة الموثوقة', autoAcceptHint: 'لمعرّفات الأجهزة المحفوظة على الشبكة المحلية فقط، وليس في الوضع السحابي أبدًا. الأجهزة غير المعروفة تتطلب الموافقة دائمًا.',
-    openPhone: 'فتح على الهاتف', phoneHint: 'امسح الرمز بكاميرا هاتفك على شبكة Wi-Fi نفسها لفتح هذه الغرفة.', lanSecureHint: 'تتطلب متصفحات الهواتف HTTPS للنقل. شغّل هذه الصفحة عبر HTTPS موثوق لنقل الملفات أو النصوص.', lanAddress: 'عنوان الشبكة المحلية',
+    openPhone: 'فتح على الهاتف', phoneHint: 'امسح الرمز بكاميرا هاتفك على شبكة Wi-Fi نفسها لفتح هذه الغرفة.', lanSecureHint: 'يمكن نقل الملفات والنصوص عبر HTTP على شبكة Wi-Fi هذه. استخدم النقل عبر الرمز لإرسال رابط تنزيل أو استقبال الملفات بعد الموافقة.', lanAddress: 'عنوان الشبكة المحلية',
 
     nearby: 'قريب منك، في لحظة.', intro: 'مسافة أقل. سرعة أكبر.', description: 'أرسل ملفاتك بأي حجم مباشرة إلى أجهزتك القريبة. بلا حسابات. بلا سحابة. لك وحدك.',
     devices: 'الأجهزة القريبة', scanning: 'جارٍ البحث عن أجهزة قريبة', online: 'متصل', connecting: 'جارٍ الاتصال…', reconnecting: 'جارٍ إعادة الاتصال…', registering: 'جارٍ الانضمام للشبكة…', stopped: 'غير متصل',

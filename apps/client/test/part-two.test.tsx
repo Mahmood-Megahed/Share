@@ -97,7 +97,9 @@ describe('composer gestures and background links', () => {
     expect(stop).not.toHaveBeenCalled();
     fireEvent.change(screen.getByTestId('files-input'), { target: { files: [new File(['next'], 'next.txt')] } });
     fireEvent.click(screen.getByRole('button', { name: 'Active Share Link' }));
-    expect((within(screen.getByRole('dialog', { name: 'Share via Direct Link' })).getByRole('combobox') as HTMLSelectElement).value).toContain('same-token');
+    const reopened = within(screen.getByRole('dialog', { name: 'Share via Direct Link' }));
+    expect(reopened.getByText('http://192.168.1.2/drop/same-token')).toBeTruthy();
+    expect(reopened.queryByRole('combobox')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Stop Sharing' }));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Active Share Link' })).toBeNull());
     expect(stop).toHaveBeenCalledOnce();

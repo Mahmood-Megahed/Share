@@ -18,7 +18,7 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "lint": "eslint . --max-warnings 0",
     "test": "vitest run --maxWorkers=4",
-    "test:golden-path-lock": "vitest run --maxWorkers=2 apps/client/test/golden-path-lock.test.tsx apps/client/test/golden-path-http.test.ts apps/client/test/lan-http.integration.test.ts apps/client/test/http-reconnect.test.ts apps/client/test/peer-presence.test.ts apps/client/test/lan-text.integration.test.ts apps/signaling/test/golden-path-lock.test.ts packages/client-sdk/test/lifecycle.test.ts apps/desktop/test/chrome.test.ts apps/desktop/test/pause.test.ts",
+    "test:golden-path-lock": "vitest run --maxWorkers=2 apps/client/test/golden-path-lock.test.tsx apps/client/test/golden-path-http.test.ts apps/client/test/lan-http.integration.test.ts apps/client/test/http-reconnect.test.ts apps/client/test/peer-presence.test.ts apps/client/test/lan-text.integration.test.ts apps/signaling/test/golden-path-lock.test.ts apps/client/test/qr-flows.golden-path-lock.test.ts apps/client/test/guest-receive.test.tsx packages/client-sdk/test/lifecycle.test.ts apps/desktop/test/chrome.test.ts apps/desktop/test/pause.test.ts",
     "test:watch": "vitest",
     "check": "npm run build && npm run typecheck && npm run lint && npm test",
     "dev:client": "npm run dev -w @lantern/client",

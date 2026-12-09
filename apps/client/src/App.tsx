@@ -11,7 +11,7 @@ import { watchDesktopLaunchFiles } from './desktop-sources';
 import { DesktopLifecycle, DesktopSavedFile, DesktopSettings, DesktopDiagnostics, AutoAcceptedNotice, ClipboardNotice } from './desktop-ui';
 import { TrustedDeviceSettings } from './trusted-device-settings';
 import { APP_VERSION, UpdateSettings } from './updates';
-import { useGuestReceive } from './guest-receive';
+import { useGuestReceive, guestReceiveBase } from './guest-receive';
 import { createGuestDrop, type DropSession } from './guest-drop';
 import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -76,9 +76,10 @@ function Sheet({ title, children, onClose, staging = false }: { title: string; c
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
-    suppressClose.current = false; dialog.showModal();
+    suppressClose.current = false; closeTimer.current = undefined; setClosing(false);
+    if (!dialog.open) dialog.showModal();
     const unregister = stack?.register(dialog, staging);
-    return () => { window.clearTimeout(closeTimer.current); unregister?.(); if (dialog.open) { suppressClose.current = true; dialog.close(); } };
+    return () => { window.clearTimeout(closeTimer.current); closeTimer.current = undefined; unregister?.(); if (dialog.open) { suppressClose.current = true; dialog.close(); } };
   }, [stack, staging]);
   return <dialog ref={ref} data-closing={closing || undefined} aria-labelledby={id} onClick={(event) => {
     if (event.target !== event.currentTarget) return;
@@ -86,7 +87,7 @@ function Sheet({ title, children, onClose, staging = false }: { title: string; c
     if (event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom) return;
     const dialogs = document.querySelectorAll('dialog[open]');
     if ((stack?.dropTarget ?? dialogs[dialogs.length - 1]) === ref.current) dismiss();
-  }} onCancel={(event) => { event.preventDefault(); dismiss(); }} onClose={() => { setClosing(false); if (!suppressClose.current) onClose(); }}>
+  }} onCancel={(event) => { event.preventDefault(); dismiss(); }} onClose={(event) => { if (event.currentTarget.open) return; window.clearTimeout(closeTimer.current); closeTimer.current = undefined; setClosing(false); if (!suppressClose.current) onClose(); }}>
     <div className='sheet-content'>
       <header className='sheet-header'><div className='sheet-grip' /><div className='flex items-center gap-4'><h1 id={id} className='sheet-title'>{title}</h1><button className='icon-button ms-auto' onClick={dismiss} aria-label={words[document.documentElement.lang === 'ar' ? 'ar' : 'en'].close}><X size={24} /></button></div></header>
       <div className='sheet-body'>{children}</div>
@@ -217,8 +218,9 @@ export function TextCard({ text, t }: { text: string; t: Text }) {
   return <div className='text-drop-card'><p dir='auto'>{text}</p><div className='history-actions'><CopyButton value={text} t={t} />{link && <a className='quiet-button text-link' href={link} onClick={(event) => { event.preventDefault(); void openReceivedLink(link).catch(() => undefined); }} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer'>{t.openLink}</a>}</div>{link && <a className='link-preview bidi-isolate' href={link} onClick={(event) => { event.preventDefault(); void openReceivedLink(link).catch(() => undefined); }} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer' dir='ltr'>{link}</a>}<small className='muted'>{t.textSession}</small></div>;
 }
 function PhoneJoinSheet({ urls, t, onClose }: { urls: readonly string[]; t: Text; onClose: () => void }) {
-  const [selected, setSelected] = useState(urls[0] ?? '');
-  return <Sheet title={t.openPhone} onClose={onClose}><div className='pair-display'><p className='muted'>{t.phoneHint}</p>{selected && <QrDisplay payload={selected} label={t.openPhone} />}<label className='input-label' htmlFor='lan-address'>{t.lanAddress}</label><select id='lan-address' className='name-input bidi-isolate' dir='ltr' value={selected} onChange={(event) => setSelected(event.target.value)}>{urls.map((url) => <option key={url} value={url}>{url}</option>)}</select><CopyButton value={selected} t={t} />{selected.startsWith('http:') && <p className='muted settings-empty'>{t.lanSecureHint}</p>}</div></Sheet>;
+  const [choice, setSelected] = useState(urls[0] ?? '');
+  const selected = urls.includes(choice) ? choice : urls[0] ?? '';
+  return <Sheet title={t.openPhone} onClose={onClose}><div className='pair-display'><p className='muted'>{t.phoneHint}</p>{selected && <QrDisplay payload={selected} label={t.openPhone} />}<label className='input-label' htmlFor='lan-address'>{t.lanAddress}</label>{urls.length > 1 ? <select id='lan-address' className='name-input bidi-isolate' dir='ltr' value={selected} onChange={(event) => setSelected(event.target.value)}>{urls.map((url) => <option key={url} value={url}>{url}</option>)}</select> : <p id='lan-address' className='name-input address-value bidi-isolate' dir='ltr'>{selected}</p>}<CopyButton value={selected} t={t} />{selected.startsWith('http:') && <p className='muted settings-empty'>{t.lanSecureHint}</p>}</div></Sheet>;
 }
 function GuestDropSheet({ session, language, t, onClose, embedded = false }: { session: DropSession; language: Language; t: Text; onClose: (clear: boolean) => void; embedded?: boolean }) {
   const [status, setStatus] = useState({ running: true, downloads: 0 });
@@ -238,7 +240,7 @@ function GuestDropSheet({ session, language, t, onClose, embedded = false }: { s
   const stop = (clear = false) => { void session.stop().then(() => onClose(clear)).catch(() => setError(true)); };
   const content = <div className='pair-display'>
     {status.running && seconds > 0 && <QrDisplay payload={url} label={t.qrCode} />}
-    <select className='name-input bidi-isolate' aria-label={t.lanAddress} dir='ltr' value={url} onChange={(event) => setUrl(event.target.value)}>{session.urls.map((value) => <option key={value}>{value}</option>)}</select><CopyButton value={url} t={t} label={ar ? 'نسخ الرابط' : 'Copy Link'} />
+    {session.urls.length > 1 ? <select className='name-input bidi-isolate' aria-label={t.lanAddress} dir='ltr' value={url} onChange={(event) => setUrl(event.target.value)}>{session.urls.map((value) => <option key={value}>{value}</option>)}</select> : <p className='name-input address-value bidi-isolate' aria-label={t.lanAddress} dir='ltr'>{url}</p>}<CopyButton value={url} t={t} label={ar ? 'نسخ الرابط' : 'Copy Link'} />
     <p role='status'>{seconds}s · {!status.running || !seconds ? (ar ? 'انتهت المشاركة' : 'Sharing ended') : (ar ? 'جاهز للتنزيل' : 'Ready to download')} · {status.downloads} {ar ? 'تنزيلات مكتملة' : 'completed downloads'}</p>
     <p className='muted'>{ar ? 'افتح الرابط على نفس شبكة Wi-Fi. الرابط متاح لمن يملكه لمدة 10 دقائق.' : 'Open on the same Wi-Fi network. Anyone with this link can download for 10 minutes.'}</p>
     {error && <p role='alert'>{ar ? 'تعذر تحديث الرابط أو إيقافه.' : 'Could not update or stop the link. Try again.'}</p>}
@@ -535,7 +537,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
     if (state.status !== 'online' || state.connectionRoute !== 'lan' || isNativeAndroid()) return;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
-    void fetch('/api/lan-info', { signal: controller.signal, cache: 'no-store', credentials: 'same-origin' }).then(async (response) => {
+    void fetch(`${guestReceiveBase(state.serverUrl)}/api/lan-info`, { signal: controller.signal, cache: 'no-store', credentials: 'same-origin' }).then(async (response) => {
       if (!response.ok) return;
       const data: unknown = await response.json();
       if (!data || typeof data !== 'object' || !('urls' in data) || !Array.isArray(data.urls)) return;
@@ -764,7 +766,7 @@ export function App({ runtime, platformAdapter, androidBridge }: { runtime: Clie
       <div className='consent-actions'><button autoFocus className='secondary-button' disabled={receive.busy} onClick={() => { void receive.decide(guestOffer.offerId, false); }}>{t.receiveDecline}</button><button className='primary-button' disabled={receive.busy || guestOffer.insufficientStorage} onClick={() => { void receive.decide(guestOffer.offerId, true); }}>{t.receiveAccept}</button></div>
     </Sheet>}
     {phoneJoin && lanUrls.length > 0 && <PhoneJoinSheet urls={lanUrls} t={t} onClose={() => setPhoneJoin(false)} />}
-    {selection && !guestOpen && !textComposer && !incoming && <Sheet staging title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p>{clipboardSendBar}<StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><button className='secondary-button' disabled={creatingDrop || !!guestDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid).then(async (session) => { if (!mounted.current) { await session.stop(); return; } const sharedTree = selection; const sharing: DropSession = { ...session, stop: async () => { await session.stop(); await sharedTree.close(); } }; guestRef.current = sharing; setGuestDrop(sharing); setGuestOpen(true); setMulti(false); setSelectedPeers([]); if (selectionRef.current === sharedTree) { selectionRef.current = null; setSelection(null); } }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{peerTargets}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</Sheet>}
+    {selection && !guestOpen && !textComposer && !incoming && <Sheet staging title={t.choose} onClose={closeSelection}><p className='muted sheet-description'>{t.chooseHint}</p>{clipboardSendBar}<StagingPreview tree={selection} language={language} remove={(path) => { const next = removeStaged(selection, path); selectionRef.current = next; setSelection(next); }} />{state.connectionMode !== 'cloud' && state.connectionRoute === 'lan' && selection.manifest.fileCount === 1 && <div className='staging-actions'><button className='secondary-button' disabled={creatingDrop || !!guestDrop} onClick={() => { setCreatingDrop(true); setDropError(false); void createGuestDrop(selection, nativeAndroid, state.serverUrl).then(async (session) => { if (!mounted.current) { await session.stop(); return; } const sharedTree = selection; const sharing: DropSession = { ...session, stop: async () => { await session.stop(); await sharedTree.close(); } }; guestRef.current = sharing; setGuestDrop(sharing); setGuestOpen(true); setMulti(false); setSelectedPeers([]); if (selectionRef.current === sharedTree) { selectionRef.current = null; setSelection(null); } }).catch(() => setDropError(true)).finally(() => setCreatingDrop(false)); }}>{language === 'ar' ? 'مشاركة برابط مباشر' : 'Share via Direct Link'}</button>{dropError && <p role='alert'>{language === 'ar' ? 'تعذر إنشاء الرابط' : 'Could not create link'}</p>}</div>}<div className='staging-actions'><button className='secondary-button' onClick={() => nativeAndroid ? chooseNative('files') : files.current?.click()}>{t.addMore}</button><button className='quiet-button' onClick={() => nativeAndroid ? chooseNative('folder') : folders.current?.click()}>{t.folders}</button><button className='quiet-button' onClick={closeSelection}>{t.clearStaged}</button></div>{multiControls}{peerTargets}{!state.devices.length && <div className='sheet-empty'><LoaderCircle className='spin' size={22} /><p>{t.emptyHint}</p></div>}</Sheet>}
     {pairing && !state.pairRequest && <PairingSheet state={state} runtime={runtime} t={t} now={now} onClose={() => { runtime.cancelPair(); setPairing(false); }} />}
     {state.pairRequest && <PairRequestSheet request={state.pairRequest} runtime={runtime} t={t} now={now} />}
     {historyOpen && <Sheet title={t.recentTransfers} onClose={() => setHistoryOpen(false)}><HistorySection history={state.history} runtime={runtime} t={t} language={language} adapter={platformAdapter} android={nativeAndroid} busy={busy} onForward={forward} /></Sheet>}
