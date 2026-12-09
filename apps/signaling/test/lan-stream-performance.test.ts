@@ -135,6 +135,8 @@ describe('real LAN HTTP stream performance', () => {
     }));
     const elapsedMs = performance.now() - started;
     expect(createHash('sha256').update(Buffer.concat(parts)).digest('hex')).toBe(sha256);
+    const rangeStreams = vi.mocked(createReadStream).mock.results.filter((result) => result.type === 'return').map((result) => result.value as FsModule.ReadStream);
+    expect(rangeStreams.slice(-4).map((stream) => stream.readableHighWaterMark)).toEqual([1048576, 1048576, 1048576, 1048576]);
     process.stdout.write(`LAN four-range benchmark (loopback): ${(payloadSize / 1_000_000 / (elapsedMs / 1000)).toFixed(2)} MB/s; ${elapsedMs.toFixed(2)} ms; exact SHA-256\n`);
     for (const range of ['bytes=8-3', `bytes=${payloadSize}-`, 'bytes=0-1,4-5', 'bytes=9007199254740992-']) {
       const invalid = await fetch(url, { headers: { Range: range } }); expect(invalid.status).toBe(416);
@@ -162,7 +164,10 @@ describe('real LAN HTTP stream performance', () => {
     vi.mocked(mkdtemp).mockClear();
     const offer = await server.streams.prepare('sender', 'receiver', sessionId, transferId, [{ fileIndex: 0, path: 'direct.bin', size: '12', mime: 'application/octet-stream' }], true);
     server.streams.respond(sessionId, 'receiver', transferId, [0]);
-    const sha256 = await server.streams.registerDisk(offer.token, sessionId, 'sender', 0, source);
+    vi.mocked(createReadStream).mockClear();
+    const sha256 = createHash('sha256').update('direct bytes').digest('hex');
+    expect(await server.streams.registerDisk(offer.token, sessionId, 'sender', 0, source, sha256)).toBe(sha256);
+    expect(createReadStream).not.toHaveBeenCalled();
     const url = new URL(offer.urls.find((value) => new URL(value).hostname === '127.0.0.1')!);
     url.searchParams.set('sessionId', sessionId); url.searchParams.set('fileIndex', '0'); url.searchParams.set('peer', 'receiver');
     const response = await fetch(url); expect(response.status).toBe(200); expect(await response.text()).toBe('direct bytes');
@@ -219,6 +224,25 @@ describe('real LAN HTTP stream performance', () => {
     await server.streams.close(); await expectStagingRemoved(); await tree.close();
     expect((await readdir(directory, { recursive: true })).filter((path) => /\.(part|tmp|pending)$/u.test(path))).toEqual([]);
   }, 15_000);
+
+  it('resumes an interrupted upload without rereading its committed prefix', async () => {
+    const { server } = await fixture();
+    const payload = Buffer.alloc(2 * MiB, 37), sha256 = createHash('sha256').update(payload).digest('hex');
+    const offer = await server.streams.prepare('sender', 'receiver', 'resume', 'resume-transfer', [{ fileIndex: 0, path: 'resume.bin', size: String(payload.length), mime: 'application/octet-stream' }]);
+    server.streams.respond('resume', 'receiver', 'resume-transfer', [0]);
+    const url = new URL(offer.urls.find((value) => new URL(value).hostname === '127.0.0.1')!);
+    url.search = 'sessionId=resume&fileIndex=0&peer=sender';
+    const outgoing = request(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) } });
+    outgoing.on('error', () => undefined); outgoing.write(payload.subarray(0, MiB));
+    try {
+      await expect.poll(async () => (await fetch(url, { method: 'HEAD' })).headers.get('Upload-Offset')).toBe(String(MiB));
+      outgoing.destroy(); await server.streams.settle();
+      vi.mocked(createReadStream).mockClear();
+      const resumed = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'Upload-Offset': String(MiB), 'X-LanShare-SHA256': sha256 }, body: payload.subarray(MiB) });
+      expect(resumed.status).toBe(201); expect(await resumed.json()).toEqual({ size: String(payload.length), sha256 });
+      expect(createReadStream).not.toHaveBeenCalled();
+    } finally { outgoing.destroy(); }
+  });
 
   it('prepares a 543 MiB offer in under 100 ms without reading or hashing file contents', async () => {
     const { server } = await fixture();

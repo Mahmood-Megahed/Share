@@ -124,7 +124,7 @@ export class DownloadLayout {
 }
 export async function hashDiskFile(path: string, signal?: AbortSignal): Promise<string> {
   const digest = createHash('sha256');
-  const stream = createReadStream(path, { highWaterMark: 256 * 1024, ...(signal ? { signal } : {}) });
+  const stream = createReadStream(path, { highWaterMark: 1048576, ...(signal ? { signal } : {}) });
   for await (const chunk of stream) digest.update(chunk as Buffer);
   return digest.digest('hex');
 }

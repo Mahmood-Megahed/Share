@@ -15,7 +15,7 @@ import type { Config } from './config.js';
 const STREAM_TTL_MS = 20 * 60 * 1000;
 const MAX_FILE_BYTES = 1n << 40n;
 export interface LanStreamFile { fileIndex: number; path: string; size: string; mime: string; }
-interface FileState extends LanStreamFile { failed?: boolean; sourceUrl?: string; pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; skipped?: boolean; savePath?: string; }
+interface FileState extends LanStreamFile { uploadHash?: { hash: ReturnType<typeof createHash>; bytes: bigint }; failed?: boolean; sourceUrl?: string; pathOnDisk: string; uploading: boolean; sha256?: string; received: boolean; external?: boolean; saveDirectory?: string; savedPath?: string; skipped?: boolean; savePath?: string; }
 interface StreamSession { senderName: string; diskOnly: boolean; paused?: boolean; layout?: DownloadLayout; token: string; senderId: string; receiverId: string; sessionId: string; transferId: string; directory: string; expiresAt: number; accepted?: Set<number>; files: Map<number, FileState>; controller: AbortController; }
 export interface StreamEvent { sessionId: string; transferId: string; senderId: string; receiverId: string; fileIndex: number; bytes?: string; sha256?: string; }
 const privateIpv4 = (value: string): boolean => {
@@ -76,7 +76,7 @@ export class LanStreamManager {
     this.sessions.set(token, { diskOnly, senderName, token, senderId, receiverId, sessionId, transferId, directory, expiresAt: Date.now() + 60_000, files: new Map(clean.map((file) => [file.fileIndex, { ...file, pathOnDisk: join(directory, `file-${file.fileIndex}`) }])), controller: new AbortController() });
     return { token, urls };
   }
-  async registerDisk(token: string, sessionId: string, senderId: string, fileIndex: number, path: string): Promise<string> {
+  async registerDisk(token: string, sessionId: string, senderId: string, fileIndex: number, path: string, expectedSha256?: string): Promise<string> {
     const session = this.sessions.get(token);
     const file = session?.files.get(fileIndex);
     if (!session || session.sessionId !== sessionId || session.senderId !== senderId || !session.accepted?.has(fileIndex) || !file || file.uploading || file.sha256) throw new Error('Disk stream unavailable');
@@ -84,7 +84,9 @@ export class LanStreamManager {
     try {
       const info = await stat(path);
       if (!info.isFile() || info.size.toString() !== file.size) throw new Error('Disk source size changed');
-      const sha256 = await hashDiskFile(path, session.controller.signal);
+      if (expectedSha256 !== undefined && !/^[0-9a-f]{64}$/u.test(expectedSha256)) throw new Error('Invalid disk source SHA-256');
+      // Existing callers need the digest before publishing the source URL.
+      const sha256 = expectedSha256 ?? await hashDiskFile(path, session.controller.signal);
       file.pathOnDisk = path; file.external = true; file.sha256 = sha256;
       session.expiresAt = Date.now() + STREAM_TTL_MS;
       this.notify({ ...session, fileIndex, sha256 });
@@ -176,6 +178,7 @@ export class LanStreamManager {
     if (!session || !session.paused && session.expiresAt <= Date.now() || session.sessionId !== sessionId || !file) { this.json(response, 404, { error: 'not_found' }); return; }
     if (!session.accepted?.has(fileIndex)) { this.json(response, 403, { error: 'not_accepted' }); return; }
     request.socket.setNoDelay(true);
+    response.socket?.setNoDelay(true);
     if (request.method === 'HEAD' && peerId === session.senderId) {
       response.setHeader('Upload-In-Progress', String(file.uploading && !file.sha256));
       const offset = file.sha256 ? file.size : String(await stat(file.pathOnDisk).then((value) => value.size).catch(() => 0));
@@ -204,24 +207,31 @@ export class LanStreamManager {
       if (offset !== existing) { response.setHeader('Upload-Offset', existing.toString()); this.json(response, 409, { error: 'offset_mismatch' }); return; }
       const space = await statfs(file.saveDirectory ?? session.directory, { bigint: true });
       if (space.bavail * space.bsize < BigInt(file.size) - offset + 16n * 1024n * 1024n) { this.json(response, 507, { error: 'insufficient_storage' }); return; }
-      hash = createHash('sha256');
-      if (offset) for await (const chunk of createReadStream(file.pathOnDisk, { highWaterMark: 256 * 1024, signal: session.controller.signal })) hash.update(chunk as Buffer);
+      const retained = file.uploadHash;
+      file.uploadHash = undefined;
+      hash = retained?.bytes === offset ? retained.hash : createHash('sha256');
+      if (retained?.bytes !== offset) {
+        retained?.hash.destroy();
+        if (offset) for await (const chunk of createReadStream(file.pathOnDisk, { highWaterMark: 1048576, signal: session.controller.signal })) hash.update(chunk as Buffer);
+      }
+      file.uploadHash = { hash, bytes: offset };
       watchdog = this.watch(session, () => request.destroy(new Error('LAN upload stalled')));
       const digestHash = hash; let size = offset; let lastProgress = 0;
-      const digest = new Transform({ highWaterMark: 256 * 1024, writableHighWaterMark: 256 * 1024, readableHighWaterMark: 256 * 1024, transform: (chunk: Buffer, _encoding, callback) => {
+      const digest = new Transform({ highWaterMark: 1048576, writableHighWaterMark: 1048576, readableHighWaterMark: 1048576, transform: (chunk: Buffer, _encoding, callback) => {
         size += BigInt(chunk.length);
         if (size > BigInt(file.size)) { callback(new Error('Upload exceeds declared size')); return; }
         watchdog?.progress(Number(size - offset));
-        digestHash.update(chunk); session.expiresAt = Date.now() + STREAM_TTL_MS;
+        digestHash.update(chunk); file.uploadHash = { hash: digestHash, bytes: size }; session.expiresAt = Date.now() + STREAM_TTL_MS;
         if (Date.now() - lastProgress >= 250) { lastProgress = Date.now(); this.notify({ ...session, fileIndex: file.fileIndex, bytes: size.toString() }); }
         callback(null, chunk);
       } });
-      const output = createWriteStream(file.pathOnDisk, { flags: offset ? 'a' : 'w', mode: 0o600, highWaterMark: 256 * 1024 });
+      const output = createWriteStream(file.pathOnDisk, { flags: offset ? 'a' : 'w', mode: 0o600, highWaterMark: 1048576 });
       const throttle = this.throttle(request);
       if (throttle) await pipeline(request, throttle, digest, output, { signal: session.controller.signal });
       else await pipeline(request, digest, output, { signal: session.controller.signal });
       this.unwatch(session, watchdog); watchdog = undefined;
       if (size !== BigInt(file.size)) throw new Error('Upload size mismatch');
+      file.uploadHash = undefined;
       const sha256 = hash.digest('hex');
       const expected = request.headers['x-lanshare-sha256'];
       if (expected !== undefined && expected !== sha256) { await rm(file.pathOnDisk, { force: true }); throw new Error('Upload SHA-256 mismatch'); }
@@ -231,7 +241,12 @@ export class LanStreamManager {
       this.json(response, 201, { size: file.size, sha256 });
       this.notify({ ...session, fileIndex: file.fileIndex, sha256 });
     } catch {
-      hash?.destroy(); session.expiresAt = Date.now() + STREAM_TTL_MS;
+      const savedBytes = await stat(file.pathOnDisk).then((info) => BigInt(info.size)).catch(() => -1n);
+      // A failed write can leave the digest ahead of disk; only reuse an exact prefix.
+      if (!file.uploadHash || file.uploadHash.hash !== hash || file.uploadHash.bytes !== savedBytes) {
+        hash?.destroy(); file.uploadHash = undefined;
+      }
+      session.expiresAt = Date.now() + STREAM_TTL_MS;
       if (!response.destroyed && !response.headersSent) this.json(response, 400, { error: 'upload_failed' });
     } finally { if (watchdog) this.unwatch(session, watchdog); file.uploading = false; }
   }
@@ -249,7 +264,7 @@ export class LanStreamManager {
     const end = Math.min(requestedEnd, Number(file.size) - 1);
     response.writeHead(range ? 206 : 200, { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${offset}-${end}/${file.size}` } : {}), 'Content-Type': 'application/octet-stream', 'Content-Length': String(range ? end - offset + 1 : file.size), 'Content-Disposition': `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`, 'X-LanShare-SHA256': file.sha256, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     if (request.method === 'HEAD') { response.end(); session.expiresAt = Date.now() + STREAM_TTL_MS; return; }
-    const source = createReadStream(file.pathOnDisk, { start: offset, ...(range ? { end } : {}), highWaterMark: 256 * 1024 });
+    const source = createReadStream(file.pathOnDisk, { start: offset, ...(range ? { end } : {}), highWaterMark: 1048576 });
     const watchdog = this.watch(session, () => response.destroy(new Error('LAN download stalled')));
     let bytes = 0;
     const advanced = (chunk: Buffer | string) => { bytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length; watchdog.progress(bytes); };
@@ -273,6 +288,7 @@ export class LanStreamManager {
   private async remove(session: StreamSession): Promise<void> {
     if (this.sessions.get(session.token) !== session) return;
     this.sessions.delete(session.token); session.controller.abort();
+    for (const file of session.files.values()) { file.uploadHash?.hash.destroy(); file.uploadHash = undefined; }
     await Promise.all([...session.files.values()].filter((file) => file.saveDirectory && !file.savedPath && !file.external).map(async (file) => { await rm(file.pathOnDisk, { force: true, maxRetries: 10, retryDelay: 50 }); await releaseDownloadPart(file.pathOnDisk); }));
     if (session.directory) await rm(session.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }

@@ -34,6 +34,21 @@ it('streams exactly 8 MiB of zero bytes with a live per-WebSocket LAN credential
   expect((await fetch(`${base}/api/lan-speedtest?bytes=1`, { headers })).status).toBe(401);
 });
 
+it('allows six simultaneous credentialed probes with exact payloads', async () => {
+  const { url } = await startServer({ DISABLE_MDNS: 'true' });
+  const { client } = await registered(url, 'Parallel speed test');
+  const welcome = client.messages.find((message) => message.type === 'welcome');
+  const credential = welcome?.type === 'welcome' ? welcome.lanSpeedTestCredential ?? '' : '';
+  const base = url.replace(/^ws/u, 'http').replace(/\/ws$/u, '');
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    const response = await fetch(`${base}/api/lan-speedtest?bytes=1048577`, { headers: { Origin: 'capacitor://localhost', 'X-LanShare-Credential': credential } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('access-control-allow-origin')).toBe('capacitor://localhost');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    expect(bytes.byteLength).toBe(1048577); expect(bytes.every((value) => value === 0)).toBe(true);
+  }));
+});
+
 it('rejects missing or invalid credentials, untrusted Host/Origin and malformed byte counts', async () => {
   const { url } = await startServer({ DISABLE_MDNS: 'true' });
   const { client } = await registered(url, 'Authenticated');

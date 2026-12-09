@@ -1,11 +1,15 @@
 import { HttpPauseController, HttpNetworkError, reconnectHttp, StallWatchdog } from '@lantern/transfer-core';
 import { pacingTransform, type BytePacer } from '../../signaling/src/stream-pacing.js';
-import { open, rm, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { rm, stat } from 'node:fs/promises';
 import { get, type IncomingMessage } from 'node:http';
 import { isIPv4 } from 'node:net';
 import { Writable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { type DownloadLayout, type DuplicatePolicy, createDownloadPart, hashDiskFile, publishDownload, releaseDownloadPart } from '../../signaling/src/disk-storage.js';
+import { finished, pipeline } from 'node:stream/promises';
+import { type DownloadLayout, type DuplicatePolicy, createDownloadPart, publishDownload, releaseDownloadPart } from '../../signaling/src/disk-storage.js';
+
+export const DESKTOP_STREAM_BUFFER_BYTES = 1024 * 1024;
 
 export interface DesktopDownload { operationId: string; url: string; path: string; size: string; sha256: string; }
 export function validateStreamUrl(value: string): URL {
@@ -30,9 +34,18 @@ export async function downloadToDisk(input: DesktopDownload, directory: string, 
   const size = Number(input.size);
   const part = await createDownloadPart(directory, input.path);
   let received = 0; let created = false;
+  let hash = createHash('sha256'); let hashedBytes = 0;
   try {
     await reconnectHttp(signal, pause, async (streamSignal) => {
       const offset = await stat(part).then((info) => info.size).catch(() => 0);
+      // Successful writes retain their hash across reconnects. Only recover a
+      // prefix after a failed disk write left a different number of bytes.
+      if (offset !== hashedBytes) {
+        hash.destroy(); hash = createHash('sha256'); hashedBytes = 0;
+        for await (const chunk of createReadStream(part, { highWaterMark: DESKTOP_STREAM_BUFFER_BYTES, signal: streamSignal })) {
+          hash.update(chunk as Buffer); hashedBytes += (chunk as Buffer).length;
+        }
+      }
       if (offset === size && created) return;
       const response = await new Promise<IncomingMessage>((resolve, reject) => {
         const request = get(url, { signal: streamSignal, headers: offset ? { Range: `bytes=${offset}-` } : {} }, resolve);
@@ -44,29 +57,38 @@ export async function downloadToDisk(input: DesktopDownload, directory: string, 
       if (response.statusCode === 507) { response.destroy(); throw new Error('Not enough storage: free some space and retry'); }
       if (response.statusCode !== (offset ? 206 : 200) || response.headers['content-length'] !== String(size - offset) || offset && response.headers['content-range'] !== `bytes ${offset}-${size - 1}/${size}`) { response.destroy(); throw new Error('Invalid resume response'); }
       received = offset;
-      const output = await open(part, created ? 'a' : 'wx', 0o600); created = true;
+      const output = createWriteStream(part, { flags: created ? 'a' : 'wx', mode: 0o600, highWaterMark: DESKTOP_STREAM_BUFFER_BYTES });
+      const closed = finished(output, { cleanup: true });
+      // Observe early open/write errors even while the network pipeline unwinds.
+      void closed.catch(() => undefined);
+      output.once('open', () => { created = true; });
       const watchdog = new StallWatchdog(() => response.destroy(new HttpNetworkError('LAN stream stalled')), options.stallMs);
       try {
         const write = (chunk: Buffer, callback: (error?: Error | null) => void) => {
           if (received + chunk.length > size) { callback(new Error('Download exceeds declared size')); return; }
-          void output.writeFile(chunk).then(() => {
+          output.write(chunk, (error) => {
+            if (error) { callback(error); return; }
+            hash.update(chunk); hashedBytes += chunk.length;
             received += chunk.length; watchdog.progress(received - offset); progress(received); callback();
-          }, (error: Error) => callback(error));
+          });
         };
-        const sink = new Writable({ highWaterMark: 256 * 1024,
+        const sink = new Writable({ highWaterMark: DESKTOP_STREAM_BUFFER_BYTES,
           write(chunk: Buffer, _encoding, callback) { write(chunk, callback); },
-          // A highWaterMark bounds queued bytes but does not combine writes.
-          // Drain queued HTTP fragments together after the active disk write.
+          // Combine queued network fragments into bounded filesystem batches.
           writev(chunks, callback) { write(Buffer.concat(chunks.map(({ chunk }) => chunk as Buffer)), callback); },
         });
         const throttle = options.bytesPerSecond ? pacingTransform(options.bytesPerSecond, options.pacer) : undefined;
         if (throttle) await pipeline(response, throttle, sink, { signal: streamSignal });
         else await pipeline(response, sink, { signal: streamSignal });
-      } finally { watchdog.dispose(); await output.close(); }
+      } finally {
+        watchdog.dispose();
+        // Finish an in-flight disk write before resuming or removing the part.
+        output.end(); await closed;
+      }
       if (received !== size) throw new HttpNetworkError('Incomplete download');
     }, reconnecting);
     await pause.wait(signal);
-    if (await hashDiskFile(part, signal) !== input.sha256) throw new Error('Download SHA-256 mismatch');
+    if (hash.digest('hex') !== input.sha256) throw new Error('Download SHA-256 mismatch');
     signal.throwIfAborted();
     return await publishDownload(part, directory, path, policy, { size: input.size, sha256: input.sha256 });
   } finally { await rm(part, { force: true }); await releaseDownloadPart(part); }

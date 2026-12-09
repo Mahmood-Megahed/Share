@@ -13,7 +13,7 @@ export function pacingTransform(bytesPerSecond: number, shared?: BytePacer): Tra
   if (!bytesPerSecond) return undefined;
   const pacer = shared ?? new BytePacer(bytesPerSecond);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  return new Transform({ highWaterMark: 256 * 1024,
+  return new Transform({ highWaterMark: 1048576,
     transform(chunk: Buffer, _encoding, callback) {
       timer = setTimeout(() => { timer = undefined; callback(null, chunk); }, pacer.delay(chunk.length));
     },

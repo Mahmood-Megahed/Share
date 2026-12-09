@@ -3,7 +3,7 @@ import { isIPv4, type AddressInfo } from 'node:net';
 import { rankedLanIpv4 } from './lan-addresses.js';
 import type { Config } from './config.js';
 
-const CHUNK_BYTES = 256 * 1024;
+const CHUNK_BYTES = 1048576;
 const MAX_TEST_BYTES = 64 * 1024 * 1024;
 const ZERO_CHUNK = Buffer.alloc(CHUNK_BYTES);
 
@@ -77,6 +77,7 @@ export class LanSpeedTest {
     }
     const bytes = Number(rawBytes);
     request.socket.setNoDelay(true);
+    response.socket?.setNoDelay(true);
     response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': bytes, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     let remaining = bytes;
     while (remaining > 0) {

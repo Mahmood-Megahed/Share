@@ -18,7 +18,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { DownloadLayout, isInsideDirectory, identicalDownload, receiveOrganization, type ReceiveOrganization, type DuplicatePolicy } from '../../signaling/src/disk-storage.js';
-import { downloadToDisk, reusableLocalFile, validateStreamUrl, type DesktopDownload } from './downloads.js';
+import { DESKTOP_STREAM_BUFFER_BYTES, downloadToDisk, reusableLocalFile, validateStreamUrl, type DesktopDownload } from './downloads.js';
 import { rankedLanIpv4 } from '../../signaling/src/lan-addresses.js';
 
 const quitGuard = new TransferQuitGuard();
@@ -248,7 +248,7 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
     const pause = new HttpPauseController(); pauses.set(request.operationId, pause);
     try {
       const savedPath = await downloadToDisk(request, downloads, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId: request.operationId, bytes }), downloadLayouts.get(key), pause, duplicatePolicy, (reconnecting) => window?.webContents.send('desktop:progress', { operationId: request.operationId, reconnecting }), { bytesPerSecond: transferSpeedLimit, ...(downloadPacer ? { pacer: downloadPacer } : {}) });
-      return { savedPath, folderPath: dirname(savedPath), execution: { path: 'desktop-http-download', streams: 1, bufferBytes: 262144, bytesPerSecond: transferSpeedLimit } };
+      return { savedPath, folderPath: dirname(savedPath), execution: { path: 'desktop-http-download', streams: 1, bufferBytes: DESKTOP_STREAM_BUFFER_BYTES, bytesPerSecond: transferSpeedLimit } };
     } finally { operations.delete(request.operationId); pauses.delete(request.operationId); }
   });
 }

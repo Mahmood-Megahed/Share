@@ -95,6 +95,24 @@ it('rejects hash mismatches without publishing a file', async () => {
   await expect(downloadToDisk({ operationId: 'bad', path: 'bad.bin', url: `${base}/drop/${'b'.repeat(32)}`, size: String(payload.length), sha256: '0'.repeat(64) }, downloads, new AbortController().signal)).rejects.toThrow('SHA-256');
   expect(await readdir(downloads)).toEqual([]);
 });
+it('hashes an empty download inline without reporting idle progress', async () => {
+  const downloads = await directory();
+  const base = await listen(createServer((_request, response) => { response.writeHead(200, { 'Content-Length': 0 }); response.end(); }));
+  const progress: number[] = [];
+  const saved = await downloadToDisk({ operationId: 'empty', path: 'empty.bin', url: `${base}/drop/${'c'.repeat(32)}`, size: '0', sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' }, downloads, new AbortController().signal, (bytes) => progress.push(bytes));
+  expect(await readFile(saved)).toEqual(Buffer.alloc(0));
+  expect(progress).toEqual([]);
+  expect(await readdir(downloads)).toEqual(['empty.bin']);
+});
+it('cancels after an acknowledged write without publishing or leaving a partial file', async () => {
+  const downloads = await directory();
+  const base = await listen(createServer((_request, response) => { response.writeHead(200, { 'Content-Length': payload.length }); response.write(payload.subarray(0, 65536)); }));
+  const controller = new AbortController(); const progress: number[] = [];
+  await expect(downloadToDisk({ operationId: 'cancel', path: 'cancel.bin', url: `${base}/drop/${'d'.repeat(32)}`, size: String(payload.length), sha256 }, downloads, controller.signal, (bytes) => { progress.push(bytes); controller.abort(); })).rejects.toThrow();
+  expect(progress.length).toBeGreaterThan(0);
+  expect(progress.every((bytes) => bytes > 0 && bytes <= 65536)).toBe(true);
+  expect(await readdir(downloads)).toEqual([]);
+});
 it('resolves only safe filenames and reserves collision suffixes without overwriting', async () => {
   const root = await directory(); const { mkdir } = await import('node:fs/promises'); await mkdir(join(root, 'folder')); await writeFile(join(root, 'folder', 'notes.txt'), 'original');
   for (let i = 1; i <= 2; i++) { const part = await createDownloadPart(root, 'folder/notes.txt'); await writeFile(part, `copy${i}`); expect(basename(await publishDownload(part, root, 'folder/notes.txt'))).toBe(`notes (${i}).txt`); }
