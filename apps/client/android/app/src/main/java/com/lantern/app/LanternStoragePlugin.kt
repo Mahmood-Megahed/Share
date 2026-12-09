@@ -37,7 +37,6 @@ import org.json.JSONObject
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -189,20 +188,6 @@ class LanternStoragePlugin : Plugin() {
         @Volatile var connection: java.net.HttpURLConnection? = null
         @Volatile var input: InputStream? = null
         @Volatile var output: OutputStream? = null
-        private val rangeSockets = ConcurrentHashMap.newKeySet<java.net.Socket>()
-        @Synchronized fun rangeSocket(): java.net.Socket {
-            check(!cancelled.get()) { "HTTP transfer cancelled" }
-            if (paused) throw java.io.IOException("HTTP transfer paused")
-            return java.net.Socket().also { socket ->
-                socket.tcpNoDelay = true
-                socket.receiveBufferSize = SOCKET_BUFFER_BYTES
-                socket.sendBufferSize = SOCKET_BUFFER_BYTES
-                socket.soTimeout = stallMs.toInt()
-                rangeSockets.add(socket)
-            }
-        }
-        fun releaseRangeSocket(socket: java.net.Socket) { rangeSockets.remove(socket); runCatching { socket.close() } }
-        fun closeRangeSockets() { rangeSockets.toList().forEach { releaseRangeSocket(it) } }
         var progress: LanternHttpProgress? = null
         private val watchdog = java.util.concurrent.ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
         private var stallTimer: java.util.concurrent.ScheduledFuture<*>? = null
@@ -273,7 +258,7 @@ class LanternStoragePlugin : Plugin() {
         }
         @Synchronized fun releaseLocks() { locks?.close(); locks = null }
         fun closeConnection(reusable: Boolean = false) {
-            stopWatch(); closeRangeSockets()
+            stopWatch()
             val current = connection; connection = null
             // Abort first to unblock an active read; consumed responses stay pooled.
             if (!reusable) runCatching { current?.disconnect() }
@@ -304,124 +289,6 @@ class LanternStoragePlugin : Plugin() {
     }
     private val httpTasks = ConcurrentHashMap<String, HttpTask>()
 
-    private class LanHttpConnection(url: java.net.URL) : java.net.HttpURLConnection(url) {
-        private val requestHeaders = linkedMapOf<String, String>()
-        private val responseHeaders = linkedMapOf<String, String>()
-        @Volatile private var socket: java.net.Socket? = null
-        @Volatile private var closed = false
-        private var wireInput: InputStream? = null
-        private var wireOutput: OutputStream? = null
-        private var parsedStatus = -1
-        private var body: InputStream? = null
-
-        override fun setRequestProperty(name: String, value: String) {
-            check(!connected) { "HTTP request already connected" }
-            require(name.matches(Regex("[A-Za-z0-9-]+")) && value.none { it == '\r' || it == '\n' }) { "Invalid HTTP header" }
-            requestHeaders[name.lowercase(Locale.ROOT)] = value
-        }
-
-        override fun connect() {
-            if (connected) return
-            check(!closed) { "HTTP connection closed" }
-            val active = java.net.Socket()
-            socket = active
-            try {
-                check(!closed) { "HTTP connection closed" }
-                active.tcpNoDelay = true
-                active.receiveBufferSize = SOCKET_BUFFER_BYTES
-                active.sendBufferSize = SOCKET_BUFFER_BYTES
-                active.soTimeout = readTimeout
-                active.connect(java.net.InetSocketAddress(url.host, if (url.port > 0) url.port else 80), connectTimeout)
-                wireInput = active.getInputStream().buffered(HTTP_BUFFER_BYTES)
-                wireOutput = active.getOutputStream()
-                val uri = url.toURI()
-                val target = uri.rawPath.ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: "")
-                require(target.none { it <= ' ' || it.code > 126 }) { "Invalid HTTP target" }
-                val headers = linkedMapOf("host" to url.authority)
-                headers.putAll(requestHeaders)
-                headers["connection"] = "close"
-                if (doOutput) headers["content-length"] = (if (fixedContentLengthLong >= 0) fixedContentLengthLong else fixedContentLength.toLong()).also { check(it >= 0) }.toString()
-                val request = buildString {
-                    append(requestMethod).append(' ').append(target).append(" HTTP/1.1\r\n")
-                    headers.forEach { (name, value) -> append(name).append(": ").append(value).append("\r\n") }
-                    append("\r\n")
-                }
-                active.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
-                active.getOutputStream().flush()
-                connected = true
-            } catch (error: Exception) {
-                disconnect(); throw error
-            }
-        }
-
-        private fun line(input: InputStream): String {
-            val text = StringBuilder()
-            while (true) {
-                val value = input.read()
-                if (value < 0) throw java.io.EOFException("HTTP response ended in headers")
-                check(text.length < 16 * 1024) { "Oversized HTTP header" }
-                if (value == '\n'.code) return text.toString().removeSuffix("\r")
-                text.append(value.toChar())
-            }
-        }
-
-        private fun readResponse() {
-            if (parsedStatus >= 0) return
-            connect()
-            val input = wireInput ?: error("HTTP input unavailable")
-            val status = line(input).split(' ').getOrNull(1)?.toIntOrNull() ?: error("Invalid HTTP status")
-            var headerBytes = 0
-            while (true) {
-                val header = line(input)
-                headerBytes += header.length + 2
-                check(headerBytes <= 32 * 1024) { "Oversized HTTP headers" }
-                if (header.isEmpty()) break
-                val colon = header.indexOf(':')
-                check(colon > 0) { "Invalid HTTP response header" }
-                val name = header.substring(0, colon).lowercase(Locale.ROOT)
-                check(!responseHeaders.containsKey(name) || name !in setOf("content-length", "transfer-encoding")) { "Ambiguous HTTP framing" }
-                responseHeaders[name] = header.substring(colon + 1).trim()
-            }
-            check(responseHeaders["transfer-encoding"] == null) { "Chunked LAN responses are unsupported" }
-            val length = if (requestMethod == "HEAD" || status == 204) 0L else responseHeaders["content-length"]?.toLongOrNull() ?: -1L
-            check(length >= 0) { "Missing HTTP response length" }
-            body = object : InputStream() {
-                private var remaining = length
-                override fun read(): Int {
-                    if (remaining == 0L) return -1
-                    val value = input.read()
-                    if (value < 0) throw java.io.EOFException("Incomplete HTTP body")
-                    remaining--; return value
-                }
-                override fun read(buffer: ByteArray, offset: Int, count: Int): Int {
-                    if (count == 0) return 0
-                    if (remaining == 0L) return -1
-                    val read = input.read(buffer, offset, minOf(count.toLong(), remaining).toInt())
-                    if (read < 0) throw java.io.EOFException("Incomplete HTTP body")
-                    remaining -= read; return read
-                }
-            }
-            parsedStatus = status
-        }
-
-        override fun getResponseCode(): Int { readResponse(); return parsedStatus }
-        override fun getInputStream(): InputStream { readResponse(); check(parsedStatus < 400) { "HTTP $parsedStatus" }; return body ?: error("HTTP body unavailable") }
-        override fun getOutputStream(): OutputStream {
-            check(doOutput) { "HTTP output is disabled" }
-            connect()
-            val output = wireOutput ?: error("HTTP output unavailable")
-            return object : OutputStream() {
-                override fun write(value: Int) { output.write(value) }
-                override fun write(buffer: ByteArray, offset: Int, count: Int) { output.write(buffer, offset, count) }
-                override fun flush() { output.flush() }
-                override fun close() { flush() }
-            }
-        }
-        override fun getHeaderField(name: String?): String? { readResponse(); return name?.let { responseHeaders[it.lowercase(Locale.ROOT)] } }
-        override fun disconnect() { closed = true; runCatching { socket?.close() }; socket = null; connected = false }
-        override fun usingProxy(): Boolean = false
-    }
-
     private fun httpConnection(value: String): java.net.HttpURLConnection {
         val url = java.net.URL(value)
         val host = url.host
@@ -430,7 +297,7 @@ class LanternStoragePlugin : Plugin() {
             (parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && (parts[1]?.let { it in 16..31 } == true))
         require(url.protocol == "http" && url.userInfo == null && (privateHost || host in setOf("localhost", "127.0.0.1")) &&
             url.path.matches(Regex("/(?:api/lan-stream|drop)/[A-Za-z0-9_-]{32}"))) { "Only token-authenticated LAN HTTP is allowed" }
-        return LanHttpConnection(url).apply {
+        return (url.openConnection() as java.net.HttpURLConnection).apply {
             connectTimeout = 10000; readTimeout = 60000; instanceFollowRedirects = false; useCaches = false
             setRequestProperty("Connection", "Keep-Alive")
             setRequestProperty("Accept-Encoding", "identity")
@@ -529,7 +396,7 @@ class LanternStoragePlugin : Plugin() {
                         setRequestProperty("Content-Type", "application/octet-stream")
                         setRequestProperty("Upload-Offset", offset.toString())
                     } else null
-                    val input = try { context.contentResolver.openInputStream(source.uri) ?: error("Source unavailable") } catch (error: java.io.IOException) { throw IllegalStateException("Source unavailable", error) }
+                    val input = try { context.contentResolver.openInputStream(source.uri)?.buffered(HTTP_BUFFER_BYTES) ?: error("Source unavailable") } catch (error: java.io.IOException) { throw IllegalStateException("Source unavailable", error) }
                     task.input = input
                     input.use { stream ->
                         val buffer = ByteArray(HTTP_BUFFER_BYTES); var position = 0L
@@ -616,162 +483,6 @@ class LanternStoragePlugin : Plugin() {
         }
     }
 
-    private fun supportsParallelDownload(task: HttpTask, url: String, size: Long, sha256: String): Boolean {
-        val connection = httpConnection(url); task.connection = connection
-        try {
-            task.check(); connection.requestMethod = "HEAD"
-            if (connection.responseCode != 200) return false
-            check(connection.getHeaderField("Content-Length")?.toLongOrNull() == size) { "Download size changed" }
-            val hash = connection.getHeaderField("X-LanShare-SHA256")
-            check(hash == null || hash == sha256) { "Download digest changed" }
-            return connection.getHeaderField("Accept-Ranges")?.equals("bytes", ignoreCase = true) == true
-        } catch (_: java.io.IOException) { task.check(); return false }
-        finally { task.closeConnection() }
-    }
-
-    private fun downloadParallel(call: PluginCall, task: HttpTask, url: String, path: String, size: Long, sha256: String, mime: String, streamCount: Int) {
-        task.path = "kotlin-range-download"; task.streams = streamCount
-        val endpoint = java.net.URL(url)
-        val requestUri = java.net.URI(endpoint.toURI().toASCIIString())
-        val requestTarget = requestUri.rawPath + (requestUri.rawQuery?.let { "?$it" } ?: "")
-        require(requestTarget.none { it <= ' ' || it.code > 126 } && endpoint.authority.none { it <= ' ' || it.code > 126 }) { "Invalid range request URL" }
-        val temporary = File.createTempFile("lantern-range-", ".part", context.cacheDir)
-        var pending: DestinationHandle? = null
-        val received = java.util.concurrent.atomic.AtomicLong(0)
-        try {
-            check(StatFs(context.cacheDir.absolutePath).availableBytes >= size + 16L * 1024 * 1024) { "Not enough temporary storage" }
-            RandomAccessFile(temporary, "rw").use { it.setLength(size) }
-            val workers = Executors.newFixedThreadPool(streamCount)
-            val finished = java.util.concurrent.CountDownLatch(streamCount)
-            val failure = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
-            val progressLock = Any()
-            try {
-                repeat(streamCount) { worker ->
-                    workers.execute {
-                        try {
-                            val start = size * worker / streamCount
-                            val end = size * (worker + 1) / streamCount - 1
-                            var position = start
-                            var failures = 0
-                            RandomAccessFile(temporary, "rw").use { output ->
-                                val channel = output.channel
-                                val buffer = ByteArray(HTTP_BUFFER_BYTES)
-                                while (position <= end) {
-                                    task.check(); failure.get()?.let { throw it }
-                                    val revision = task.pauseRevision
-                                    var socket: java.net.Socket? = null
-                                    try {
-                                        val active = task.rangeSocket(); socket = active
-                                        task.network { active.connect(java.net.InetSocketAddress(endpoint.host, if (endpoint.port > 0) endpoint.port else 80), 10000) }
-                                        task.check()
-                                        val host = endpoint.authority
-                                        val request = "GET $requestTarget HTTP/1.1\r\nHost: $host\r\nRange: bytes=$position-$end\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-                                        task.networkWrite { active.getOutputStream().write(request.toByteArray(Charsets.US_ASCII)) }
-                                        val input = active.getInputStream().buffered(HTTP_BUFFER_BYTES)
-                                        var headerBytes = 0
-                                        fun line(): String {
-                                            val text = StringBuilder()
-                                            while (true) {
-                                                val byte = task.networkRead { input.read() }
-                                                if (byte < 0) throw java.io.EOFException("Range headers interrupted")
-                                                headerBytes++
-                                                check(headerBytes <= 32768 && text.length <= 8192) { "Oversized range headers" }
-                                                if (byte == 10) return text.toString().removeSuffix("\r")
-                                                text.append(byte.toChar())
-                                            }
-                                        }
-                                        val status = line().split(' ').getOrNull(1)?.toIntOrNull()
-                                        if (status in listOf(408, 502, 503, 504)) throw java.io.IOException("HTTP $status: host temporarily unavailable")
-                                        check(status == 206) { "HTTP $status: range download rejected" }
-                                        val headers = mutableMapOf<String, String>()
-                                        while (true) {
-                                            val header = line(); if (header.isEmpty()) break
-                                            val colon = header.indexOf(':'); check(colon > 0) { "Invalid range header" }
-                                            val name = header.substring(0, colon).lowercase(Locale.ROOT)
-                                            check(headers.put(name, header.substring(colon + 1).trim()) == null) { "Duplicate range header" }
-                                        }
-                                        check(headers["content-range"] == "bytes $position-$end/$size" &&
-                                            headers["content-length"]?.toLongOrNull() == end - position + 1 &&
-                                            headers["transfer-encoding"] == null &&
-                                            headers["content-encoding"].let { it == null || it == "identity" } &&
-                                            headers["x-lanshare-sha256"].let { it == null || it == sha256 }) { "Invalid range response" }
-                                        while (position <= end) {
-                                            task.check(); failure.get()?.let { throw it }
-                                            val count = task.networkRead { input.read(buffer, 0, minOf(buffer.size.toLong(), end - position + 1).toInt()) }
-                                            if (count < 0) throw java.io.EOFException("Range download interrupted")
-                                            if (count == 0) continue
-                                            task.pace(count)
-                                            try {
-                                                task.storage { task.diskWrite {
-                                                    var written = 0
-                                                    while (written < count) {
-                                                        val chunk = ByteBuffer.wrap(buffer, written, count - written)
-                                                        val write = channel.write(chunk, position + written)
-                                                        check(write > 0) { "Range destination write made no progress" }
-                                                        written += write
-                                                    }
-                                                } }
-                                            }
-                                            catch (error: java.io.IOException) { throw IllegalStateException("Range destination write failed", error) }
-                                            position += count
-                                            synchronized(progressLock) { task.progress?.update(received.addAndGet(count.toLong())) }
-                                        }
-                                    } catch (error: java.io.IOException) {
-                                        socket?.let { task.releaseRangeSocket(it) }; socket = null
-                                        task.check(); failure.get()?.let { throw it }
-                                        if (position <= end && revision == task.pauseRevision) {
-                                            if (failures >= 4) throw error
-                                            task.retry(failures++)
-                                        }
-                                    } finally { socket?.let { task.releaseRangeSocket(it) } }
-                                }
-                            }
-                        } catch (error: Exception) {
-                            if (failure.compareAndSet(null, error)) task.cancel()
-                        } finally { finished.countDown() }
-                    }
-                }
-                finished.await()
-                failure.get()?.let { throw it }
-            } finally {
-                workers.shutdownNow(); task.closeRangeSockets()
-                while (!workers.awaitTermination(1, TimeUnit.SECONDS)) task.closeRangeSockets()
-            }
-            task.check()
-            task.storage {
-                check(received.get() == size && temporary.length() == size) { "Parallel download size mismatch" }
-                val digest = MessageDigest.getInstance("SHA-256")
-                temporary.inputStream().use { input ->
-                    val buffer = ByteArray(HTTP_BUFFER_BYTES)
-                    while (true) {
-                        task.check(); val count = task.diskRead { input.read(buffer) }; if (count < 0) break
-                        digest.update(buffer, 0, count)
-                    }
-                }
-                check(digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) } == sha256) { "Download SHA-256 mismatch" }
-                val target = createPending(path, size, mime); pending = target
-                val output = target.output.buffered(HTTP_BUFFER_BYTES); task.output = output
-                temporary.inputStream().use { input ->
-                    val buffer = ByteArray(HTTP_BUFFER_BYTES)
-                    while (true) {
-                        task.check(); val count = task.diskRead { input.read(buffer) }; if (count < 0) break
-                        task.diskWrite { output.write(buffer, 0, count) }
-                    }
-                }
-                task.diskWrite { output.flush(); if (target.output is FileOutputStream) target.output.fd.sync() }
-                output.close(); task.output = null; target.closed = true
-                task.check(); publishDestination(target, mime)
-            }
-            val target = pending ?: error("Pending download missing")
-            task.progress?.complete()
-            val uri = target.uri ?: target.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) } ?: error("Download URI missing")
-            call.resolve(JSObject().put("uri", uri.toString()).put("path", target.path).put("size", size.toString()).put("sha256", sha256).put("timing", task.timing()))
-        } catch (error: Exception) {
-            pending?.let { runCatching { deleteDestination(it) } }
-            throw error
-        } finally { temporary.delete() }
-    }
-
     @PluginMethod
     fun downloadHttp(call: PluginCall) {
         val url = call.getString("url") ?: return call.reject("Missing download URL")
@@ -782,11 +493,6 @@ class LanternStoragePlugin : Plugin() {
         if (size !in 0..MAX_FILE_SIZE || !safeRelativePath(path) || !sha256.matches(Regex("[0-9a-f]{64}"))) return call.reject("Invalid download metadata")
         runHttp(call) { task ->
             task.progress = httpProgress(call, task, path, size)
-            val streamCount = if (size >= 8L * 1024 * 1024) 6 else 4
-            if (size >= 2L * 1024 * 1024 && supportsParallelDownload(task, url, size, sha256)) {
-                downloadParallel(call, task, url, path, size, sha256, mime, streamCount)
-                return@runHttp
-            }
             var pending: DestinationHandle? = null
             var received = 0L
             try {
@@ -805,7 +511,7 @@ class LanternStoragePlugin : Plugin() {
                             check(connection.responseCode == (if (received > 0) 206 else 200) &&
                                 connection.getHeaderField("Content-Length")?.toLongOrNull() == size - received &&
                                 (received == 0L || connection.getHeaderField("Content-Range") == "bytes $received-${size - 1}/$size")) { "HTTP ${connection.responseCode}: download rejected or invalid range" }
-                            connection.inputStream
+                            connection.inputStream.buffered(HTTP_BUFFER_BYTES)
                         }
                         task.input = input; task.watch()
                         input.use { stream ->
@@ -871,11 +577,11 @@ class LanternStoragePlugin : Plugin() {
                 require(endpoint.scheme == "http" && endpoint.userInfo == null && endpoint.fragment == null && endpoint.path == "/api/lan-speedtest" &&
                     (privateHost || host in setOf("localhost", "127.0.0.1"))) { "Invalid speed-test URL" }
                 LanternTransferLocks(context).use {
-                    val connections = ConcurrentHashMap.newKeySet<LanHttpConnection>()
+                    val connections = ConcurrentHashMap.newKeySet<java.net.HttpURLConnection>()
                     val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
                     fun probe(size: Long): Long {
                         val url = java.net.URL("http://${endpoint.rawAuthority}/api/lan-speedtest?bytes=$size")
-                        val connection = LanHttpConnection(url)
+                        val connection = (url.openConnection() as java.net.HttpURLConnection).apply { instanceFollowRedirects = false; useCaches = false }
                         connection.connectTimeout = 5000; connection.readTimeout = SPEED_TEST_SOCKET_TIMEOUT_MS
                         connection.setRequestProperty("Origin", "http://localhost")
                         connection.setRequestProperty("X-LanShare-Credential", credential)
@@ -887,7 +593,7 @@ class LanternStoragePlugin : Plugin() {
                             check(connection.getHeaderField("Content-Length")?.toLongOrNull() == size) { "Invalid speed-test response length" }
                             var received = 0L
                             val buffer = ByteArray(HTTP_BUFFER_BYTES)
-                            val input = connection.inputStream
+                            val input = connection.inputStream.buffered(HTTP_BUFFER_BYTES)
                             while (received < size) {
                                 val count = input.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt())
                                 check(count > 0) { "Incomplete speed-test response" }
@@ -1746,13 +1452,12 @@ class LanternStoragePlugin : Plugin() {
     private fun safeRelativePath(value: String): Boolean = runCatching { sanitizedPath(value) == value }.getOrDefault(false)
 
     companion object {
-        private const val HTTP_BUFFER_BYTES = 512 * 1024
-        private const val SOCKET_BUFFER_BYTES = 1_048_576
-        private const val SPEED_TEST_STREAMS = 6
+        private const val HTTP_BUFFER_BYTES = 256 * 1024
+        private const val SPEED_TEST_STREAMS = 1
         private const val SPEED_TEST_DEFAULT_MS = 3_000L
         private const val SPEED_TEST_GRACE_MS = 5_000L
         private const val SPEED_TEST_SOCKET_TIMEOUT_MS = 15_000
-        private const val SPEED_TEST_REQUEST_BYTES = 8L * 1024 * 1024
+        private const val SPEED_TEST_REQUEST_BYTES = 256L * 1024
         private const val MAX_CHUNK_BYTES = 262_144
         private const val MAX_WRITE_BYTES = 524_288
         private const val MAX_STORAGE_TASKS = 4

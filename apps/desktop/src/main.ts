@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { DownloadLayout, isInsideDirectory, identicalDownload, receiveOrganization, type ReceiveOrganization, type DuplicatePolicy } from '../../signaling/src/disk-storage.js';
+import { uploadFromDisk } from './uploads.js';
 import { DESKTOP_STREAM_BUFFER_BYTES, downloadToDisk, reusableLocalFile, validateStreamUrl, type DesktopDownload } from './downloads.js';
 import { rankedLanIpv4 } from '../../signaling/src/lan-addresses.js';
 
@@ -226,6 +227,21 @@ function installBridge(getDiagnostics: typeof DesktopServer.getDesktopDiagnostic
       const url = new URL(base); url.searchParams.set('sessionId', sourceSession); url.searchParams.set('peer', receiverId); url.searchParams.set('fileIndex', String(fileIndex));
       return { sha256, sourceUrl: url.href };
     } catch (error) { server.streams.cancel(sourceSession); sources.delete(sourceSession); throw error; }
+  });
+  handle('desktop:upload', async (input) => {
+    const args = record(input);
+    const path = args['sourceId'] === undefined ? string(args['diskPath']) : diskSources.get(string(args['sourceId'], 100));
+    if (!path) throw new Error('Source expired');
+    const operationId = string(args['operationId'], 200);
+    const fileIndex = args['fileIndex'];
+    if (!Number.isSafeInteger(fileIndex) || (fileIndex as number) < 0 || operations.size >= 4 || operations.has(operationId)) throw new Error('Upload operation unavailable');
+    const request = { url: string(args['url']), sessionId: string(args['sessionId'], 100), peerId: string(args['peerId'], 100), fileIndex: fileIndex as number, size: string(args['size'], 20) };
+    validateStreamUrl(request.url);
+    const controller = new AbortController(); operations.set(operationId, controller);
+    const pause = new HttpPauseController(); pauses.set(operationId, pause);
+    try {
+      return await uploadFromDisk(request, path, controller.signal, (bytes) => window?.webContents.send('desktop:progress', { operationId, bytes }), pause, (reconnecting) => window?.webContents.send('desktop:progress', { operationId, reconnecting }), { bytesPerSecond: transferSpeedLimit, ...(downloadPacer ? { pacer: downloadPacer } : {}) });
+    } finally { operations.delete(operationId); pauses.delete(operationId); }
   });
   handle('desktop:download', async (input) => {
     const args = record(input);

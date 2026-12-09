@@ -183,8 +183,8 @@ export class SignalingClient implements SignalingPort {
   createLanStream(to: string, sessionId: string, transferId: string, entries: Extract<ClientMessage, { type: 'lan-stream.create' }>['entries'], manifestHash: string): void {
     this.send({ version: 1, type: 'lan-stream.create', to, sessionId, transferId, entries, manifestHash });
   }
-  respondLanStream(to: string, sessionId: string, transferId: string, accept: boolean, acceptedFileIndices?: number[]): void {
-    this.send({ version: 1, type: 'lan-stream.respond', to, sessionId, transferId, accept, ...(acceptedFileIndices ? { acceptedFileIndices } : {}) });
+  respondLanStream(to: string, sessionId: string, transferId: string, accept: boolean, acceptedFileIndices?: number[], receiverPush = false): void {
+    this.send({ version: 1, type: 'lan-stream.respond', to, sessionId, transferId, accept, ...(receiverPush ? { receiverPush } : {}), ...(acceptedFileIndices ? { acceptedFileIndices } : {}) });
   }
   publishLanStream(to: string, sessionId: string, transferId: string, fileIndex: number, sha256: string, sourceUrl: string): void {
     this.send({ version: 1, type: 'lan-stream.publish', to, sessionId, transferId, fileIndex, sha256, sourceUrl });

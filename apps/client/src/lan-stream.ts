@@ -211,7 +211,7 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
     tracker = new ProgressTracker({ transferId, totalBytes: files.reduce((sum, file) => sum + BigInt(file.size), 0n), totalFiles: files.length, acceptedFileIndices: files.map((file) => file.fileIndex), onProgress: hooks.progress });
     timing.handshakeComplete(files.length);
     aggregate = new HttpFileProgress(files);
-    const concurrent = files.every((file) => !nativeSourceHandle(tree.sources[file.fileIndex]!));
+    const concurrent = !response.receiverPush && files.every((file) => !nativeSourceHandle(tree.sources[file.fileIndex]!));
     await runHttpFiles(files, signal, pause, async (file, signal) => {
       await box.send(() => {}, signal);
       tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, 0n) ?? 0n, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 });
@@ -223,7 +223,20 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
         const desktop = nativeAndroid() ? undefined : desktopBridge();
         const diskFile = tree.sources[file.fileIndex] && sourcePreview(tree.sources[file.fileIndex]!);
         const sourceId = desktopSourceId(tree.sources[file.fileIndex]!);
-        if (desktop && (sourceId || diskFile instanceof File && desktop.hasDiskPath(diskFile))) {
+        if (response.receiverPush && desktop?.uploadSource && (sourceId || diskFile instanceof File && desktop.hasDiskPath(diskFile))) {
+          timing.execution(file.fileIndex, { path: 'desktop-http-upload', streams: 1 });
+          const operationId = `${sessionId}:${file.fileIndex}:upload`;
+          const self = client.currentDevice?.id; if (!self) throw new Error('Disconnected');
+          const cancel = () => { void desktop.cancel(operationId).catch(() => undefined); };
+          const unpause = pause.subscribe((paused) => { void desktop.setHttpPaused(operationId, paused).catch(() => undefined); });
+          signal.addEventListener('abort', cancel, { once: true });
+          try {
+            await pause.wait(signal); signal.throwIfAborted();
+            const receipt = await timing.measure(file.fileIndex, 'networkTransferMs', () => desktop.uploadSource!(sourceId ?? diskFile as File, { operationId, url, sessionId, peerId: self, fileIndex: file.fileIndex, size: file.size }));
+            if (receipt.size !== file.size || !/^[0-9a-f]{64}$/u.test(receipt.sha256)) throw new Error('Invalid desktop upload receipt');
+            sha256 = receipt.sha256;
+          } finally { unpause(); signal.removeEventListener('abort', cancel); }
+        } else if (desktop && (sourceId || diskFile instanceof File && desktop.hasDiskPath(diskFile))) {
           timing.execution(file.fileIndex, { path: 'desktop-disk-source' });
           await box.send(() => {}, signal);
       const self = client.currentDevice?.id; if (!self) throw new Error('Disconnected');
@@ -232,7 +245,7 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
           signal.throwIfAborted();
           sha256 = registered.sha256;
           await box.send(() => client.publishLanStream(peerId, sessionId, transferId, file.fileIndex, sha256, registered.sourceUrl), signal);
-        } else if (nativeSourceHandle(tree.sources[file.fileIndex]!) && client.currentDevices.find((peer) => peer.id === peerId)?.os === 'Android') {
+        } else if (!response.receiverPush && nativeSourceHandle(tree.sources[file.fileIndex]!) && client.currentDevices.find((peer) => peer.id === peerId)?.os === 'Android') {
           timing.execution(file.fileIndex, { path: 'kotlin-direct-pull' });
           const source = tree.sources[file.fileIndex]!;
           const single: SourceTree = { manifest: buildManifest([...tree.manifest.entries.filter((entry) => entry.kind === 'directory' && file.path.startsWith(entry.path + '/')), { ...file, fileIndex: 0 }]), sources: [source], close: async () => {} };
@@ -296,7 +309,8 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
     const indices = await consent(); signal.throwIfAborted();
     if (indices) await preflightNativeStorage(manifest, indices);
     signal.throwIfAborted();
-    client.respondLanStream(offer.from, offer.sessionId, offer.transferId, indices !== false, indices || undefined);
+    const receiverPush = (nativeAndroid() || Boolean(desktopBridge()?.uploadSource)) && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(endpoint).hostname);
+    client.respondLanStream(offer.from, offer.sessionId, offer.transferId, indices !== false, indices || undefined, receiverPush);
     if (!indices) return;
     const files = manifest.entries.filter((entry): entry is FileEntry => entry.kind === 'file' && indices.includes(entry.fileIndex));
     selectedFiles = files;
@@ -374,7 +388,7 @@ export async function receiveLanHttp(client: SignalingClient, offer: LanStreamOf
       const bytesTransferred = aggregate?.complete(file.fileIndex) ?? 0n;
       const verifiedFiles = aggregate?.verifiedFiles ?? 0;
       tracker?.update({ bytesTransferred, currentFileIndex: file.fileIndex, currentFileName: file.path, state: verifiedFiles === files.length ? 'completing' : 'transferring', verifiedFiles }, verifiedFiles === files.length);
-    }, 4, (file, error) => {
+    }, nativeAndroid() ? 1 : 4, (file, error) => {
       result.failed.push(file.fileIndex); failure ??= error;
       if (!(error instanceof RemoteFileError) && client.currentDevice) client.failLanStream(offer.from, offer.sessionId, offer.transferId, file.fileIndex);
     });

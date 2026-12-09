@@ -67,6 +67,7 @@ const bridge: DesktopBridge = {
     if (!diskPath) return Promise.reject(new Error('Select a file from disk'));
     return ipcRenderer.invoke('desktop:register', { ...metadata, diskPath });
   },
+  uploadSource: (source, input) => ipcRenderer.invoke('desktop:upload', { ...input, ...(typeof source === 'string' ? { sourceId: source } : { diskPath: webUtils.getPathForFile(source) }) }),
   download: (input) => ipcRenderer.invoke('desktop:download', input),
   setHttpPaused: (operationId, paused) => ipcRenderer.invoke('desktop:http-paused', { operationId, paused }),
   setTransferPaused: (paused) => ipcRenderer.invoke('desktop:paused', paused),

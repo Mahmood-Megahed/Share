@@ -1,5 +1,5 @@
 export interface TransferExecution {
-  path: 'kotlin-download' | 'kotlin-range-download' | 'kotlin-upload' | 'desktop-download' | 'desktop-local-reuse' | 'desktop-http-download' | 'desktop-disk-source' | 'kotlin-direct-pull' | 'webview-xhr-upload' | 'browser-download';
+  path: 'kotlin-download' | 'kotlin-range-download' | 'kotlin-upload' | 'desktop-download' | 'desktop-local-reuse' | 'desktop-http-upload' | 'desktop-http-download' | 'desktop-disk-source' | 'kotlin-direct-pull' | 'webview-xhr-upload' | 'browser-download';
   streams?: number; bufferBytes?: number; bytesPerSecond?: number;
   networkReadMs?: number; networkWriteMs?: number; diskReadMs?: number; diskWriteMs?: number;
 }

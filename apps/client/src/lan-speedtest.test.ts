@@ -9,7 +9,7 @@ vi.mock('./android-plugins', () => ({ LanternStorage: { testLanSpeed: vi.fn() } 
 beforeEach(() => { vi.mocked(nativeAndroid).mockReturnValue(false); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it('runs six concurrent remote probes and divides their combined bytes by shared elapsed time', async () => {
+it('runs a single remote probe without competing Wi-Fi streams', async () => {
   let active = 0, peak = 0, requests = 0;
   const releases: Array<() => void> = [];
   vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValueOnce(12).mockReturnValueOnce(20).mockReturnValue(2020);
@@ -25,21 +25,21 @@ it('runs six concurrent remote probes and divides their combined bytes by shared
     return new Response(new Uint8Array(bytes));
   });
   const pending = measureLanSpeed('ws://192.168.1.8:8787/ws', 'credential');
-  // Release after all six can start; a serial/single probe cannot satisfy this.
+  // Hold the payload request open to measure peak concurrency.
   await vi.waitFor(() => expect(requests).toBeGreaterThan(0));
   const observedPeak = peak;
   releases.forEach((resolve) => resolve());
   const result = await pending;
-  expect(observedPeak).toBe(6);
-  expect(result).toMatchObject({ target: 'remote', latencyMs: 12, megabytesPerSecond: 25.165824, streamCount: 6 });
+  expect(observedPeak).toBe(1);
+  expect(result).toMatchObject({ target: 'remote', latencyMs: 12, megabytesPerSecond: 4.194304, streamCount: 1 });
 });
 
 it('uses one Kotlin speed operation on Android and reports aggregate native throughput and RTT', async () => {
   vi.mocked(nativeAndroid).mockReturnValue(true);
   const fetch = vi.fn(() => { throw new Error('WebView fetch forbidden'); }); vi.stubGlobal('fetch', fetch);
-  vi.mocked(LanternStorage.testLanSpeed!).mockResolvedValue({ bytes: '48000000', elapsedMs: 2000, rttMs: 4, streamCount: 6 });
-  await expect(measureLanSpeed('ws://192.168.1.8:8787/ws', 'credential')).resolves.toMatchObject({ megabytesPerSecond: 24, latencyMs: 4, streamCount: 6, target: 'remote' });
-  expect(LanternStorage.testLanSpeed).toHaveBeenCalledWith({ url: 'http://192.168.1.8:8787/api/lan-speedtest', credential: 'credential', streamCount: 6 });
+  vi.mocked(LanternStorage.testLanSpeed!).mockResolvedValue({ bytes: '48000000', elapsedMs: 2000, rttMs: 4, streamCount: 1 });
+  await expect(measureLanSpeed('ws://192.168.1.8:8787/ws', 'credential')).resolves.toMatchObject({ megabytesPerSecond: 24, latencyMs: 4, streamCount: 1, target: 'remote' });
+  expect(LanternStorage.testLanSpeed).toHaveBeenCalledWith({ url: 'http://192.168.1.8:8787/api/lan-speedtest', credential: 'credential', streamCount: 1 });
   expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -51,7 +51,7 @@ it('never falls back to WebView after a native speed failure', async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it.each([{ bytes: 0, elapsedMs: 1, rttMs: 1 }, { bytes: 48_000_000, elapsedMs: 0, rttMs: 1 }, { bytes: 48_000_000, elapsedMs: 1000, rttMs: -1 }, { bytes: 48_000_000, elapsedMs: 1000, rttMs: 1, streamCount: 1 }])('rejects invalid native aggregate measurements %j', async (receipt) => {
+it.each([{ bytes: 0, elapsedMs: 1, rttMs: 1 }, { bytes: 48_000_000, elapsedMs: 0, rttMs: 1 }, { bytes: 48_000_000, elapsedMs: 1000, rttMs: -1 }, { bytes: 48_000_000, elapsedMs: 1000, rttMs: 1, streamCount: 6 }])('rejects invalid native aggregate measurements %j', async (receipt) => {
   vi.mocked(nativeAndroid).mockReturnValue(true);
   vi.mocked(LanternStorage.testLanSpeed!).mockResolvedValue(receipt);
   vi.stubGlobal('fetch', async () => new Response(new Uint8Array()));

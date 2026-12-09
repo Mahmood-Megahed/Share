@@ -13,7 +13,7 @@ export async function measureLanSpeed(endpoint: string, credential: string, loca
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new DOMException('LAN speed test timed out', 'TimeoutError')), 30_000);
   const signal = controller.signal;
-  const streamCount = 6;
+  const streamCount = 1;
   const request = async (bytes: number): Promise<number> => {
     const probeUrl = new URL(url);
     probeUrl.searchParams.set('bytes', String(bytes));
@@ -47,8 +47,7 @@ export async function measureLanSpeed(endpoint: string, credential: string, loca
     await request(0);
     const latencyMs = performance.now() - pingStart;
     const started = performance.now();
-    const probes = await Promise.all(Array.from({ length: streamCount }, () => request(8 * 1024 * 1024)));
-    const bytes = probes.reduce((total, received) => total + received, 0);
+    const bytes = await request(8 * 1024 * 1024);
     return { megabytesPerSecond: bytes / 1000 / Math.max(0.001, performance.now() - started), latencyMs, target, streamCount };
   } catch (error) {
     if (error instanceof LanSpeedTestError) throw error;

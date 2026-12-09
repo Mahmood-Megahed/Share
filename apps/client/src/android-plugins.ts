@@ -10,7 +10,7 @@ export interface NativeSourceEntry {
 }
 
 export interface AndroidStoragePlugin {
-  testLanSpeed?(options: { url: string; credential: string; streamCount: 6; durationMs?: number }): Promise<{ bytes: number | string; elapsedMs: number; rttMs: number; streamCount?: number }>;
+  testLanSpeed?(options: { url: string; credential: string; streamCount: 1; durationMs?: number }): Promise<{ bytes: number | string; elapsedMs: number; rttMs: number; streamCount?: number }>;
   addListener?(eventName: 'httpProgress', listener: (event: { operationId: string; bytes: string; reconnecting?: boolean; timing?: NativeFileTiming }) => void): Promise<PluginListenerHandle>;
   reserveReceiveFolder?(options: { name: string }): Promise<{ folder: string }>;
   uploadHttp(options: { bytesPerSecond?: number; operationId: string; handle: string; url: string; peerId: string; sessionId: string; fileIndex: number }): Promise<{ size: string; sha256: string; timing?: NativeFileTiming }>;

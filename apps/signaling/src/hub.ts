@@ -451,7 +451,7 @@ export class SignalingHub {
     try {
       const indices = message.accept ? this.streams?.respond(session.id, peer.id, message.transferId, message.acceptedFileIndices) : undefined;
       session.answered = true; session.updatedAt = Date.now();
-      this.send(sender, { version: 1, type: 'lan-stream.response', from: peer.id, sessionId: session.id, transferId: message.transferId, accept: message.accept, ...(indices ? { acceptedFileIndices: indices } : {}) });
+      this.send(sender, { version: 1, type: 'lan-stream.response', from: peer.id, sessionId: session.id, transferId: message.transferId, accept: message.accept, ...(message.accept && message.receiverPush && ['127.0.0.1', '::1'].includes(peer.address) ? { receiverPush: true } : {}), ...(indices ? { acceptedFileIndices: indices } : {}) });
       if (!message.accept) { this.sessions.delete(session.id); this.streams?.cancel(session.id); }
     } catch { this.fail(peer, 'SESSION_UNAVAILABLE', 'Invalid direct HTTP selection', message.sessionId); }
   }
