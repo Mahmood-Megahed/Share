@@ -37,6 +37,7 @@ import org.json.JSONObject
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -193,7 +194,10 @@ class LanternStoragePlugin : Plugin() {
             check(!cancelled.get()) { "HTTP transfer cancelled" }
             if (paused) throw java.io.IOException("HTTP transfer paused")
             return java.net.Socket().also { socket ->
-                socket.tcpNoDelay = true; socket.soTimeout = stallMs.toInt()
+                socket.tcpNoDelay = true
+                socket.receiveBufferSize = SOCKET_BUFFER_BYTES
+                socket.sendBufferSize = SOCKET_BUFFER_BYTES
+                socket.soTimeout = stallMs.toInt()
                 rangeSockets.add(socket)
             }
         }
@@ -300,6 +304,124 @@ class LanternStoragePlugin : Plugin() {
     }
     private val httpTasks = ConcurrentHashMap<String, HttpTask>()
 
+    private class LanHttpConnection(url: java.net.URL) : java.net.HttpURLConnection(url) {
+        private val requestHeaders = linkedMapOf<String, String>()
+        private val responseHeaders = linkedMapOf<String, String>()
+        @Volatile private var socket: java.net.Socket? = null
+        @Volatile private var closed = false
+        private var wireInput: InputStream? = null
+        private var wireOutput: OutputStream? = null
+        private var parsedStatus = -1
+        private var body: InputStream? = null
+
+        override fun setRequestProperty(name: String, value: String) {
+            check(!connected) { "HTTP request already connected" }
+            require(name.matches(Regex("[A-Za-z0-9-]+")) && value.none { it == '\r' || it == '\n' }) { "Invalid HTTP header" }
+            requestHeaders[name.lowercase(Locale.ROOT)] = value
+        }
+
+        override fun connect() {
+            if (connected) return
+            check(!closed) { "HTTP connection closed" }
+            val active = java.net.Socket()
+            socket = active
+            try {
+                check(!closed) { "HTTP connection closed" }
+                active.tcpNoDelay = true
+                active.receiveBufferSize = SOCKET_BUFFER_BYTES
+                active.sendBufferSize = SOCKET_BUFFER_BYTES
+                active.soTimeout = readTimeout
+                active.connect(java.net.InetSocketAddress(url.host, if (url.port > 0) url.port else 80), connectTimeout)
+                wireInput = active.getInputStream().buffered(HTTP_BUFFER_BYTES)
+                wireOutput = active.getOutputStream()
+                val uri = url.toURI()
+                val target = uri.rawPath.ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: "")
+                require(target.none { it <= ' ' || it.code > 126 }) { "Invalid HTTP target" }
+                val headers = linkedMapOf("host" to url.authority)
+                headers.putAll(requestHeaders)
+                headers["connection"] = "close"
+                if (doOutput) headers["content-length"] = (if (fixedContentLengthLong >= 0) fixedContentLengthLong else fixedContentLength.toLong()).also { check(it >= 0) }.toString()
+                val request = buildString {
+                    append(requestMethod).append(' ').append(target).append(" HTTP/1.1\r\n")
+                    headers.forEach { (name, value) -> append(name).append(": ").append(value).append("\r\n") }
+                    append("\r\n")
+                }
+                active.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
+                active.getOutputStream().flush()
+                connected = true
+            } catch (error: Exception) {
+                disconnect(); throw error
+            }
+        }
+
+        private fun line(input: InputStream): String {
+            val text = StringBuilder()
+            while (true) {
+                val value = input.read()
+                if (value < 0) throw java.io.EOFException("HTTP response ended in headers")
+                check(text.length < 16 * 1024) { "Oversized HTTP header" }
+                if (value == '\n'.code) return text.toString().removeSuffix("\r")
+                text.append(value.toChar())
+            }
+        }
+
+        private fun readResponse() {
+            if (parsedStatus >= 0) return
+            connect()
+            val input = wireInput ?: error("HTTP input unavailable")
+            val status = line(input).split(' ').getOrNull(1)?.toIntOrNull() ?: error("Invalid HTTP status")
+            var headerBytes = 0
+            while (true) {
+                val header = line(input)
+                headerBytes += header.length + 2
+                check(headerBytes <= 32 * 1024) { "Oversized HTTP headers" }
+                if (header.isEmpty()) break
+                val colon = header.indexOf(':')
+                check(colon > 0) { "Invalid HTTP response header" }
+                val name = header.substring(0, colon).lowercase(Locale.ROOT)
+                check(!responseHeaders.containsKey(name) || name !in setOf("content-length", "transfer-encoding")) { "Ambiguous HTTP framing" }
+                responseHeaders[name] = header.substring(colon + 1).trim()
+            }
+            check(responseHeaders["transfer-encoding"] == null) { "Chunked LAN responses are unsupported" }
+            val length = if (requestMethod == "HEAD" || status == 204) 0L else responseHeaders["content-length"]?.toLongOrNull() ?: -1L
+            check(length >= 0) { "Missing HTTP response length" }
+            body = object : InputStream() {
+                private var remaining = length
+                override fun read(): Int {
+                    if (remaining == 0L) return -1
+                    val value = input.read()
+                    if (value < 0) throw java.io.EOFException("Incomplete HTTP body")
+                    remaining--; return value
+                }
+                override fun read(buffer: ByteArray, offset: Int, count: Int): Int {
+                    if (count == 0) return 0
+                    if (remaining == 0L) return -1
+                    val read = input.read(buffer, offset, minOf(count.toLong(), remaining).toInt())
+                    if (read < 0) throw java.io.EOFException("Incomplete HTTP body")
+                    remaining -= read; return read
+                }
+            }
+            parsedStatus = status
+        }
+
+        override fun getResponseCode(): Int { readResponse(); return parsedStatus }
+        override fun getInputStream(): InputStream { readResponse(); check(parsedStatus < 400) { "HTTP $parsedStatus" }; return body ?: error("HTTP body unavailable") }
+        override fun getOutputStream(): OutputStream {
+            check(doOutput) { "HTTP output is disabled" }
+            connect()
+            val output = wireOutput ?: error("HTTP output unavailable")
+            return object : OutputStream() {
+                override fun write(value: Int) { output.write(value) }
+                override fun write(buffer: ByteArray, offset: Int, count: Int) { output.write(buffer, offset, count) }
+                override fun flush() { output.flush() }
+                override fun close() { flush() }
+            }
+        }
+        override fun getHeaderField(name: String?): String? { readResponse(); return name?.let { responseHeaders[it.lowercase(Locale.ROOT)] } }
+        override fun disconnect() { closed = true; runCatching { socket?.close() }; socket = null; connected = false }
+        override fun usingProxy(): Boolean = false
+    }
+
     private fun httpConnection(value: String): java.net.HttpURLConnection {
         val url = java.net.URL(value)
         val host = url.host
@@ -308,7 +430,7 @@ class LanternStoragePlugin : Plugin() {
             (parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && (parts[1]?.let { it in 16..31 } == true))
         require(url.protocol == "http" && url.userInfo == null && (privateHost || host in setOf("localhost", "127.0.0.1")) &&
             url.path.matches(Regex("/(?:api/lan-stream|drop)/[A-Za-z0-9_-]{32}"))) { "Only token-authenticated LAN HTTP is allowed" }
-        return (url.openConnection() as java.net.HttpURLConnection).apply {
+        return LanHttpConnection(url).apply {
             connectTimeout = 10000; readTimeout = 60000; instanceFollowRedirects = false; useCaches = false
             setRequestProperty("Connection", "Keep-Alive")
             setRequestProperty("Accept-Encoding", "identity")
@@ -507,8 +629,8 @@ class LanternStoragePlugin : Plugin() {
         finally { task.closeConnection() }
     }
 
-    private fun downloadParallel(call: PluginCall, task: HttpTask, url: String, path: String, size: Long, sha256: String, mime: String) {
-        task.path = "kotlin-range-download"; task.streams = 4
+    private fun downloadParallel(call: PluginCall, task: HttpTask, url: String, path: String, size: Long, sha256: String, mime: String, streamCount: Int) {
+        task.path = "kotlin-range-download"; task.streams = streamCount
         val endpoint = java.net.URL(url)
         val requestUri = java.net.URI(endpoint.toURI().toASCIIString())
         val requestTarget = requestUri.rawPath + (requestUri.rawQuery?.let { "?$it" } ?: "")
@@ -519,20 +641,20 @@ class LanternStoragePlugin : Plugin() {
         try {
             check(StatFs(context.cacheDir.absolutePath).availableBytes >= size + 16L * 1024 * 1024) { "Not enough temporary storage" }
             RandomAccessFile(temporary, "rw").use { it.setLength(size) }
-            val workers = Executors.newFixedThreadPool(4)
-            val finished = java.util.concurrent.CountDownLatch(4)
+            val workers = Executors.newFixedThreadPool(streamCount)
+            val finished = java.util.concurrent.CountDownLatch(streamCount)
             val failure = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
             val progressLock = Any()
             try {
-                repeat(4) { worker ->
+                repeat(streamCount) { worker ->
                     workers.execute {
                         try {
-                            val start = size * worker / 4
-                            val end = size * (worker + 1) / 4 - 1
+                            val start = size * worker / streamCount
+                            val end = size * (worker + 1) / streamCount - 1
                             var position = start
                             var failures = 0
                             RandomAccessFile(temporary, "rw").use { output ->
-                                output.seek(start)
+                                val channel = output.channel
                                 val buffer = ByteArray(HTTP_BUFFER_BYTES)
                                 while (position <= end) {
                                     task.check(); failure.get()?.let { throw it }
@@ -579,7 +701,17 @@ class LanternStoragePlugin : Plugin() {
                                             if (count < 0) throw java.io.EOFException("Range download interrupted")
                                             if (count == 0) continue
                                             task.pace(count)
-                                            try { task.storage { task.diskWrite { output.write(buffer, 0, count) } } }
+                                            try {
+                                                task.storage { task.diskWrite {
+                                                    var written = 0
+                                                    while (written < count) {
+                                                        val chunk = ByteBuffer.wrap(buffer, written, count - written)
+                                                        val write = channel.write(chunk, position + written)
+                                                        check(write > 0) { "Range destination write made no progress" }
+                                                        written += write
+                                                    }
+                                                } }
+                                            }
                                             catch (error: java.io.IOException) { throw IllegalStateException("Range destination write failed", error) }
                                             position += count
                                             synchronized(progressLock) { task.progress?.update(received.addAndGet(count.toLong())) }
@@ -650,8 +782,9 @@ class LanternStoragePlugin : Plugin() {
         if (size !in 0..MAX_FILE_SIZE || !safeRelativePath(path) || !sha256.matches(Regex("[0-9a-f]{64}"))) return call.reject("Invalid download metadata")
         runHttp(call) { task ->
             task.progress = httpProgress(call, task, path, size)
-            if (size >= 4L * 1024 * 1024 && supportsParallelDownload(task, url, size, sha256)) {
-                downloadParallel(call, task, url, path, size, sha256, mime)
+            val streamCount = if (size >= 8L * 1024 * 1024) 6 else 4
+            if (size >= 2L * 1024 * 1024 && supportsParallelDownload(task, url, size, sha256)) {
+                downloadParallel(call, task, url, path, size, sha256, mime, streamCount)
                 return@runHttp
             }
             var pending: DestinationHandle? = null
@@ -717,6 +850,85 @@ class LanternStoragePlugin : Plugin() {
                 notifyListeners("httpProgress", JSObject().put("operationId", call.getString("operationId")).put("bytes", received.toString()).put("timing", task.timing()))
                 throw error
             }
+        }
+    }
+
+    @PluginMethod
+    fun testLanSpeed(call: PluginCall) {
+        val rawUrl = call.getString("url") ?: return call.reject("Missing speed-test URL")
+        val credential = call.getString("credential") ?: return call.reject("Missing speed-test credential")
+        val streamCount = call.getInt("streamCount") ?: return call.reject("Missing speed-test stream count")
+        val durationMs = call.getInt("durationMs")?.toLong() ?: SPEED_TEST_DEFAULT_MS
+        io.execute {
+            try {
+                require(streamCount == SPEED_TEST_STREAMS && durationMs in 250L..20_000L) { "Invalid speed-test options" }
+                require(credential.isNotBlank() && credential.all { it.code in 33..126 }) { "Invalid speed-test credential" }
+                val endpoint = java.net.URI(rawUrl)
+                val host = endpoint.host ?: error("Missing speed-test host")
+                val parts = host.split('.').map { it.toIntOrNull() }
+                val privateHost = parts.size == 4 && parts.all { it != null && it in 0..255 } &&
+                    (parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && parts[1]?.let { it in 16..31 } == true)
+                require(endpoint.scheme == "http" && endpoint.userInfo == null && endpoint.fragment == null && endpoint.path == "/api/lan-speedtest" &&
+                    (privateHost || host in setOf("localhost", "127.0.0.1"))) { "Invalid speed-test URL" }
+                LanternTransferLocks(context).use {
+                    val connections = ConcurrentHashMap.newKeySet<LanHttpConnection>()
+                    val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+                    fun probe(size: Long): Long {
+                        val url = java.net.URL("http://${endpoint.rawAuthority}/api/lan-speedtest?bytes=$size")
+                        val connection = LanHttpConnection(url)
+                        connection.connectTimeout = 5000; connection.readTimeout = SPEED_TEST_SOCKET_TIMEOUT_MS
+                        connection.setRequestProperty("Origin", "http://localhost")
+                        connection.setRequestProperty("X-LanShare-Credential", credential)
+                        connection.setRequestProperty("Accept-Encoding", "identity")
+                        connections.add(connection)
+                        try {
+                            check(!stopped.get()) { "Speed test stopped" }
+                            check(connection.responseCode == 200) { "HTTP ${connection.responseCode}: speed test rejected" }
+                            check(connection.getHeaderField("Content-Length")?.toLongOrNull() == size) { "Invalid speed-test response length" }
+                            var received = 0L
+                            val buffer = ByteArray(HTTP_BUFFER_BYTES)
+                            val input = connection.inputStream
+                            while (received < size) {
+                                val count = input.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt())
+                                check(count > 0) { "Incomplete speed-test response" }
+                                received += count
+                            }
+                            return received
+                        } finally { connection.disconnect(); connections.remove(connection) }
+                    }
+                    val pingStarted = SystemClock.elapsedRealtime()
+                    probe(0)
+                    val rtt = SystemClock.elapsedRealtime() - pingStarted
+                    val started = SystemClock.elapsedRealtime()
+                    val deadline = started + durationMs
+                    val bytes = java.util.concurrent.atomic.AtomicLong(0L)
+                    val failure = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
+                    val done = java.util.concurrent.CountDownLatch(SPEED_TEST_STREAMS)
+                    val workers = Executors.newFixedThreadPool(SPEED_TEST_STREAMS)
+                    try {
+                        repeat(SPEED_TEST_STREAMS) {
+                            workers.execute {
+                                try {
+                                    do { bytes.addAndGet(probe(SPEED_TEST_REQUEST_BYTES)) }
+                                    while (!stopped.get() && SystemClock.elapsedRealtime() < deadline)
+                                } catch (error: Exception) {
+                                    failure.compareAndSet(null, error); stopped.set(true)
+                                    connections.toList().forEach { it.disconnect() }
+                                } finally { done.countDown() }
+                            }
+                        }
+                        check(done.await(durationMs + SPEED_TEST_GRACE_MS, TimeUnit.MILLISECONDS)) { "Speed test timed out" }
+                        failure.get()?.let { throw it }
+                        val elapsed = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1L)
+                        call.resolve(JSObject().put("bytes", bytes.get().toString()).put("elapsedMs", elapsed).put("rttMs", rtt).put("streamCount", SPEED_TEST_STREAMS))
+                    } finally {
+                        stopped.set(true)
+                        connections.toList().forEach { it.disconnect() }
+                        workers.shutdownNow()
+                        workers.awaitTermination(1000, TimeUnit.MILLISECONDS)
+                    }
+                }
+            } catch (error: Exception) { call.reject("LAN speed test failed", error) }
         }
     }
 
@@ -1534,7 +1746,13 @@ class LanternStoragePlugin : Plugin() {
     private fun safeRelativePath(value: String): Boolean = runCatching { sanitizedPath(value) == value }.getOrDefault(false)
 
     companion object {
-        private const val HTTP_BUFFER_BYTES = 262_144
+        private const val HTTP_BUFFER_BYTES = 512 * 1024
+        private const val SOCKET_BUFFER_BYTES = 1_048_576
+        private const val SPEED_TEST_STREAMS = 6
+        private const val SPEED_TEST_DEFAULT_MS = 3_000L
+        private const val SPEED_TEST_GRACE_MS = 5_000L
+        private const val SPEED_TEST_SOCKET_TIMEOUT_MS = 15_000
+        private const val SPEED_TEST_REQUEST_BYTES = 8L * 1024 * 1024
         private const val MAX_CHUNK_BYTES = 262_144
         private const val MAX_WRITE_BYTES = 524_288
         private const val MAX_STORAGE_TASKS = 4

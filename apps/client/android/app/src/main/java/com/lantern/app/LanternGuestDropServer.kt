@@ -63,6 +63,7 @@ class LanternGuestDropServer(
                 }
             } ?: error("Source unavailable")
             sha256 = digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+            server.receiveBufferSize = 1_048_576
             server.bind(java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 4)
             server.soTimeout = 1000
             worker.execute { acceptLoop() }
@@ -79,8 +80,8 @@ class LanternGuestDropServer(
             try {
                 val socket = server.accept()
                 socket.tcpNoDelay = true
-                socket.receiveBufferSize = 512 * 1024
-                socket.sendBufferSize = 512 * 1024
+                socket.receiveBufferSize = 1_048_576
+                socket.sendBufferSize = 1_048_576
                 connections.add(socket)
                 if (stopped.get()) { connections.remove(socket); socket.close(); break }
                 try {

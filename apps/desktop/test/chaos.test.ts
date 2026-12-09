@@ -1,3 +1,4 @@
+import type * as Fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import type { WriteStream } from 'node:fs';
 import { mkdtemp, readFile, readdir, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
@@ -14,7 +15,7 @@ import { FIREWALL_FIX_COMMAND, getDesktopDiagnostics, startDesktopServer, startW
 
 const { writers } = vi.hoisted(() => ({ writers: [] as WriteStream[] }));
 vi.mock('node:fs', async (importOriginal) => {
-  const fs = await importOriginal<typeof import('node:fs')>();
+  const fs = await importOriginal<typeof Fs>();
   return { ...fs, createWriteStream: (...args: Parameters<typeof fs.createWriteStream>) => {
     const writer = fs.createWriteStream(...args);
     if (String(args[0]).endsWith('.part')) writers.push(writer);

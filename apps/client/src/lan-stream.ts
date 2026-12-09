@@ -1,5 +1,5 @@
 import { looseBatchFolder } from '@lantern/protocol';
-import { readPreference, transferSpeedLimit } from './preferences';
+import { readPreference, transferSpeedLimit, words } from './preferences';
 import { runHttpFiles, HttpFileProgress, HttpPauseController, HttpNetworkError, reconnectHttp, StallWatchdog } from '@lantern/transfer-core';
 import { preflightNativeStorage } from './storage-preflight';
 import { desktopSourceId } from './desktop-sources';
@@ -217,8 +217,10 @@ export async function sendLanHttp(client: SignalingClient, tree: SourceTree, pee
       tracker?.update({ bytesTransferred: aggregate?.update(file.fileIndex, 0n) ?? 0n, currentFileIndex: file.fileIndex, currentFileName: file.path, state: 'transferring', verifiedFiles: aggregate?.verifiedFiles ?? 0 });
       let drop: DropSession | undefined;
       try {
+        // Android sources must stay in Kotlin for active LAN payloads, including hashing.
+        if (nativeAndroid() && BigInt(file.size) >= 262_144n && !nativeSourceHandle(tree.sources[file.fileIndex]!)) throw new Error(words[readPreference('language') === 'ar' ? 'ar' : 'en'].nativeLanSourceRequired);
         let sha256: string;
-        const desktop = desktopBridge();
+        const desktop = nativeAndroid() ? undefined : desktopBridge();
         const diskFile = tree.sources[file.fileIndex] && sourcePreview(tree.sources[file.fileIndex]!);
         const sourceId = desktopSourceId(tree.sources[file.fileIndex]!);
         if (desktop && (sourceId || diskFile instanceof File && desktop.hasDiskPath(diskFile))) {

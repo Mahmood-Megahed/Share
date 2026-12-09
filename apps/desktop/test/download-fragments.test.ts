@@ -1,3 +1,4 @@
+import type * as DiskStorage from '../../signaling/src/disk-storage.js';
 import type * as Fs from 'node:fs';
 import { createWriteStream } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -15,7 +16,7 @@ vi.mock('node:fs', async (original) => {
 });
 
 vi.mock('../../signaling/src/disk-storage.js', async (original) => {
-  const storage = await original<typeof import('../../signaling/src/disk-storage.js')>();
+  const storage = await original<typeof DiskStorage>();
   return { ...storage, hashDiskFile: () => { throw new Error('Receive must hash inline without rereading the part'); } };
 });
 

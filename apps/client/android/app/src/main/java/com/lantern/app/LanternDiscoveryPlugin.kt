@@ -84,7 +84,12 @@ class LanternDiscoveryPlugin : Plugin() {
             call.reject("Only local LAN checks are allowed"); return
         }
         cachedProbes.execute {
-            val ready = runCatching { Socket().use { it.connect(InetSocketAddress(host, 8787), 1500); true } }.getOrDefault(false)
+            val ready = runCatching { Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.receiveBufferSize = 1_048_576
+                socket.sendBufferSize = 1_048_576
+                socket.connect(InetSocketAddress(host, 8787), 1500); true
+            } }.getOrDefault(false)
             var connection: java.net.HttpURLConnection? = null
             val healthy = try {
                 val request = java.net.URL("http://$host:8787/healthz").openConnection() as java.net.HttpURLConnection
@@ -231,6 +236,9 @@ class LanternDiscoveryPlugin : Plugin() {
         scan.probeSockets.add(socket)
         return try {
             if (scan.done || scan.probeFound.get()) return ""
+            socket.tcpNoDelay = true
+            socket.receiveBufferSize = 1_048_576
+            socket.sendBufferSize = 1_048_576
             socket.connect(InetSocketAddress(ip, 8787), 250)
             socket.soTimeout = 300
             socket.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))

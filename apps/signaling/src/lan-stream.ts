@@ -208,7 +208,7 @@ export class LanStreamManager {
       const space = await statfs(file.saveDirectory ?? session.directory, { bigint: true });
       if (space.bavail * space.bsize < BigInt(file.size) - offset + 16n * 1024n * 1024n) { this.json(response, 507, { error: 'insufficient_storage' }); return; }
       const retained = file.uploadHash;
-      file.uploadHash = undefined;
+      delete file.uploadHash;
       hash = retained?.bytes === offset ? retained.hash : createHash('sha256');
       if (retained?.bytes !== offset) {
         retained?.hash.destroy();
@@ -231,7 +231,7 @@ export class LanStreamManager {
       else await pipeline(request, digest, output, { signal: session.controller.signal });
       this.unwatch(session, watchdog); watchdog = undefined;
       if (size !== BigInt(file.size)) throw new Error('Upload size mismatch');
-      file.uploadHash = undefined;
+      delete file.uploadHash;
       const sha256 = hash.digest('hex');
       const expected = request.headers['x-lanshare-sha256'];
       if (expected !== undefined && expected !== sha256) { await rm(file.pathOnDisk, { force: true }); throw new Error('Upload SHA-256 mismatch'); }
@@ -244,7 +244,7 @@ export class LanStreamManager {
       const savedBytes = await stat(file.pathOnDisk).then((info) => BigInt(info.size)).catch(() => -1n);
       // A failed write can leave the digest ahead of disk; only reuse an exact prefix.
       if (!file.uploadHash || file.uploadHash.hash !== hash || file.uploadHash.bytes !== savedBytes) {
-        hash?.destroy(); file.uploadHash = undefined;
+        hash?.destroy(); delete file.uploadHash;
       }
       session.expiresAt = Date.now() + STREAM_TTL_MS;
       if (!response.destroyed && !response.headersSent) this.json(response, 400, { error: 'upload_failed' });
@@ -288,7 +288,7 @@ export class LanStreamManager {
   private async remove(session: StreamSession): Promise<void> {
     if (this.sessions.get(session.token) !== session) return;
     this.sessions.delete(session.token); session.controller.abort();
-    for (const file of session.files.values()) { file.uploadHash?.hash.destroy(); file.uploadHash = undefined; }
+    for (const file of session.files.values()) { file.uploadHash?.hash.destroy(); delete file.uploadHash; }
     await Promise.all([...session.files.values()].filter((file) => file.saveDirectory && !file.savedPath && !file.external).map(async (file) => { await rm(file.pathOnDisk, { force: true, maxRetries: 10, retryDelay: 50 }); await releaseDownloadPart(file.pathOnDisk); }));
     if (session.directory) await rm(session.directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }

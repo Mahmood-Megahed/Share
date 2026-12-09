@@ -50,11 +50,16 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
     init {
         try {
             root.deleteRecursively(); check(root.mkdirs() || root.isDirectory)
+            server.receiveBufferSize = 1_048_576
             server.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 8); server.soTimeout = 1000
             acceptor.execute {
                 while (!stopped.get()) {
                     try {
-                        val socket = server.accept(); connections.add(socket)
+                        val socket = server.accept()
+                        socket.tcpNoDelay = true
+                        socket.receiveBufferSize = 1_048_576
+                        socket.sendBufferSize = 1_048_576
+                        connections.add(socket)
                         if (stopped.get()) { socket.close(); connections.remove(socket); break }
                         try { workers.execute { socket.use { runCatching { serve(it) } }; connections.remove(socket) } }
                         catch (_: Exception) { socket.close(); connections.remove(socket) }
@@ -129,8 +134,8 @@ class LanternLanStreamServer(private val context: Context, cache: File, private 
     private fun serve(socket: Socket) {
         socket.soTimeout = 60000
         socket.tcpNoDelay = true
-        socket.receiveBufferSize = 512 * 1024
-        socket.sendBufferSize = 512 * 1024
+        socket.receiveBufferSize = 1_048_576
+        socket.sendBufferSize = 1_048_576
         if (!local(socket.inetAddress.hostAddress.orEmpty())) { reply(socket, 403); return }
         val input = socket.getInputStream().buffered(256 * 1024); val header = StringBuilder()
         while (header.length < 8192 && !header.endsWith("\r\n\r\n")) { val byte = input.read(); if (byte < 0) return; header.append(byte.toChar()) }
