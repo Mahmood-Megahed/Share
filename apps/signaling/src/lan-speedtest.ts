@@ -67,7 +67,8 @@ export class LanSpeedTest {
     }
     const supplied = request.headers['x-lanshare-credential'];
     if (request.method !== 'GET' || typeof supplied !== 'string' || !this.credentialActive(supplied, remote)) {
-      response.writeHead(request.method === 'GET' ? 401 : 405, { 'Allow': 'GET, OPTIONS', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).end(); return;
+      const status = request.method === 'GET' ? 401 : 405;
+      response.writeHead(status, { 'Allow': 'GET, OPTIONS', 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).end(JSON.stringify({ error: status === 401 ? 'credential_expired' : 'method_not_allowed' })); return;
     }
     const url = new URL(request.url ?? '', 'http://localhost');
     const rawBytes = url.searchParams.get('bytes');

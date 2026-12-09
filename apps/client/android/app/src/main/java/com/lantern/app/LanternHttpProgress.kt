@@ -30,9 +30,9 @@ class LanternHttpProgress(
     private var completed = false
     init { cancellations.add(cancel) }
 
-    fun update(bytes: Long) = update(bytes, false)
+    @Synchronized fun update(bytes: Long) = update(bytes, false)
 
-    fun complete() {
+    @Synchronized fun complete() {
         if (completed) return
         completed = true
         update(total, true)

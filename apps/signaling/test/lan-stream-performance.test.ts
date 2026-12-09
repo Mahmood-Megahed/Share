@@ -109,6 +109,52 @@ async function expectStagingRemoved() {
 }
 
 describe('real LAN HTTP stream performance', () => {
+  it('serves receiver HEAD and four bounded ranges with exact SHA-256 without consuming the session', async () => {
+    const { server, directory } = await fixture();
+    const source = join(directory, 'parallel.bin');
+    const payload = Buffer.from(Uint8Array.from({ length: payloadSize }, (_, index) => (index * 31 + Math.floor(index / chunkSize)) % 251));
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    await writeFile(source, payload);
+    const sessionId = randomUUID(), transferId = randomUUID();
+    const offer = await server.streams.prepare('sender', 'receiver', sessionId, transferId, [{ fileIndex: 0, path: 'parallel.bin', size: String(payloadSize), mime: 'application/octet-stream' }], true);
+    server.streams.respond(sessionId, 'receiver', transferId, [0]);
+    await server.streams.registerDisk(offer.token, sessionId, 'sender', 0, source);
+    const url = new URL(offer.urls.find((value) => new URL(value).hostname === '127.0.0.1')!);
+    url.searchParams.set('sessionId', sessionId); url.searchParams.set('peer', 'receiver'); url.searchParams.set('fileIndex', '0');
+    const head = await fetch(url, { method: 'HEAD' });
+    expect(head.status).toBe(200); expect(head.headers.get('accept-ranges')).toBe('bytes');
+    expect(head.headers.get('content-length')).toBe(String(payloadSize)); expect(head.headers.get('x-lanshare-sha256')).toBe(sha256);
+    expect((await head.arrayBuffer()).byteLength).toBe(0);
+    const started = performance.now();
+    const parts = await Promise.all(Array.from({ length: 4 }, async (_, worker) => {
+      const start = worker * 8 * MiB, end = start + 8 * MiB - 1;
+      const response = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
+      expect(response.status).toBe(206); expect(response.headers.get('content-range')).toBe(`bytes ${start}-${end}/${payloadSize}`);
+      expect(response.headers.get('content-length')).toBe(String(8 * MiB));
+      const bytes = Buffer.from(await response.arrayBuffer()); expect(bytes.length).toBe(8 * MiB); return bytes;
+    }));
+    const elapsedMs = performance.now() - started;
+    expect(createHash('sha256').update(Buffer.concat(parts)).digest('hex')).toBe(sha256);
+    process.stdout.write(`LAN four-range benchmark (loopback): ${(payloadSize / 1_000_000 / (elapsedMs / 1000)).toFixed(2)} MB/s; ${elapsedMs.toFixed(2)} ms; exact SHA-256\n`);
+    for (const range of ['bytes=8-3', `bytes=${payloadSize}-`, 'bytes=0-1,4-5', 'bytes=9007199254740992-']) {
+      const invalid = await fetch(url, { headers: { Range: range } }); expect(invalid.status).toBe(416);
+      expect(invalid.headers.get('content-range')).toBe(`bytes */${payloadSize}`); await invalid.text();
+    }
+    const tail = await fetch(url, { headers: { Range: `bytes=${payloadSize - 7}-` } });
+    expect(tail.status).toBe(206); expect((await tail.arrayBuffer()).byteLength).toBe(7);
+    const clipped = await fetch(url, { headers: { Range: `bytes=${payloadSize - 7}-${payloadSize + 99}` } });
+    expect(clipped.status).toBe(206); expect(clipped.headers.get('content-range')).toBe(`bytes ${payloadSize - 7}-${payloadSize - 1}/${payloadSize}`);
+    expect((await clipped.arrayBuffer()).byteLength).toBe(7);
+    const full = await fetch(url); expect(full.status).toBe(200);
+    expect(createHash('sha256').update(Buffer.from(await full.arrayBuffer())).digest('hex')).toBe(sha256);
+    url.searchParams.set('sessionId', 'wrong'); expect((await fetch(url, { method: 'HEAD' })).status).toBe(404);
+    url.searchParams.set('sessionId', sessionId);
+    expect(server.streams.received(sessionId, 'receiver', transferId, 0, sha256)).toBe(true);
+    expect(server.streams.received(sessionId, 'receiver', transferId, 0, sha256)).toBe(false);
+    server.streams.cancel(sessionId); await server.streams.settle();
+    expect((await fetch(url)).status).toBe(404); expect(await hashDiskFile(source)).toBe(sha256);
+  });
+
   it('registers a desktop disk source without allocating staging or allowing uploads over its token', async () => {
     const { server, directory } = await fixture();
     const source = join(directory, 'direct.bin'); await writeFile(source, 'direct bytes');

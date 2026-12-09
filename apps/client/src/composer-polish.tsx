@@ -47,13 +47,17 @@ export function DiagnosticsCard({ state, runtime, language, copy }: { state: Cli
   const [refresh, setRefresh] = useState(0);
   const [testingSpeed, setTestingSpeed] = useState(false);
   const [speed, setSpeed] = useState<LanSpeedResult>();
-  const [speedFailure, setSpeedFailure] = useState<{ reason: string; status?: number }>();
-  const failureText = speedFailure?.reason === 'http' ? t.lanSpeedHttp.replace('{status}', String(speedFailure.status ?? '—')) : ({ network: t.lanSpeedNetwork, timeout: t.lanSpeedTimeout, notConnected: t.lanSpeedNotConnected, busy: t.lanSpeedBusy, incomplete: t.lanSpeedIncomplete } as Record<string, string>)[speedFailure?.reason ?? ''] ?? t.lanSpeedNetwork;
+  const [speedFailure, setSpeedFailure] = useState<{ reason: string; status?: number; detail?: string }>();
+  const failureReason = speedFailure?.reason === 'http' ? t.lanSpeedHttp.replace('{status}', String(speedFailure.status ?? '—')) : ({ network: t.lanSpeedNetwork, timeout: t.lanSpeedTimeout, notConnected: t.lanSpeedNotConnected, busy: t.lanSpeedBusy, incomplete: t.lanSpeedIncomplete } as Record<string, string>)[speedFailure?.reason ?? ''] ?? t.lanSpeedNetwork;
+  const failureText = speedFailure?.detail ? `${failureReason} (${speedFailure.detail})` : failureReason;
   const testSpeed = async () => {
     if (!runtime.testLanSpeed || testingSpeed) return;
     setTestingSpeed(true); setSpeed(undefined); setSpeedFailure(undefined);
     try { setSpeed(await runtime.testLanSpeed()); }
-    catch (error) { setSpeedFailure(error && typeof error === 'object' && 'reason' in error && typeof error.reason === 'string' ? { reason: error.reason, ...('status' in error && typeof error.status === 'number' ? { status: error.status } : {}) } : { reason: 'network' }); }
+    catch (error) {
+      const detail = error instanceof Error ? error.message.replace(/[\r\n\t]/gu, ' ').slice(0, 160) : undefined;
+      setSpeedFailure(error && typeof error === 'object' && 'reason' in error && typeof error.reason === 'string' ? { reason: error.reason, ...('status' in error && typeof error.status === 'number' ? { status: error.status } : {}), ...('detail' in error && typeof error.detail === 'string' ? { detail: error.detail } : {}) } : { reason: 'network', ...(detail ? { detail } : {}) });
+    }
     finally { setTestingSpeed(false); }
   };
   useEffect(() => {

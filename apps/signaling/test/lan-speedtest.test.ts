@@ -90,12 +90,22 @@ it.each(['https://localhost.attacker.example', 'capacitor://localhost.attacker.e
   expect(response.headers.get('access-control-allow-origin')).toBeNull();
 });
 
+it.each(['https://localhost', 'capacitor://localhost'])('returns a CORS-readable credential failure for %s', async (origin) => {
+  const { url } = await startServer({ DISABLE_MDNS: 'true' });
+  const endpoint = `${url.replace(/^ws/u, 'http').replace(/\/ws$/u, '')}/api/lan-speedtest?bytes=1`;
+  const response = await fetch(endpoint, { headers: { Origin: origin, 'X-LanShare-Credential': 'expired' } });
+  expect(response.status).toBe(401); expect(response.headers.get('access-control-allow-origin')).toBe(origin);
+  expect(await response.json()).toEqual({ error: 'credential_expired' });
+  const rejected = await fetch(endpoint, { method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' } });
+  expect(rejected.status).toBe(403);
+});
+
 it.each(['203.0.113.10', '8.8.8.8', '::ffff:203.0.113.10'])('rejects non-LAN remote %s before checking credentials', (address) => {
   const socket = new Socket();
   Object.defineProperty(socket, 'remoteAddress', { value: address });
   const request = new IncomingMessage(socket);
   request.url = '/api/lan-speedtest?bytes=8388608'; request.method = 'GET';
-  request.headers = { host: '127.0.0.1:8787', origin: 'http://127.0.0.1:8787', 'x-lanshare-credential': 'valid' };
+  request.headers = { host: '127.0.0.1:8787', origin: 'capacitor://localhost', 'x-lanshare-credential': 'valid' };
   const response = new ServerResponse(request);
   let credentialChecks = 0;
   const handler = new LanSpeedTest(loadConfig({}), () => ({ address: '127.0.0.1', family: 'IPv4', port: 8787 }), () => { credentialChecks++; return true; });

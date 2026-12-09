@@ -8,6 +8,14 @@ it.each([401, 403, 500])('preserves HTTP %s as a diagnostic reason', async (stat
   vi.stubGlobal('fetch', async () => new Response(null, { status }));
   await expect(measureLanSpeed('ws://192.168.1.8:8787/ws', 'credential')).rejects.toMatchObject({ reason: 'http', status });
 });
+it('preserves a concise network failure detail for Diagnostics', async () => {
+  vi.stubGlobal('fetch', async () => { throw new TypeError('Connection refused'); });
+  await expect(measureLanSpeed('ws://192.168.1.8:8787/ws', 'credential')).rejects.toMatchObject({ reason: 'network', detail: 'Connection refused' });
+});
+it('reports the server rejection reason alongside HTTP status', async () => {
+  vi.stubGlobal('fetch', async () => new Response('{"error":"credential_expired"}', { status: 401, headers: { 'Content-Type': 'application/json' } }));
+  await expect(measureLanSpeed('ws://192.168.1.8:8787/ws', 'credential')).rejects.toMatchObject({ reason: 'http', status: 401, detail: 'credential_expired' });
+});
 it('distinguishes network failures from incomplete payloads', async () => {
   vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch'); });
   await expect(measureLanSpeed('ws://192.168.1.8:8787/ws', 'credential')).rejects.toMatchObject({ reason: 'network' });

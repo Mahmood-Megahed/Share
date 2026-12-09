@@ -44,7 +44,10 @@ it('serves a disk source without an upload or staging copy and resumes HTTP 206 
   expect(resumed.status).toBe(206); expect(resumed.headers.get('content-range')).toBe(`bytes ${offset}-${payload.length - 1}/${payload.length}`);
   expect(resumed.headers.get('x-lanshare-sha256')).toBe(sha256);
   expect(createHash('sha256').update(payload.subarray(0, offset)).update(Buffer.from(await resumed.arrayBuffer())).digest('hex')).toBe(sha256);
-  for (const Range of [`bytes=${payload.length}-`, 'bytes=0-1', 'bytes=-20', 'bytes=1-,2-']) expect((await fetch(url, { headers: { Range } })).status).toBe(416);
+  const bounded = await fetch(url, { headers: { Range: 'bytes=0-1' } });
+  expect(bounded.status).toBe(206); expect(bounded.headers.get('content-range')).toBe(`bytes 0-1/${payload.length}`);
+  expect(Buffer.from(await bounded.arrayBuffer())).toEqual(payload.subarray(0, 2));
+  for (const Range of [`bytes=${payload.length}-`, 'bytes=2-1', 'bytes=-20', 'bytes=1-,2-']) expect((await fetch(url, { headers: { Range } })).status).toBe(416);
   await manager.close(); expect(await readFile(source)).toEqual(payload);
 });
 it('retains interrupted uploads, reports the exact offset, and publishes once after resumed SHA-256 verification', async () => {

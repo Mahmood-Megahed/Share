@@ -182,7 +182,7 @@ export class LanStreamManager {
       response.writeHead(200, { 'Upload-Offset': offset, ...(file.sha256 ? { 'X-LanShare-SHA256': file.sha256 } : {}) }); response.end(); return;
     }
     if (request.method === 'POST' && peerId === session.senderId && !session.diskOnly) { await this.upload(request, response, session, file); return; }
-    if (request.method === 'GET' && peerId === session.receiverId) { await this.download(request, response, session, file); return; }
+    if ((request.method === 'GET' || request.method === 'HEAD') && peerId === session.receiverId) { await this.download(request, response, session, file); return; }
     this.json(response, 403, { error: 'stream_forbidden' });
   }
   private async upload(request: IncomingMessage, response: ServerResponse, session: StreamSession, file: FileState): Promise<void> {
@@ -242,11 +242,14 @@ export class LanStreamManager {
     const encoded = encodeURIComponent(filename).replace(/['()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
     // Empty files have no byte range; accept a conventional zero-offset request.
     const range = file.size === '0' && request.headers.range === 'bytes=0-' ? undefined : request.headers.range;
-    const match = range?.match(/^bytes=(0|[1-9][0-9]*)-$/u);
+    const match = range?.match(/^bytes=(0|[1-9][0-9]*)-((?:0|[1-9][0-9]*)?)$/u);
     const offset = match ? Number(match[1]) : 0;
-    if (range && (!match || !Number.isSafeInteger(offset) || offset >= Number(file.size))) { response.writeHead(416, { 'Content-Range': `bytes */${file.size}` }); response.end(); return; }
-    response.writeHead(range ? 206 : 200, { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${offset}-${BigInt(file.size) - 1n}/${file.size}` } : {}), 'Content-Type': 'application/octet-stream', 'Content-Length': String(BigInt(file.size) - BigInt(offset)), 'Content-Disposition': `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`, 'X-LanShare-SHA256': file.sha256, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-    const source = createReadStream(file.pathOnDisk, { start: offset, highWaterMark: 256 * 1024 });
+    const requestedEnd = match?.[2] ? Number(match[2]) : Number(file.size) - 1;
+    if (range && (!match || !Number.isSafeInteger(offset) || !Number.isSafeInteger(requestedEnd) || offset >= Number(file.size) || requestedEnd < offset)) { response.writeHead(416, { 'Content-Range': `bytes */${file.size}` }); response.end(); return; }
+    const end = Math.min(requestedEnd, Number(file.size) - 1);
+    response.writeHead(range ? 206 : 200, { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${offset}-${end}/${file.size}` } : {}), 'Content-Type': 'application/octet-stream', 'Content-Length': String(range ? end - offset + 1 : file.size), 'Content-Disposition': `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`, 'X-LanShare-SHA256': file.sha256, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    if (request.method === 'HEAD') { response.end(); session.expiresAt = Date.now() + STREAM_TTL_MS; return; }
+    const source = createReadStream(file.pathOnDisk, { start: offset, ...(range ? { end } : {}), highWaterMark: 256 * 1024 });
     const watchdog = this.watch(session, () => response.destroy(new Error('LAN download stalled')));
     let bytes = 0;
     const advanced = (chunk: Buffer | string) => { bytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length; watchdog.progress(bytes); };

@@ -11,6 +11,9 @@ import java.util.concurrent.TimeUnit
 class LanternTransferLocks(context: Context) : Closeable {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private val safety = java.util.Timer("LanShare-lock-timeout", true)
+    private val expiresAt = android.os.SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(30)
+    fun expired(): Boolean = android.os.SystemClock.elapsedRealtime() >= expiresAt
 
     init {
         try {
@@ -26,10 +29,12 @@ class LanternTransferLocks(context: Context) : Closeable {
             wifiLock = lock
             lock.setReferenceCounted(true)
             lock.acquire()
+            safety.schedule(object : java.util.TimerTask() { override fun run() { this@LanternTransferLocks.close() } }, TimeUnit.MINUTES.toMillis(30))
         } catch (error: Exception) { close(); throw error }
     }
 
-    override fun close() {
+    @Synchronized override fun close() {
+        safety.cancel()
         try {
             wifiLock?.let { if (it.isHeld) it.release() }
         } finally {

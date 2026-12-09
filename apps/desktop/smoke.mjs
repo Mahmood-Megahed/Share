@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,28 @@ try {
   assert.equal(page.status, 200);
   assert.match(await page.text(), /<html/u);
   const base = `http://127.0.0.1:${address.port}`;
+  const source = join(directory, 'range-source.bin');
+  const payload = Buffer.from(Uint8Array.from({ length: 4 * 1024 * 1024 + 3 }, (_, index) => (index * 31 + 7) % 251));
+  await writeFile(source, payload);
+  const offer = await server.streams.prepare('sender', 'receiver', 'smoke-session', 'smoke-transfer', [{ fileIndex: 0, path: 'range.bin', size: String(payload.length), mime: 'application/octet-stream' }], true);
+  server.streams.respond('smoke-session', 'receiver', 'smoke-transfer', [0]);
+  const digest = await server.streams.registerDisk(offer.token, 'smoke-session', 'sender', 0, source);
+  const rangeUrl = `${base}/api/lan-stream/${offer.token}?sessionId=smoke-session&peer=receiver&fileIndex=0`;
+  const head = await fetch(rangeUrl, { method: 'HEAD' });
+  assert.equal(head.status, 200); assert.equal(head.headers.get('accept-ranges'), 'bytes'); assert.equal(head.headers.get('content-length'), String(payload.length));
+  const started = performance.now();
+  const parts = await Promise.all(Array.from({ length: 4 }, async (_, worker) => {
+    const start = Math.floor(payload.length * worker / 4), end = Math.floor(payload.length * (worker + 1) / 4) - 1;
+    const response = await fetch(rangeUrl, { headers: { Range: `bytes=${start}-${end}` } });
+    assert.equal(response.status, 206); assert.equal(response.headers.get('content-range'), `bytes ${start}-${end}/${payload.length}`);
+    assert.equal(response.headers.get('content-length'), String(end - start + 1));
+    return Buffer.from(await response.arrayBuffer());
+  }));
+  assert.equal(createHash('sha256').update(Buffer.concat(parts)).digest('hex'), digest);
+  process.stdout.write(`Bundled desktop four-range HTTP smoke: exact SHA-256, ${(payload.length / 1_000_000 / ((performance.now() - started) / 1000)).toFixed(2)} MB/s (loopback)\n`);
+  assert.equal(server.streams.received('smoke-session', 'receiver', 'smoke-transfer', 0, digest), true);
+  server.streams.cancel('smoke-session'); await server.streams.settle();
+  assert.equal((await fetch(rangeUrl)).status, 404); await rm(source);
   const urls = server.drops.urls();
   if (urls.length) {
     const filename = 'تقرير عربي.pdf';
